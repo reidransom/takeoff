@@ -1,5 +1,6 @@
 mod destination;
 mod storage;
+mod plans;
 
 use std::fs::{File, OpenOptions};
 use std::net::SocketAddr;
@@ -25,6 +26,8 @@ struct Cli {
     #[arg(long)]
     listen: SocketAddr,
     #[arg(long)]
+    cdn_root: PathBuf,
+    #[arg(long)]
     root: PathBuf,
 }
 
@@ -46,11 +49,15 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
         .open(&cli.root)?;
-    let app = Router::new()
-        .route("/v0/files/{*path}", put(receive))
-        .layer(DefaultBodyLimit::disable())
-        .with_state(Arc::new(root));
+    let cdn = storage::directory(&cli.cdn_root)?;
+    let staging_path = cli.root.with_file_name(format!("{}.staging", cli.root.file_name().ok_or("root must have a name")?.to_string_lossy()));
+    let staging = storage::directory(&staging_path)?;
     let listener = tokio::net::TcpListener::bind(cli.listen).await?;
+    let state = Arc::new(plans::State::new(root, cdn, staging, format!("http://{}", listener.local_addr()?))?);
+    let app = Router::new()
+        .route("/v0/plan", axum::routing::post(plans::plan))
+        .layer(DefaultBodyLimit::disable())
+        .with_state(state);
     eprintln!("listening on {}", listener.local_addr()?);
     axum::serve(listener, app)
         .with_graceful_shutdown(async {
