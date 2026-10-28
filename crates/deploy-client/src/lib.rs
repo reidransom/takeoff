@@ -1,3 +1,5 @@
+mod workers;
+use workers::multipart_parts;
 use std::{error::Error,fmt,fs::File,io::{self,Read,Seek,SeekFrom,Take},path::{Component,Path,PathBuf},sync::{Arc,atomic::{AtomicU64,Ordering}}};
 use deploy_core::*;
 use reqwest::{blocking::{Client,Body,Response},redirect::Policy,StatusCode};
@@ -29,9 +31,8 @@ fn wire_path(path:&Path)->Result<String,PushError> { let mut out=String::new(); 
 struct SliceReader { reader:Take<File>, count:Arc<AtomicU64> }
 impl SliceReader { fn new(path:&Path,offset:u64,length:u64)->io::Result<(Self,Arc<AtomicU64>)> { let mut file=open_source(path)?; file.seek(SeekFrom::Start(offset))?; let count=Arc::new(AtomicU64::new(0)); Ok((Self { reader:file.take(length),count:count.clone() },count)) } }
 impl Read for SliceReader { fn read(&mut self,bytes:&mut [u8])->io::Result<usize> { let n=self.reader.read(bytes)?; if n==0 && self.reader.limit()>0 { return Err(io::Error::new(io::ErrorKind::UnexpectedEof,"source slice shortened")); } self.count.fetch_add(n as u64,Ordering::Relaxed); Ok(n) } }
-fn checked(response:Response,status:StatusCode,path:&Path)->Result<Response,PushError> { if response.status()!=status { return Err(PushError::new(path,format!("HTTP {}",response.status()))); } Ok(response) }
+fn checked(response:Response,status:StatusCode,path:&Path)->Result<Response,PushError> { if response.status()!=status { return Err(PushError::new(path,workers::HttpFailure(response.status()))); } Ok(response) }
 fn put(client:&Client,url:&str,path:&Path,offset:u64,length:u64,status:StatusCode)->Result<Response,PushError> { let (reader,count)=SliceReader::new(path,offset,length).map_err(|e|PushError::new(path,e))?; let response=client.put(url).header("content-type","application/octet-stream").body(Body::sized(reader,length)).send().map_err(|e|PushError::new(path,e))?; let response=checked(response,status,path)?; if count.load(Ordering::Relaxed)!=length { return Err(PushError::new(path,"short source slice")); } Ok(response) }
-fn multipart_parts(client:&Client,path:&Path,parts:&[PresignedPart],_concurrency:usize)->Result<Vec<CompletedPart>,PushError> { let mut completed=vec![]; for part in parts { let response=put(client,&part.put_url,path,part.offset,part.length,StatusCode::OK)?; let etag=response.headers().get("etag").ok_or_else(||PushError::new(path,"missing part ETag"))?.to_str().map_err(|e|PushError::new(path,e))?.to_owned(); completed.push(CompletedPart { part_number:part.part_number,etag }); } Ok(completed) }
 fn validate_manifest(actual:&ReleaseManifest,expected:&ReleaseManifest)->bool { let mut actual=actual.clone(); actual.files.sort_by(|a,b|a.path.cmp(&b.path)); actual.assets.sort(); actual==*expected }
 /// Scan and hash the complete source before planning. Finalize only after every
 /// required transfer verifies; success is a local transfer, not publication.
