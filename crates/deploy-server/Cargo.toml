@@ -1,0 +1,8 @@
+[package]
+name = "deploy-server"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+deploy-core = { path = "../deploy-core" }
+clap = { version = "4", features = ["derive"] }

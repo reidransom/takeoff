@@ -1,0 +1,8 @@
+[package]
+name = "deploy-client"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+deploy-core = { path = "../deploy-core" }
+clap = { version = "4", features = ["derive"] }
