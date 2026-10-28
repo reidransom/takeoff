@@ -1,3 +1,6 @@
+mod protocol;
+pub use protocol::*;
+
 use std::fmt;
 
 /// A wire path violates the relative-path rules shared by sender and receiver.
