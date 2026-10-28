@@ -1,4 +1,5 @@
 mod destination;
+mod storage;
 
 use std::fs::{File, OpenOptions};
 use std::net::SocketAddr;
