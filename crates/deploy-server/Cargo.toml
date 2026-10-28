@@ -6,3 +6,7 @@ edition.workspace = true
 [dependencies]
 deploy-core = { path = "../deploy-core" }
 clap = { version = "4", features = ["derive"] }
+axum = "0.8"
+http-body-util = "0.1"
+libc = "0.2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "fs", "io-util", "signal"] }
