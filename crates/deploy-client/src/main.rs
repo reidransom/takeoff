@@ -1,8 +1,50 @@
+use clap::{Parser, Subcommand};
+use deploy_client::{push_directory, PushOptions};
 use std::path::PathBuf;
-use clap::{Parser,Subcommand};
-use deploy_client::{PushOptions,push_directory};
 #[derive(Parser)]
-struct Cli { #[command(subcommand)] command:Command }
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
 #[derive(Subcommand)]
-enum Command { Push { directory:PathBuf, #[arg(long)] url:String, #[arg(long)] site:String, #[arg(long)] cdn_prefix:Vec<String>, #[arg(long,default_value_t=4,value_parser=clap::value_parser!(u32).range(1..))] concurrency:u32 } }
-fn main() { match Cli::parse().command { Command::Push { directory,url,site,cdn_prefix,concurrency }=>match push_directory(directory,&url,&PushOptions { site,cdn_prefixes:cdn_prefix,concurrency:concurrency as usize }) { Ok(summary)=>println!("pushed {} site files, {} cdn assets ({} multipart chunks)",summary.site_files,summary.cdn_assets,summary.multipart_parts),Err(error)=>{ eprintln!("{error}"); std::process::exit(1); } } } }
+enum Command {
+    Push {
+        directory: PathBuf,
+        #[arg(long)]
+        url: String,
+        #[arg(long)]
+        site: String,
+        #[arg(long)]
+        cdn_prefix: Vec<String>,
+        #[arg(long,default_value_t=4,value_parser=clap::value_parser!(u32).range(1..))]
+        concurrency: u32,
+    },
+}
+fn main() {
+    match Cli::parse().command {
+        Command::Push {
+            directory,
+            url,
+            site,
+            cdn_prefix,
+            concurrency,
+        } => match push_directory(
+            directory,
+            &url,
+            &PushOptions {
+                site,
+                cdn_prefixes: cdn_prefix,
+                concurrency: concurrency as usize,
+            },
+        ) {
+            Ok(summary) => println!(
+                "pushed {} site files, {} cdn assets ({} multipart chunks)",
+                summary.site_files, summary.cdn_assets, summary.multipart_parts
+            ),
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+        },
+    }
+}
