@@ -226,7 +226,9 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "deploy-core",
+ "libc",
  "reqwest",
+ "tempfile",
  "walkdir",
 ]
 
