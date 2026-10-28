@@ -20,8 +20,12 @@ enum Command {
 fn main() {
     let cli = Cli::parse();
     match cli.command {
-        Command::Push { directory, url } => {
-            println!("directory={} url={url}", directory.display());
-        }
+        Command::Push { directory, url } => match deploy_client::push_directory(&directory, &url) {
+            Ok(count) => println!("pushed {count} files"),
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+        },
     }
 }
