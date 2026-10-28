@@ -2,6 +2,7 @@ mod storage;
 mod plans;
 mod uploads;
 mod multipart;
+mod finalize;
 use std::{net::SocketAddr,path::PathBuf,sync::Arc};
 use axum::{extract::DefaultBodyLimit,routing::{post,put,get},Router};
 use clap::Parser;
@@ -25,6 +26,7 @@ async fn run(cli:Cli)->Result<(),Box<dyn std::error::Error>> {
   .route("/v0/s3/object/{*key}",get(uploads::get_object).put(uploads::object))
   .route("/v0/s3/multipart/{id}/{number}",put(multipart::part))
   .route("/v0/multipart/complete",post(multipart::complete))
+  .route("/v0/plans/{id}/finalize",post(finalize::finalize))
   .layer(DefaultBodyLimit::disable()).with_state(state);
  eprintln!("listening on {}",listener.local_addr()?);
  axum::serve(listener,app).with_graceful_shutdown(async { let _=tokio::signal::ctrl_c().await; }).await?;
