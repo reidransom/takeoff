@@ -44,6 +44,7 @@ impl Error for PushError {
 #[derive(Debug)]
 pub struct PushSummary {
     pub site_files: usize,
+    pub site_blobs_uploaded: usize,
     pub cdn_assets: usize,
     pub multipart_parts: usize,
 }
@@ -182,10 +183,14 @@ fn put(
     path: &Path,
     offset: u64,
     length: u64,
+    source_size: u64,
     status: StatusCode,
 ) -> Result<Response, PushError> {
     let (reader, count) =
         SliceReader::new(path, offset, length).map_err(|e| PushError::new(path, e))?;
+    if reader.reader.get_ref().metadata().map_err(|e| PushError::new(path, e))?.len() != source_size {
+        return Err(PushError::new(path, "source size changed after scanning"));
+    }
     let response = client
         .put(url)
         .header("content-type", "application/octet-stream")
@@ -203,6 +208,14 @@ fn validate_manifest(actual: &ReleaseManifest, expected: &ReleaseManifest) -> bo
     actual.files.sort_by(|a, b| a.path.cmp(&b.path));
     actual.assets.sort();
     actual == *expected
+}
+fn missing_sources<'a>(request: &'a PlanRequest, plan: &PlanResponse) -> Result<Vec<&'a FileEntry>, &'static str> {
+    let mut seen = std::collections::BTreeSet::new();
+    plan.missing_blobs.iter().map(|blob| {
+        if !seen.insert(&blob.sha256) { return Err("duplicate missing blob"); }
+        request.files.iter().find(|f| f.role == AssetRole::SiteFile && f.sha256 == blob.sha256 && f.size == blob.size)
+            .ok_or("foreign or inconsistent missing blob")
+    }).collect()
 }
 /// Scan and hash the complete source before planning. Finalize only after every
 /// required transfer verifies; success is a local transfer, not publication.
@@ -253,20 +266,14 @@ pub fn push_directory(
             "incomplete or inconsistent asset resolution",
         ));
     }
-    for entry in request
-        .files
-        .iter()
-        .filter(|f| f.role == AssetRole::SiteFile)
-    {
+    let sources = missing_sources(&request, &plan).map_err(|e| PushError::new(directory, e))?;
+    for entry in sources {
         put(
             &client,
-            &format!(
-                "{origin}/v0/files/{}?plan_id={}",
-                encode_path(&entry.path),
-                plan.plan_id
-            ),
+            &format!("{origin}/v0/plans/{}/blobs/{}", plan.plan_id, entry.sha256),
             &directory.join(&entry.path),
             0,
+            entry.size,
             entry.size,
             StatusCode::NO_CONTENT,
         )?;
@@ -285,6 +292,7 @@ pub fn push_directory(
                     put_url,
                     &directory.join(path),
                     0,
+                    *size,
                     *size,
                     StatusCode::OK,
                 )?;
@@ -349,10 +357,13 @@ pub fn push_directory(
             .iter()
             .filter(|f| f.role == AssetRole::SiteFile)
             .count(),
+        site_blobs_uploaded: plan.missing_blobs.len(),
         cdn_assets: plan.assets.len(),
         multipart_parts: chunks,
     })
 }
+#[cfg(test)]
+mod transfer_tests;
 #[cfg(test)]
 mod tests {
     use super::*;

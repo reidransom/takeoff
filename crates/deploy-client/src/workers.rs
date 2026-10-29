@@ -23,7 +23,7 @@ fn transient(error: &PushError) -> bool {
     }
     false
 }
-fn upload(client: &Client, path: &Path, part: &PresignedPart) -> Result<CompletedPart, PushError> {
+fn upload(client: &Client, path: &Path, part: &PresignedPart, source_size: u64) -> Result<CompletedPart, PushError> {
     for attempt in 0..3 {
         match put(
             client,
@@ -31,6 +31,7 @@ fn upload(client: &Client, path: &Path, part: &PresignedPart) -> Result<Complete
             path,
             part.offset,
             part.length,
+            source_size,
             StatusCode::OK,
         ) {
             Ok(response) => {
@@ -66,6 +67,7 @@ pub(super) fn multipart_parts(
     if concurrency == 0 {
         return Err(PushError::new(path, "concurrency must be positive"));
     }
+    let source_size = parts.iter().map(|p| p.offset + p.length).max().unwrap_or(0);
     struct Queue {
         next: usize,
         error: Option<PushError>,
@@ -90,7 +92,7 @@ pub(super) fn multipart_parts(
                     q.next += 1;
                     index
                 };
-                let result = upload(client, path, &parts[index]);
+                let result = upload(client, path, &parts[index], source_size);
                 let mut q = queue.lock().unwrap();
                 match result {
                     Ok(part) => q.completed.push(part),

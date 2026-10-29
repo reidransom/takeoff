@@ -228,6 +228,7 @@ dependencies = [
  "deploy-core",
  "libc",
  "reqwest",
+ "serde_json",
  "tempfile",
  "walkdir",
 ]
