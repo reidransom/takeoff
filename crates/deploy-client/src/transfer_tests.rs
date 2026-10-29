@@ -7,6 +7,33 @@ use std::{
     time::Duration,
 };
 
+#[test]
+fn oversized_non_cdn_file_fails_before_any_request() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a-valid"), b"valid").unwrap();
+    let path = dir.path().join("oversized.bin");
+    File::create(&path)
+        .unwrap()
+        .set_len(MAX_SITE_FILE_BYTES + 1)
+        .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let options = PushOptions {
+        site: "local".into(),
+        cdn_prefixes: vec!["assets/".into()],
+        concurrency: 4,
+    };
+    let error = push_directory(dir.path(), &origin, &options).unwrap_err();
+    assert_eq!(error.path, PathBuf::from("oversized.bin"));
+    assert!(error.to_string().contains("exceeds 16 MiB"));
+    assert!(error.to_string().contains("--cdn-prefix"));
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+}
+
 #[derive(Clone, Copy)]
 enum Fault {
     None,

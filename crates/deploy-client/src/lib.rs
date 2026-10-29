@@ -54,8 +54,8 @@ pub struct PushOptions {
     pub cdn_prefixes: Vec<String>,
     pub concurrency: usize,
 }
-fn role(path: &str, size: u64, prefixes: &[String]) -> AssetRole {
-    if size > CHUNK_BYTES || prefixes.iter().any(|p| path.starts_with(p)) {
+fn role(path: &str, prefixes: &[String]) -> AssetRole {
+    if prefixes.iter().any(|p| path.starts_with(p)) {
         AssetRole::CdnAsset
     } else {
         AssetRole::SiteFile
@@ -91,11 +91,20 @@ fn scan(directory: &Path, options: &PushOptions) -> Result<PlanRequest, PushErro
             ));
         }
         let path = wire_path(relative)?;
-        let (size, sha256) =
-            hash_reader(open_source(entry.path()).map_err(|e| PushError::new(relative, e))?)
-                .map_err(|e| PushError::new(relative, e))?;
+        let role = role(&path, &options.cdn_prefixes);
+        let source = open_source(entry.path()).map_err(|e| PushError::new(relative, e))?;
+        if role == AssetRole::SiteFile
+            && source
+                .metadata()
+                .map_err(|e| PushError::new(relative, e))?
+                .len()
+                > MAX_SITE_FILE_BYTES
+        {
+            return Err(PushError::new(relative, "file exceeds 16 MiB and is outside every --cdn-prefix; add a matching --cdn-prefix to upload it as a CDN asset"));
+        }
+        let (size, sha256) = hash_reader(source).map_err(|e| PushError::new(relative, e))?;
         files.push(FileEntry {
-            role: role(&path, size, &options.cdn_prefixes),
+            role,
             path,
             size,
             sha256,
@@ -388,16 +397,42 @@ mod transfer_tests;
 mod tests {
     use super::*;
     #[test]
-    fn thresholds_and_prefixes() {
-        assert_eq!(role("x", 0, &[]), AssetRole::SiteFile);
-        assert_eq!(role("x", CHUNK_BYTES, &[]), AssetRole::SiteFile);
-        assert_eq!(role("x", CHUNK_BYTES + 1, &[]), AssetRole::CdnAsset);
+    fn scan_requires_explicit_cdn_prefix_for_oversized_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("asset");
+        let source = File::create(&path).unwrap();
+        let mut options = PushOptions {
+            site: "local".into(),
+            cdn_prefixes: vec![],
+            concurrency: 4,
+        };
+        for size in [0, MAX_SITE_FILE_BYTES] {
+            source.set_len(size).unwrap();
+            let request = scan(dir.path(), &options).unwrap();
+            assert_eq!(request.files[0].size, size);
+            assert_eq!(request.files[0].role, AssetRole::SiteFile);
+        }
+        source.set_len(MAX_SITE_FILE_BYTES + 1).unwrap();
+        for prefixes in [vec![], vec!["other/".into()], vec!["Asset".into()]] {
+            options.cdn_prefixes = prefixes;
+            let error = scan(dir.path(), &options).unwrap_err();
+            assert_eq!(error.path, PathBuf::from("asset"));
+            assert!(error.to_string().contains("exceeds 16 MiB"));
+            assert!(error.to_string().contains("--cdn-prefix"));
+        }
+        options.cdn_prefixes = vec!["asset".into()];
+        for size in [0, MAX_SITE_FILE_BYTES, MAX_SITE_FILE_BYTES + 1] {
+            source.set_len(size).unwrap();
+            let request = scan(dir.path(), &options).unwrap();
+            assert_eq!(request.files[0].size, size);
+            assert_eq!(request.files[0].role, AssetRole::CdnAsset);
+        }
         assert_eq!(
-            role("assets/rev/logo", 1, &["assets/rev/".into()]),
+            role("assets/rev/logo", &["assets/rev/".into()]),
             AssetRole::CdnAsset
         );
         assert_eq!(
-            role("assets/revision/logo", 1, &["assets/rev/".into()]),
+            role("assets/revision/logo", &["assets/rev/".into()]),
             AssetRole::SiteFile
         );
     }
