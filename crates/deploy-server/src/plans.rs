@@ -15,7 +15,6 @@ pub fn id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 pub struct State {
-    pub root: File,
     pub cas: File,
     pub candidates: File,
     pub work: File,
@@ -64,7 +63,6 @@ impl State {
         let work = storage::subdirectory(&root, "work")?;
         let multipart_root = storage::subdirectory(&work, "multipart")?;
         Ok(Self {
-            root,
             cas,
             candidates,
             work,

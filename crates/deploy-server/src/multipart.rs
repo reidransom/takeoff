@@ -216,7 +216,7 @@ mod tests {
         let mut cx = Context::from_waker(Waker::noop());
         assert!(incoming.as_mut().poll(&mut cx).is_pending());
         let request = CompleteMultipartRequest {
-            plan_id: plan.plan_id,
+            plan_id: plan.plan_id.clone(),
             upload_id: upload_id.clone(),
             key: key.clone(),
             sha256: hash_reader(&data[..]).unwrap().1,
@@ -236,6 +236,8 @@ mod tests {
         };
         let mut completing = std::pin::pin!(complete(State(state.clone()), Json(request)));
         assert!(completing.as_mut().poll(&mut cx).is_pending());
+        let mut finishing = Box::pin(crate::finalize::finalize(State(state.clone()), Path(plan.plan_id.clone())));
+        assert!(finishing.as_mut().poll(&mut cx).is_pending());
         writer
             .write_all(&data[CHUNK_BYTES as usize..])
             .await
@@ -243,6 +245,8 @@ mod tests {
         writer.shutdown().await.unwrap();
         assert_eq!(incoming.await.unwrap().0, StatusCode::OK);
         assert_eq!(completing.await.unwrap(), StatusCode::OK);
+        assert_eq!(finishing.await.unwrap().0.assets, plan.assets.iter().map(|a| a.url.clone()).collect::<Vec<_>>());
+        assert_eq!(part(State(state.clone()), Path((upload_id.clone(), 2)), Body::from("x")).await.err(), Some(StatusCode::CONFLICT));
         assert_eq!(
             hash_reader(storage::read(&state.cdn, key).unwrap()).unwrap(),
             (data.len() as u64, hash_reader(&data[..]).unwrap().1)
