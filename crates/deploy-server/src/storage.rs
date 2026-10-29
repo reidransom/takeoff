@@ -68,6 +68,7 @@ pub fn subdirectory(root: &File, path: &str) -> io::Result<File> {
                 return Err(e);
             }
         }
+        current.sync_all()?;
         current = open_at(&current, &n, libc::O_RDONLY | libc::O_DIRECTORY, 0)?;
     }
     Ok(current)
@@ -165,7 +166,7 @@ impl Temporary {
         }
         match error {
             Some(error) => Err(error),
-            None => Ok(()),
+            None => dir.sync_all(),
         }
     }
 }
@@ -245,10 +246,129 @@ pub fn inventory(root: &File) -> io::Result<Vec<String>> {
     out.sort();
     Ok(out)
 }
+/// Return a verified, rewound blob. A corrupt existing entry is never a miss.
+pub fn blob(root: &File, digest: &str, size: u64) -> io::Result<Option<File>> {
+    use std::io::{Seek, SeekFrom};
+    let path = blob_path(digest)?;
+    let mut file = match read(root, &path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if deploy_core::hash_reader(&mut file)? != (size, digest.to_owned()) {
+        return Err(io::Error::other("corrupt CAS blob"));
+    }
+    file.seek(SeekFrom::Start(0))?;
+    Ok(Some(file))
+}
+pub fn blob_path(digest: &str) -> io::Result<String> {
+    deploy_core::validate_digest(digest).map_err(io::Error::other)?;
+    Ok(format!("{}/{digest}", &digest[..2]))
+}
+/// Verify before creating the sole public link; linkat cannot replace a winner.
+pub fn install_blob(mut temp: Temporary, root: &File, digest: &str, size: u64) -> io::Result<()> {
+    use std::io::{Seek, SeekFrom};
+    let path = blob_path(digest)?;
+    if size > deploy_core::MAX_SITE_FILE_BYTES {
+        return Err(io::Error::other("oversized CAS blob"));
+    }
+    temp.file.seek(SeekFrom::Start(0))?;
+    if deploy_core::hash_reader(&mut temp.file)? != (size, digest.to_owned()) {
+        return Err(io::Error::other("invalid CAS content"));
+    }
+    temp.file.sync_all()?;
+    let (dir, leaf) = parent(root, &path, true)?;
+    let source = name(&format!("/proc/self/fd/{}", temp.file.as_raw_fd()))?;
+    // SAFETY: all descriptors and names are live; linkat is atomic/no-replace.
+    if unsafe { libc::linkat(libc::AT_FDCWD, source.as_ptr(), dir.as_raw_fd(), leaf.as_ptr(), libc::AT_SYMLINK_FOLLOW) } < 0 {
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::AlreadyExists {
+            return Err(e);
+        }
+        if blob(root, digest, size)?.is_none() {
+            return Err(io::Error::other("CAS winner disappeared"));
+        }
+    }
+    dir.sync_all()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::{Read, Write};
+    #[test]
+    fn immutable_cas_and_racing_installs() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = directory(dir.path()).unwrap();
+        let data = b"verified";
+        let (size, digest) = deploy_core::hash_reader(&data[..]).unwrap();
+        assert!(blob(&root, &digest, size).unwrap().is_none());
+        let barrier = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    let mut t = Temporary::new(&root).unwrap();
+                    t.file.write_all(data).unwrap();
+                    barrier.wait();
+                    install_blob(t, &root, &digest, size).unwrap();
+                });
+            }
+        });
+        let inode = blob(&root, &digest, size).unwrap().unwrap().metadata().unwrap().ino();
+        let mut duplicate = Temporary::new(&root).unwrap();
+        duplicate.file.write_all(data).unwrap();
+        install_blob(duplicate, &root, &digest, size).unwrap();
+        assert_eq!(blob(&root, &digest, size).unwrap().unwrap().metadata().unwrap().ino(), inode);
+        for bad in [&b"invalid!"[..], &b""[..], &b"verified-long"[..]] {
+            let mut t = Temporary::new(&root).unwrap();
+            t.file.write_all(bad).unwrap();
+            assert!(install_blob(t, &root, &digest, size).is_err());
+        }
+        assert_eq!(deploy_core::hash_reader(blob(&root, &digest, size).unwrap().unwrap()).unwrap(), (size, digest.clone()));
+        assert_eq!(inventory(&root).unwrap(), vec![blob_path(&digest).unwrap()]);
+        std::fs::write(dir.path().join(blob_path(&digest).unwrap()), b"corrupt!").unwrap();
+        assert!(blob(&root, &digest, size).is_err());
+    }
+    #[test]
+    fn cas_boundaries_and_unsafe_entries() {
+        for size in [0, deploy_core::MAX_SITE_FILE_BYTES as usize] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = directory(dir.path()).unwrap();
+            let bytes = vec![9; size];
+            let (_, digest) = deploy_core::hash_reader(&bytes[..]).unwrap();
+            let mut t = Temporary::new(&root).unwrap();
+            t.file.write_all(&bytes).unwrap();
+            install_blob(t, &root, &digest, size as u64).unwrap();
+            assert_eq!(deploy_core::hash_reader(blob(&root, &digest, size as u64).unwrap().unwrap()).unwrap(), (size as u64, digest));
+        }
+        for unsafe_shard in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = directory(&dir.path().join("root")).unwrap();
+            let (_, digest) = deploy_core::hash_reader(&b"x"[..]).unwrap();
+            let shard = dir.path().join("root").join(&digest[..2]);
+            let outside = dir.path().join("outside");
+            std::fs::create_dir(&outside).unwrap();
+            if unsafe_shard {
+                std::os::unix::fs::symlink(&outside, shard).unwrap();
+            } else {
+                std::fs::create_dir(&shard).unwrap();
+                std::os::unix::fs::symlink(&outside, shard.join(&digest)).unwrap();
+            }
+            assert!(blob(&root, &digest, 1).is_err());
+            let mut t = Temporary::new(&root).unwrap();
+            t.file.write_all(b"x").unwrap();
+            assert!(install_blob(t, &root, &digest, 1).is_err());
+            assert!(inventory(&directory(&outside).unwrap()).unwrap().is_empty());
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = directory(dir.path()).unwrap();
+        let (_, digest) = deploy_core::hash_reader(&b"x"[..]).unwrap();
+        subdirectory(&root, &digest[..2]).unwrap();
+        let fifo = name(dir.path().join(blob_path(&digest).unwrap()).to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        assert!(blob(&root, &digest, 1).is_err());
+    }
     #[test]
     fn replacement_and_confinement() {
         let base = tempfile::tempdir().unwrap();
