@@ -16,6 +16,9 @@ pub fn id() -> String {
 }
 pub struct State {
     pub root: File,
+    pub cas: File,
+    pub candidates: File,
+    pub work: File,
     pub cdn: File,
     pub multipart_root: File,
     pub origin: String,
@@ -24,7 +27,7 @@ pub struct State {
 }
 #[derive(Default)]
 pub struct Registry {
-    pub identity: Option<(String, Vec<FileEntry>)>,
+    pub identity: Option<String>,
     pub plans: HashMap<String, Arc<Plan>>,
 }
 pub struct Plan {
@@ -32,6 +35,10 @@ pub struct Plan {
     pub response: PlanResponse,
     pub singles: HashMap<String, FileEntry>,
     pub multiparts: HashMap<String, Arc<Multipart>>,
+    pub blobs: std::collections::BTreeMap<String, u64>,
+    /// Lock order: lifecycle -> multipart gate -> accepted part -> shared writes.
+    /// Writers hold a read guard through installation; finalization holds write.
+    pub lifecycle: RwLock<Option<ReleaseManifest>>,
 }
 pub struct Multipart {
     pub entry: FileEntry,
@@ -42,10 +49,16 @@ pub struct Multipart {
     pub accepted: Vec<Mutex<Option<String>>>,
 }
 impl State {
-    pub fn new(root: File, cdn: File, staging: File, origin: String) -> std::io::Result<Self> {
-        let multipart_root = storage::subdirectory(&staging, "multipart")?;
+    pub fn new(root: File, cdn: File, origin: String) -> std::io::Result<Self> {
+        let cas = storage::subdirectory(&root, "blobs/sha256")?;
+        let candidates = storage::subdirectory(&root, "staging")?;
+        let work = storage::subdirectory(&root, "work")?;
+        let multipart_root = storage::subdirectory(&work, "multipart")?;
         Ok(Self {
             root,
+            cas,
+            candidates,
+            work,
             cdn,
             multipart_root,
             origin,
@@ -71,7 +84,7 @@ pub async fn plan(
     {
         let registry = state.registry.lock().await;
         if let Some(identity) = &registry.identity {
-            if identity.0 != request.site || identity.1 != request.files {
+            if identity != &request.site {
                 return Err(StatusCode::BAD_REQUEST);
             }
         }
@@ -79,16 +92,22 @@ pub async fn plan(
     let plan_id = id();
     let mut response = PlanResponse {
         plan_id: plan_id.clone(),
-        missing_blobs: site_blobs(&request.files),
+        missing_blobs: vec![],
         assets: vec![],
         cdn_uploads: vec![],
     };
+    let blobs: std::collections::BTreeMap<_, _> = site_blobs(&request.files)
+        .into_iter().map(|blob| (blob.sha256, blob.size)).collect();
+    for (sha256, size) in &blobs {
+        if storage::blob(&state.cas, sha256, *size).map_err(bad)?.is_none() {
+            response.missing_blobs.push(Blob { sha256: sha256.clone(), size: *size });
+        }
+    }
     let mut singles = HashMap::new();
     let mut multiparts = HashMap::new();
     let mut keys = std::collections::HashSet::new();
     for entry in &request.files {
         if entry.role == AssetRole::SiteFile {
-            storage::check(&state.root, &entry.path).map_err(bad)?;
             continue;
         }
         let key = cdn_object_key(&request.site, &entry.path, &entry.sha256).map_err(bad)?;
@@ -167,14 +186,16 @@ pub async fn plan(
         response: response.clone(),
         singles,
         multiparts,
+        blobs,
+        lifecycle: RwLock::new(None),
     });
     let mut registry = state.registry.lock().await;
     if let Some(identity) = &registry.identity {
-        if identity.0 != request.site || identity.1 != request.files {
+        if identity != &request.site {
             return Err(StatusCode::BAD_REQUEST);
         }
     }
-    registry.identity = Some((request.site, request.files));
+    registry.identity = Some(request.site);
     registry.plans.insert(plan_id, saved);
     Ok(Json(response))
 }
@@ -186,7 +207,6 @@ mod tests {
             State::new(
                 storage::directory(&dir.join("site")).unwrap(),
                 storage::directory(&dir.join("cdn")).unwrap(),
-                storage::directory(&dir.join("stage")).unwrap(),
                 "http://127.0.0.1:1".into(),
             )
             .unwrap(),
@@ -252,8 +272,37 @@ mod tests {
         assert!(c.cdn_uploads.is_empty());
         assert_eq!(c.assets.len(), 2);
         r.files.pop();
-        assert!(plan(axum::extract::State(s.clone()), Json(r))
-            .await
-            .is_err());
+        assert!(plan(axum::extract::State(s.clone()), Json(r)).await.is_ok());
+        let mut foreign = request();
+        foreign.site = "other".into();
+        assert_eq!(plan(axum::extract::State(s.clone()), Json(foreign)).await.err(), Some(StatusCode::BAD_REQUEST));
+    }
+    #[tokio::test]
+    async fn changing_site_inventories_and_verified_cas() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let s = state(dir.path());
+        let mut r = request();
+        r.files[0].role = AssetRole::SiteFile;
+        let mut alias = r.files[0].clone();
+        alias.path = "alias".into();
+        r.files.push(alias);
+        let a = plan(axum::extract::State(s.clone()), Json(r.clone())).await.unwrap().0;
+        assert_eq!(a.missing_blobs, vec![Blob { sha256: r.files[0].sha256.clone(), size: 3 }]);
+        let mut t = storage::Temporary::new(&s.cas).unwrap();
+        t.file.write_all(b"abc").unwrap();
+        storage::install_blob(t, &s.cas, &r.files[0].sha256, 3).unwrap();
+        r.files.remove(0);
+        let b = plan(axum::extract::State(s.clone()), Json(r.clone())).await.unwrap().0;
+        assert!(b.missing_blobs.is_empty());
+        assert_eq!(s.get(&a.plan_id).await.unwrap().request.files.len(), 2);
+        assert_eq!(s.get(&b.plan_id).await.unwrap().request.files.len(), 1);
+        r.files.clear();
+        assert!(plan(axum::extract::State(s.clone()), Json(r)).await.unwrap().0.missing_blobs.is_empty());
+        let blob = &a.missing_blobs[0];
+        std::fs::write(dir.path().join("site/blobs/sha256").join(storage::blob_path(&blob.sha256).unwrap()), b"bad").unwrap();
+        let mut r = request();
+        r.files[0].role = AssetRole::SiteFile;
+        assert_eq!(plan(axum::extract::State(s), Json(r)).await.err(), Some(StatusCode::BAD_REQUEST));
     }
 }

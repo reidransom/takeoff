@@ -110,7 +110,6 @@ mod tests {
             plans::State::new(
                 storage::directory(&dir.path().join("root")).unwrap(),
                 storage::directory(&dir.path().join("cdn")).unwrap(),
-                storage::directory(&dir.path().join("stage")).unwrap(),
                 "http://127.0.0.1:1".into(),
             )
             .unwrap(),

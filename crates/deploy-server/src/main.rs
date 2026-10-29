@@ -14,7 +14,7 @@ use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 struct Cli {
     #[arg(long)]
     listen: SocketAddr,
-    #[arg(long)]
+    #[arg(long, help = "Private CAS and candidate storage root (use a fresh root for cutover)")]
     root: PathBuf,
     #[arg(long)]
     cdn_root: PathBuf,
@@ -32,18 +32,18 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     }
     let root = storage::directory(&cli.root)?;
     let cdn = storage::directory(&cli.cdn_root)?;
-    let stage = cli.root.with_file_name(format!(
-        "{}.staging",
-        cli.root
-            .file_name()
-            .ok_or("root must have a name")?
-            .to_string_lossy()
-    ));
+    let root_path = cli.root.canonicalize()?;
+    let cdn_path = cli.cdn_root.canonicalize()?;
+    if root_path.starts_with(&cdn_path) || cdn_path.starts_with(&root_path) {
+        return Err("root and cdn-root must be disjoint directories".into());
+    }
+    if storage::inventory(&root)?.iter().any(|p| !p.starts_with("blobs/") && !p.starts_with("staging/") && !p.starts_with("work/")) {
+        return Err("root contains an old mutable tree; use a fresh transfer root".into());
+    }
     let listener = tokio::net::TcpListener::bind(cli.listen).await?;
     let state = Arc::new(plans::State::new(
         root,
         cdn,
-        storage::directory(&stage)?,
         format!("http://{}", listener.local_addr()?),
     )?);
     let app = Router::new()
