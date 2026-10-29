@@ -21,7 +21,11 @@ async fn find(state: &plans::State, id: &str) -> Result<(Arc<plans::Plan>, Arc<p
         .await
         .plans
         .values()
-        .find_map(|p| p.multiparts.get(id).map(|upload| (p.clone(), upload.clone())))
+        .find_map(|p| {
+            p.multiparts
+                .get(id)
+                .map(|upload| (p.clone(), upload.clone()))
+        })
         .ok_or(StatusCode::NOT_FOUND)
 }
 pub async fn part(
@@ -49,10 +53,11 @@ pub async fn complete(
 ) -> Result<StatusCode> {
     let plan = state.get(&request.plan_id).await?;
     let _pending = plan.pending().await?;
-    let upload = plan.multiparts.get(&request.upload_id).ok_or(StatusCode::BAD_REQUEST)?;
-    if upload.key != request.key
-        || upload.entry.sha256 != request.sha256
-    {
+    let upload = plan
+        .multiparts
+        .get(&request.upload_id)
+        .ok_or(StatusCode::BAD_REQUEST)?;
+    if upload.key != request.key || upload.entry.sha256 != request.sha256 {
         return Err(StatusCode::BAD_REQUEST);
     }
     let _gate = upload.gate.write().await;
@@ -185,8 +190,20 @@ mod tests {
         assert!(storage::inventory(&s.multipart_root).unwrap().is_empty());
         let saved = s.get(&p.plan_id).await.unwrap();
         *saved.lifecycle.write().await = Some(manifest_for(&p.plan_id, &saved.request, &p.assets));
-        assert_eq!(part(State(s.clone()), Path((upload_id.clone(), 1)), Body::from("x")).await.err(), Some(StatusCode::CONFLICT));
-        assert_eq!(complete(State(s.clone()), Json(req)).await.err(), Some(StatusCode::CONFLICT));
+        assert_eq!(
+            part(
+                State(s.clone()),
+                Path((upload_id.clone(), 1)),
+                Body::from("x")
+            )
+            .await
+            .err(),
+            Some(StatusCode::CONFLICT)
+        );
+        assert_eq!(
+            complete(State(s.clone()), Json(req)).await.err(),
+            Some(StatusCode::CONFLICT)
+        );
     }
     #[tokio::test]
     async fn completion_waits_for_inflight_part() {
@@ -236,7 +253,10 @@ mod tests {
         };
         let mut completing = std::pin::pin!(complete(State(state.clone()), Json(request)));
         assert!(completing.as_mut().poll(&mut cx).is_pending());
-        let mut finishing = Box::pin(crate::finalize::finalize(State(state.clone()), Path(plan.plan_id.clone())));
+        let mut finishing = Box::pin(crate::finalize::finalize(
+            State(state.clone()),
+            Path(plan.plan_id.clone()),
+        ));
         assert!(finishing.as_mut().poll(&mut cx).is_pending());
         writer
             .write_all(&data[CHUNK_BYTES as usize..])
@@ -245,8 +265,23 @@ mod tests {
         writer.shutdown().await.unwrap();
         assert_eq!(incoming.await.unwrap().0, StatusCode::OK);
         assert_eq!(completing.await.unwrap(), StatusCode::OK);
-        assert_eq!(finishing.await.unwrap().0.assets, plan.assets.iter().map(|a| a.url.clone()).collect::<Vec<_>>());
-        assert_eq!(part(State(state.clone()), Path((upload_id.clone(), 2)), Body::from("x")).await.err(), Some(StatusCode::CONFLICT));
+        assert_eq!(
+            finishing.await.unwrap().0.assets,
+            plan.assets
+                .iter()
+                .map(|a| a.url.clone())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            part(
+                State(state.clone()),
+                Path((upload_id.clone(), 2)),
+                Body::from("x")
+            )
+            .await
+            .err(),
+            Some(StatusCode::CONFLICT)
+        );
         assert_eq!(
             hash_reader(storage::read(&state.cdn, key).unwrap()).unwrap(),
             (data.len() as u64, hash_reader(&data[..]).unwrap().1)

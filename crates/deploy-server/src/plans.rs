@@ -40,7 +40,9 @@ pub struct Plan {
     pub lifecycle: RwLock<Option<ReleaseManifest>>,
 }
 impl Plan {
-    pub async fn pending(&self) -> Result<tokio::sync::RwLockReadGuard<'_, Option<ReleaseManifest>>> {
+    pub async fn pending(
+        &self,
+    ) -> Result<tokio::sync::RwLockReadGuard<'_, Option<ReleaseManifest>>> {
         let guard = self.lifecycle.read().await;
         if guard.is_some() {
             return Err(StatusCode::CONFLICT);
@@ -104,10 +106,18 @@ pub async fn plan(
         cdn_uploads: vec![],
     };
     let blobs: std::collections::BTreeMap<_, _> = site_blobs(&request.files)
-        .into_iter().map(|blob| (blob.sha256, blob.size)).collect();
+        .into_iter()
+        .map(|blob| (blob.sha256, blob.size))
+        .collect();
     for (sha256, size) in &blobs {
-        if storage::blob(&state.cas, sha256, *size).map_err(bad)?.is_none() {
-            response.missing_blobs.push(Blob { sha256: sha256.clone(), size: *size });
+        if storage::blob(&state.cas, sha256, *size)
+            .map_err(bad)?
+            .is_none()
+        {
+            response.missing_blobs.push(Blob {
+                sha256: sha256.clone(),
+                size: *size,
+            });
         }
     }
     let mut singles = HashMap::new();
@@ -282,7 +292,12 @@ mod tests {
         assert!(plan(axum::extract::State(s.clone()), Json(r)).await.is_ok());
         let mut foreign = request();
         foreign.site = "other".into();
-        assert_eq!(plan(axum::extract::State(s.clone()), Json(foreign)).await.err(), Some(StatusCode::BAD_REQUEST));
+        assert_eq!(
+            plan(axum::extract::State(s.clone()), Json(foreign))
+                .await
+                .err(),
+            Some(StatusCode::BAD_REQUEST)
+        );
     }
     #[tokio::test]
     async fn changing_site_inventories_and_verified_cas() {
@@ -294,22 +309,48 @@ mod tests {
         let mut alias = r.files[0].clone();
         alias.path = "alias".into();
         r.files.push(alias);
-        let a = plan(axum::extract::State(s.clone()), Json(r.clone())).await.unwrap().0;
-        assert_eq!(a.missing_blobs, vec![Blob { sha256: r.files[0].sha256.clone(), size: 3 }]);
+        let a = plan(axum::extract::State(s.clone()), Json(r.clone()))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(
+            a.missing_blobs,
+            vec![Blob {
+                sha256: r.files[0].sha256.clone(),
+                size: 3
+            }]
+        );
         let mut t = storage::Temporary::new(&s.cas).unwrap();
         t.file.write_all(b"abc").unwrap();
         storage::install_blob(t, &s.cas, &r.files[0].sha256, 3).unwrap();
         r.files.remove(0);
-        let b = plan(axum::extract::State(s.clone()), Json(r.clone())).await.unwrap().0;
+        let b = plan(axum::extract::State(s.clone()), Json(r.clone()))
+            .await
+            .unwrap()
+            .0;
         assert!(b.missing_blobs.is_empty());
         assert_eq!(s.get(&a.plan_id).await.unwrap().request.files.len(), 2);
         assert_eq!(s.get(&b.plan_id).await.unwrap().request.files.len(), 1);
         r.files.clear();
-        assert!(plan(axum::extract::State(s.clone()), Json(r)).await.unwrap().0.missing_blobs.is_empty());
+        assert!(plan(axum::extract::State(s.clone()), Json(r))
+            .await
+            .unwrap()
+            .0
+            .missing_blobs
+            .is_empty());
         let blob = &a.missing_blobs[0];
-        std::fs::write(dir.path().join("site/blobs/sha256").join(storage::blob_path(&blob.sha256).unwrap()), b"bad").unwrap();
+        std::fs::write(
+            dir.path()
+                .join("site/blobs/sha256")
+                .join(storage::blob_path(&blob.sha256).unwrap()),
+            b"bad",
+        )
+        .unwrap();
         let mut r = request();
         r.files[0].role = AssetRole::SiteFile;
-        assert_eq!(plan(axum::extract::State(s), Json(r)).await.err(), Some(StatusCode::BAD_REQUEST));
+        assert_eq!(
+            plan(axum::extract::State(s), Json(r)).await.err(),
+            Some(StatusCode::BAD_REQUEST)
+        );
     }
 }

@@ -80,7 +80,8 @@ pub struct Blob {
 }
 /// Unique site content, independent of the paths that reference it.
 pub fn site_blobs(files: &[FileEntry]) -> Vec<Blob> {
-    files.iter()
+    files
+        .iter()
         .filter(|f| f.role == AssetRole::SiteFile)
         .map(|f| (f.sha256.clone(), f.size))
         .collect::<BTreeMap<_, _>>()
@@ -355,8 +356,21 @@ mod tests {
             b.path = "nested/alias".into();
             let r = req(vec![b.clone(), a.clone()]);
             let files = canonical_inventory(&r).unwrap();
-            assert_eq!(site_blobs(&files), vec![Blob { sha256: a.sha256.clone(), size }]);
-            assert_eq!(manifest_for("candidate", &r, &[]).files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), vec!["nested/alias", "release.json"]);
+            assert_eq!(
+                site_blobs(&files),
+                vec![Blob {
+                    sha256: a.sha256.clone(),
+                    size
+                }]
+            );
+            assert_eq!(
+                manifest_for("candidate", &r, &[])
+                    .files
+                    .iter()
+                    .map(|f| f.path.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["nested/alias", "release.json"]
+            );
             b.size += 1;
             assert!(canonical_inventory(&req(vec![a.clone(), b.clone()])).is_err());
             b.role = AssetRole::CdnAsset;
@@ -364,7 +378,10 @@ mod tests {
         }
         a.size = 0;
         a.path = "release.json/child".into();
-        assert_eq!(canonical_inventory(&req(vec![a])).unwrap()[0].path, "release.json/child");
+        assert_eq!(
+            canonical_inventory(&req(vec![a])).unwrap()[0].path,
+            "release.json/child"
+        );
     }
     #[test]
     fn aliases_and_keys() {

@@ -188,7 +188,14 @@ fn put(
 ) -> Result<Response, PushError> {
     let (reader, count) =
         SliceReader::new(path, offset, length).map_err(|e| PushError::new(path, e))?;
-    if reader.reader.get_ref().metadata().map_err(|e| PushError::new(path, e))?.len() != source_size {
+    if reader
+        .reader
+        .get_ref()
+        .metadata()
+        .map_err(|e| PushError::new(path, e))?
+        .len()
+        != source_size
+    {
         return Err(PushError::new(path, "source size changed after scanning"));
     }
     let response = client
@@ -209,13 +216,26 @@ fn validate_manifest(actual: &ReleaseManifest, expected: &ReleaseManifest) -> bo
     actual.assets.sort();
     actual == *expected
 }
-fn missing_sources<'a>(request: &'a PlanRequest, plan: &PlanResponse) -> Result<Vec<&'a FileEntry>, &'static str> {
+fn missing_sources<'a>(
+    request: &'a PlanRequest,
+    plan: &PlanResponse,
+) -> Result<Vec<&'a FileEntry>, &'static str> {
     let mut seen = std::collections::BTreeSet::new();
-    plan.missing_blobs.iter().map(|blob| {
-        if !seen.insert(&blob.sha256) { return Err("duplicate missing blob"); }
-        request.files.iter().find(|f| f.role == AssetRole::SiteFile && f.sha256 == blob.sha256 && f.size == blob.size)
-            .ok_or("foreign or inconsistent missing blob")
-    }).collect()
+    plan.missing_blobs
+        .iter()
+        .map(|blob| {
+            if !seen.insert(&blob.sha256) {
+                return Err("duplicate missing blob");
+            }
+            request
+                .files
+                .iter()
+                .find(|f| {
+                    f.role == AssetRole::SiteFile && f.sha256 == blob.sha256 && f.size == blob.size
+                })
+                .ok_or("foreign or inconsistent missing blob")
+        })
+        .collect()
 }
 /// Scan and hash the complete source before planning. Finalize only after every
 /// required transfer verifies; success is a local transfer, not publication.
@@ -415,7 +435,10 @@ mod tests {
         std::fs::remove_file(dir.path().join("fifo")).unwrap();
         std::fs::create_dir(dir.path().join("release.json")).unwrap();
         std::fs::write(dir.path().join("release.json/child"), b"user content").unwrap();
-        assert_eq!(scan(dir.path(), &o).unwrap().files[0].path, "release.json/child");
+        assert_eq!(
+            scan(dir.path(), &o).unwrap().files[0].path,
+            "release.json/child"
+        );
     }
     #[test]
     fn manifest_comparison() {

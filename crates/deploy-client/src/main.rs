@@ -39,7 +39,10 @@ fn main() {
         ) {
             Ok(summary) => println!(
                 "staged {} site files ({} blobs uploaded), {} cdn assets ({} multipart chunks)",
-                summary.site_files, summary.site_blobs_uploaded, summary.cdn_assets, summary.multipart_parts
+                summary.site_files,
+                summary.site_blobs_uploaded,
+                summary.cdn_assets,
+                summary.multipart_parts
             ),
             Err(error) => {
                 eprintln!("{error}");

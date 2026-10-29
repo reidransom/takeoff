@@ -79,11 +79,7 @@ pub async fn object(
         registry
             .plans
             .values()
-            .find_map(|p| {
-                p.singles
-                    .get(&token)
-                    .map(|f| (p.clone(), f.clone()))
-            })
+            .find_map(|p| p.singles.get(&token).map(|f| (p.clone(), f.clone())))
             .ok_or(StatusCode::NOT_FOUND)?
     };
     let _pending = entry.0.pending().await?;
@@ -136,16 +132,39 @@ mod tests {
     use std::io::Read;
     async fn setup() -> (tempfile::TempDir, Arc<plans::State>, PlanResponse) {
         let dir = tempfile::tempdir().unwrap();
-        let s = Arc::new(plans::State::new(
-            storage::directory(&dir.path().join("root")).unwrap(),
-            storage::directory(&dir.path().join("cdn")).unwrap(),
-            "http://127.0.0.1:1".into(),
-        ).unwrap());
-        let entry = FileEntry { path: "a".into(), size: 3, sha256: hash_reader(&b"abc"[..]).unwrap().1, role: AssetRole::SiteFile };
+        let s = Arc::new(
+            plans::State::new(
+                storage::directory(&dir.path().join("root")).unwrap(),
+                storage::directory(&dir.path().join("cdn")).unwrap(),
+                "http://127.0.0.1:1".into(),
+            )
+            .unwrap(),
+        );
+        let entry = FileEntry {
+            path: "a".into(),
+            size: 3,
+            sha256: hash_reader(&b"abc"[..]).unwrap().1,
+            role: AssetRole::SiteFile,
+        };
         let mut alias = entry.clone();
         alias.path = "b".into();
-        let cdn = FileEntry { path: "cdn".into(), size: 1, sha256: hash_reader(&b"x"[..]).unwrap().1, role: AssetRole::CdnAsset };
-        let p = plans::plan(State(s.clone()), axum::Json(PlanRequest { site: "local".into(), target: "live".into(), files: vec![entry, alias, cdn] })).await.unwrap().0;
+        let cdn = FileEntry {
+            path: "cdn".into(),
+            size: 1,
+            sha256: hash_reader(&b"x"[..]).unwrap().1,
+            role: AssetRole::CdnAsset,
+        };
+        let p = plans::plan(
+            State(s.clone()),
+            axum::Json(PlanRequest {
+                site: "local".into(),
+                target: "live".into(),
+                files: vec![entry, alias, cdn],
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
         (dir, s, p)
     }
     #[tokio::test]
@@ -154,35 +173,104 @@ mod tests {
         let (_dir, s, p) = setup().await;
         let digest = p.missing_blobs[0].sha256.clone();
         for (id, hash, body, expected) in [
-            ("unknown".to_owned(), digest.clone(), "abc", StatusCode::NOT_FOUND),
-            (p.plan_id.clone(), "bad".into(), "abc", StatusCode::BAD_REQUEST),
-            (p.plan_id.clone(), hash_reader(&b"x"[..]).unwrap().1, "x", StatusCode::BAD_REQUEST),
-            (p.plan_id.clone(), digest.clone(), "ab", StatusCode::BAD_REQUEST),
-            (p.plan_id.clone(), digest.clone(), "bad", StatusCode::BAD_REQUEST),
-            (p.plan_id.clone(), digest.clone(), "abcd", StatusCode::PAYLOAD_TOO_LARGE),
+            (
+                "unknown".to_owned(),
+                digest.clone(),
+                "abc",
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                p.plan_id.clone(),
+                "bad".into(),
+                "abc",
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                p.plan_id.clone(),
+                hash_reader(&b"x"[..]).unwrap().1,
+                "x",
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                p.plan_id.clone(),
+                digest.clone(),
+                "ab",
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                p.plan_id.clone(),
+                digest.clone(),
+                "bad",
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                p.plan_id.clone(),
+                digest.clone(),
+                "abcd",
+                StatusCode::PAYLOAD_TOO_LARGE,
+            ),
         ] {
-            assert_eq!(site(State(s.clone()), Path((id, hash)), Body::from(body)).await.err(), Some(expected));
+            assert_eq!(
+                site(State(s.clone()), Path((id, hash)), Body::from(body))
+                    .await
+                    .err(),
+                Some(expected)
+            );
             assert!(storage::blob(&s.cas, &digest, 3).unwrap().is_none());
         }
         let (a, b) = tokio::join!(
-            site(State(s.clone()), Path((p.plan_id.clone(), digest.clone())), Body::from("abc")),
-            site(State(s.clone()), Path((p.plan_id.clone(), digest.clone())), Body::from("abc"))
+            site(
+                State(s.clone()),
+                Path((p.plan_id.clone(), digest.clone())),
+                Body::from("abc")
+            ),
+            site(
+                State(s.clone()),
+                Path((p.plan_id.clone(), digest.clone())),
+                Body::from("abc")
+            )
         );
         assert_eq!(a.unwrap(), StatusCode::NO_CONTENT);
         assert_eq!(b.unwrap(), StatusCode::NO_CONTENT);
-        let inode = storage::blob(&s.cas, &digest, 3).unwrap().unwrap().metadata().unwrap().ino();
-        site(State(s.clone()), Path((p.plan_id.clone(), digest.clone())), Body::from("abc")).await.unwrap();
-        assert_eq!(storage::blob(&s.cas, &digest, 3).unwrap().unwrap().metadata().unwrap().ino(), inode);
+        let inode = storage::blob(&s.cas, &digest, 3)
+            .unwrap()
+            .unwrap()
+            .metadata()
+            .unwrap()
+            .ino();
+        site(
+            State(s.clone()),
+            Path((p.plan_id.clone(), digest.clone())),
+            Body::from("abc"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            storage::blob(&s.cas, &digest, 3)
+                .unwrap()
+                .unwrap()
+                .metadata()
+                .unwrap()
+                .ino(),
+            inode
+        );
     }
     #[tokio::test]
     async fn lifecycle_waits_for_body_and_freezes_site_and_cdn() {
-        use std::{future::Future, task::{Context, Waker}};
+        use std::{
+            future::Future,
+            task::{Context, Waker},
+        };
         use tokio::io::AsyncWriteExt;
         let (_dir, s, p) = setup().await;
         let saved = s.get(&p.plan_id).await.unwrap();
         let digest = p.missing_blobs[0].sha256.clone();
         let (mut writer, reader) = tokio::io::duplex(3);
-        let mut upload = Box::pin(site(State(s.clone()), Path((p.plan_id.clone(), digest.clone())), Body::from_stream(tokio_util::io::ReaderStream::new(reader))));
+        let mut upload = Box::pin(site(
+            State(s.clone()),
+            Path((p.plan_id.clone(), digest.clone())),
+            Body::from_stream(tokio_util::io::ReaderStream::new(reader)),
+        ));
         let mut cx = Context::from_waker(Waker::noop());
         assert!(upload.as_mut().poll(&mut cx).is_pending());
         let mut freeze = Box::pin(saved.lifecycle.write());
@@ -191,10 +279,31 @@ mod tests {
         writer.shutdown().await.unwrap();
         upload.await.unwrap();
         *freeze.await = Some(manifest_for(&p.plan_id, &saved.request, &p.assets));
-        assert_eq!(site(State(s.clone()), Path((p.plan_id.clone(), digest)), Body::from("abc")).await.err(), Some(StatusCode::CONFLICT));
-        let CdnUploadPlan::SinglePut { key, put_url, .. } = &p.cdn_uploads[0] else { panic!() };
+        assert_eq!(
+            site(
+                State(s.clone()),
+                Path((p.plan_id.clone(), digest)),
+                Body::from("abc")
+            )
+            .await
+            .err(),
+            Some(StatusCode::CONFLICT)
+        );
+        let CdnUploadPlan::SinglePut { key, put_url, .. } = &p.cdn_uploads[0] else {
+            panic!()
+        };
         let token = put_url.split("upload_token=").nth(1).unwrap();
-        assert_eq!(object(State(s), Path(key.clone()), Query(HashMap::from([("upload_token".into(), token.into())])), Body::from("x")).await.err(), Some(StatusCode::CONFLICT));
+        assert_eq!(
+            object(
+                State(s),
+                Path(key.clone()),
+                Query(HashMap::from([("upload_token".into(), token.into())])),
+                Body::from("x")
+            )
+            .await
+            .err(),
+            Some(StatusCode::CONFLICT)
+        );
     }
     #[tokio::test]
     async fn cancelled_stream_removes_temporary() {

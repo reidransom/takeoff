@@ -1,12 +1,30 @@
 use super::*;
-use std::{collections::BTreeSet, io::{BufRead, BufReader, Write}, net::TcpListener, sync::atomic::AtomicBool, time::Duration};
+use std::{
+    collections::BTreeSet,
+    io::{BufRead, BufReader, Write},
+    net::TcpListener,
+    sync::atomic::AtomicBool,
+    time::Duration,
+};
 
 #[derive(Clone, Copy)]
-enum Fault { None, Foreign, WrongSize, Duplicate, Mutation, Growth, RejectPut, RejectFinalize, WrongManifest }
+enum Fault {
+    None,
+    Foreign,
+    WrongSize,
+    Duplicate,
+    Mutation,
+    Growth,
+    RejectPut,
+    RejectFinalize,
+    WrongManifest,
+}
 
 fn exercise(fault: Fault, repeat: bool) -> (bool, Vec<String>) {
     let dir = tempfile::tempdir().unwrap();
-    for name in ["a", "alias", "release.json"] { std::fs::write(dir.path().join(name), b"abc").unwrap(); }
+    for name in ["a", "alias", "release.json"] {
+        std::fs::write(dir.path().join(name), b"abc").unwrap();
+    }
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     listener.set_nonblocking(true).unwrap();
@@ -20,10 +38,15 @@ fn exercise(fault: Fault, repeat: bool) -> (bool, Vec<String>) {
         while !stop.load(Ordering::SeqCst) {
             let socket = match listener.accept() {
                 Ok((s, _)) => s,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => { std::thread::sleep(Duration::from_millis(1)); continue; },
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(1));
+                    continue;
+                }
                 Err(e) => panic!("{e}"),
             };
-            socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
             let mut r = BufReader::new(socket);
             let mut first = String::new();
             r.read_line(&mut first).unwrap();
@@ -32,46 +55,79 @@ fn exercise(fault: Fault, repeat: bool) -> (bool, Vec<String>) {
             calls.push(format!("{method} {path}"));
             let mut length = 0;
             loop {
-                let mut line = String::new(); r.read_line(&mut line).unwrap();
-                if line == "\r\n" { break; }
-                if let Some((k, v)) = line.split_once(':') { if k.eq_ignore_ascii_case("content-length") { length = v.trim().parse().unwrap(); } }
+                let mut line = String::new();
+                r.read_line(&mut line).unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':') {
+                    if k.eq_ignore_ascii_case("content-length") {
+                        length = v.trim().parse().unwrap();
+                    }
+                }
             }
-            let mut body = vec![0; length]; r.read_exact(&mut body).unwrap();
+            let mut body = vec![0; length];
+            r.read_exact(&mut body).unwrap();
             let mut status = 200;
             let mut response = vec![];
             if path == "/v0/plan" {
                 let request: PlanRequest = serde_json::from_slice(&body).unwrap();
-                let mut missing = site_blobs(&request.files).into_iter().filter(|b| !blobs.contains(&b.sha256)).collect::<Vec<_>>();
+                let mut missing = site_blobs(&request.files)
+                    .into_iter()
+                    .filter(|b| !blobs.contains(&b.sha256))
+                    .collect::<Vec<_>>();
                 match fault {
                     Fault::Foreign => missing[0].sha256 = "f".repeat(64),
                     Fault::WrongSize => missing[0].size += 1,
                     Fault::Duplicate => missing.push(missing[0].clone()),
                     Fault::Mutation => std::fs::write(source.join("a"), b"bad").unwrap(),
                     Fault::Growth => std::fs::write(source.join("a"), b"long").unwrap(),
-                    _ => {},
+                    _ => {}
                 }
                 saved = Some(request);
-                response = serde_json::to_vec(&PlanResponse { plan_id: "plan".into(), missing_blobs: missing, assets: vec![], cdn_uploads: vec![] }).unwrap();
+                response = serde_json::to_vec(&PlanResponse {
+                    plan_id: "plan".into(),
+                    missing_blobs: missing,
+                    assets: vec![],
+                    cdn_uploads: vec![],
+                })
+                .unwrap();
             } else if method == "PUT" {
                 let digest = path.rsplit('/').next().unwrap();
-                if matches!(fault, Fault::RejectPut) || hash_reader(&body[..]).unwrap().1 != digest { status = 400; }
-                else { blobs.insert(digest.to_owned()); status = 204; }
+                if matches!(fault, Fault::RejectPut) || hash_reader(&body[..]).unwrap().1 != digest
+                {
+                    status = 400;
+                } else {
+                    blobs.insert(digest.to_owned());
+                    status = 204;
+                }
             } else if path.ends_with("/finalize") {
                 let request = saved.as_ref().unwrap();
-                assert!(site_blobs(&request.files).iter().all(|b| blobs.contains(&b.sha256)));
-                if matches!(fault, Fault::RejectFinalize) { status = 400; }
-                else {
+                assert!(site_blobs(&request.files)
+                    .iter()
+                    .all(|b| blobs.contains(&b.sha256)));
+                if matches!(fault, Fault::RejectFinalize) {
+                    status = 400;
+                } else {
                     let mut manifest = manifest_for("plan", request, &[]);
-                    if matches!(fault, Fault::WrongManifest) { manifest.files[0].sha256 = "f".repeat(64); }
+                    if matches!(fault, Fault::WrongManifest) {
+                        manifest.files[0].sha256 = "f".repeat(64);
+                    }
                     response = serde_json::to_vec(&manifest).unwrap();
                 }
-            } else { panic!("unexpected route {path}"); }
+            } else {
+                panic!("unexpected route {path}");
+            }
             write!(r.get_mut(), "HTTP/1.1 {status} Result\r\nContent-Length: {}\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n", response.len()).unwrap();
             r.get_mut().write_all(&response).unwrap();
         }
         calls
     });
-    let options = PushOptions { site: "local".into(), cdn_prefixes: vec![], concurrency: 4 };
+    let options = PushOptions {
+        site: "local".into(),
+        cdn_prefixes: vec![],
+        concurrency: 4,
+    };
     let result = push_directory(dir.path(), &origin, &options);
     let ok = result.is_ok();
     if let Ok(summary) = result {

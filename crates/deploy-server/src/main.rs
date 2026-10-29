@@ -14,7 +14,10 @@ use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 struct Cli {
     #[arg(long)]
     listen: SocketAddr,
-    #[arg(long, help = "Private CAS and candidate storage root (use a fresh root for cutover)")]
+    #[arg(
+        long,
+        help = "Private CAS and candidate storage root (use a fresh root for cutover)"
+    )]
     root: PathBuf,
     #[arg(long)]
     cdn_root: PathBuf,
@@ -37,7 +40,10 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     if root_path.starts_with(&cdn_path) || cdn_path.starts_with(&root_path) {
         return Err("root and cdn-root must be disjoint directories".into());
     }
-    if storage::inventory(&root)?.iter().any(|p| !p.starts_with("blobs/") && !p.starts_with("staging/") && !p.starts_with("work/")) {
+    if storage::inventory(&root)?
+        .iter()
+        .any(|p| !p.starts_with("blobs/") && !p.starts_with("staging/") && !p.starts_with("work/"))
+    {
         return Err("root contains an old mutable tree; use a fresh transfer root".into());
     }
     let listener = tokio::net::TcpListener::bind(cli.listen).await?;
@@ -65,4 +71,48 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         })
         .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn rejects_overlapping_roots_and_legacy_content() {
+        let d = tempfile::tempdir().unwrap();
+        for (root, cdn) in [
+            (d.path().join("same"), d.path().join("same")),
+            (d.path().join("ancestor"), d.path().join("ancestor/cdn")),
+            (d.path().join("reverse/root"), d.path().join("reverse")),
+        ] {
+            let error = run(Cli {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                root,
+                cdn_root: cdn,
+            })
+            .await
+            .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "root and cdn-root must be disjoint directories"
+            );
+        }
+        let root = d.path().join("legacy");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("release.json"), b"old metadata").unwrap();
+        assert_eq!(
+            run(Cli {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                root: root.clone(),
+                cdn_root: d.path().join("cdn")
+            })
+            .await
+            .unwrap_err()
+            .to_string(),
+            "root contains an old mutable tree; use a fresh transfer root"
+        );
+        assert_eq!(
+            std::fs::read(root.join("release.json")).unwrap(),
+            b"old metadata"
+        );
+    }
 }

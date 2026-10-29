@@ -23,7 +23,12 @@ fn transient(error: &PushError) -> bool {
     }
     false
 }
-fn upload(client: &Client, path: &Path, part: &PresignedPart, source_size: u64) -> Result<CompletedPart, PushError> {
+fn upload(
+    client: &Client,
+    path: &Path,
+    part: &PresignedPart,
+    source_size: u64,
+) -> Result<CompletedPart, PushError> {
     for attempt in 0..3 {
         match put(
             client,

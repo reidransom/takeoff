@@ -64,7 +64,9 @@ pub fn open_directory(root: &File, path: &str) -> io::Result<File> {
 pub fn sync_tree(root: &File) -> io::Result<()> {
     entries(root, |n| {
         match kind(root, n)? {
-            Some(libc::S_IFDIR) => sync_tree(&open_at(root, n, libc::O_RDONLY | libc::O_DIRECTORY, 0)?)?,
+            Some(libc::S_IFDIR) => {
+                sync_tree(&open_at(root, n, libc::O_RDONLY | libc::O_DIRECTORY, 0)?)?
+            }
             Some(libc::S_IFREG) => open_at(root, n, libc::O_RDONLY, 0)?.sync_all()?,
             _ => return Err(io::Error::other("unsafe sync entry")),
         }
@@ -205,33 +207,55 @@ fn entries(dir: &File, mut visit: impl FnMut(&CStr) -> io::Result<()>) -> io::Re
     let raw = open_at(dir, c".", libc::O_RDONLY | libc::O_DIRECTORY, 0)?.into_raw_fd();
     let stream = unsafe { libc::fdopendir(raw) };
     if stream.is_null() {
-        unsafe { libc::close(raw); }
+        unsafe {
+            libc::close(raw);
+        }
         return Err(io::Error::last_os_error());
     }
     struct Entries(*mut libc::DIR);
     impl Drop for Entries {
-        fn drop(&mut self) { unsafe { libc::closedir(self.0); } }
+        fn drop(&mut self) {
+            unsafe {
+                libc::closedir(self.0);
+            }
+        }
     }
     let stream = Entries(stream);
     loop {
-        unsafe { *libc::__errno_location() = 0; }
+        unsafe {
+            *libc::__errno_location() = 0;
+        }
         let item = unsafe { libc::readdir(stream.0) };
         if item.is_null() {
             let e = io::Error::last_os_error();
-            return if e.raw_os_error() == Some(0) { Ok(()) } else { Err(e) };
+            return if e.raw_os_error() == Some(0) {
+                Ok(())
+            } else {
+                Err(e)
+            };
         }
         let n = unsafe { CStr::from_ptr((*item).d_name.as_ptr()) };
-        if n != c"." && n != c".." { visit(n)?; }
+        if n != c"." && n != c".." {
+            visit(n)?;
+        }
     }
 }
 pub fn inventory(root: &File) -> io::Result<Vec<String>> {
     fn visit(dir: &File, prefix: &str, out: &mut Vec<String>) -> io::Result<()> {
         entries(dir, |n| {
             let s = n.to_str().map_err(io::Error::other)?;
-            let path = if prefix.is_empty() { s.to_owned() } else { format!("{prefix}/{s}") };
+            let path = if prefix.is_empty() {
+                s.to_owned()
+            } else {
+                format!("{prefix}/{s}")
+            };
             match kind(dir, n)? {
                 Some(libc::S_IFREG) => out.push(path),
-                Some(libc::S_IFDIR) => visit(&open_at(dir, n, libc::O_RDONLY | libc::O_DIRECTORY, 0)?, &path, out)?,
+                Some(libc::S_IFDIR) => visit(
+                    &open_at(dir, n, libc::O_RDONLY | libc::O_DIRECTORY, 0)?,
+                    &path,
+                    out,
+                )?,
                 _ => return Err(io::Error::other("unsafe inventory entry")),
             }
             Ok(())
@@ -255,13 +279,27 @@ impl Candidate {
         if unsafe { libc::mkdirat(work.as_raw_fd(), n.as_ptr(), 0o700) } < 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(Self { root: open_at(work, &n, libc::O_RDONLY | libc::O_DIRECTORY, 0)?, parent: work.try_clone()?, name: n, installed: false })
+        Ok(Self {
+            root: open_at(work, &n, libc::O_RDONLY | libc::O_DIRECTORY, 0)?,
+            parent: work.try_clone()?,
+            name: n,
+            installed: false,
+        })
     }
     pub fn publish(mut self, candidates: &File, id: &str) -> io::Result<()> {
         let id = name(id)?;
         self.root.sync_all()?;
         // No replacement, even if a completed envelope already exists.
-        if unsafe { libc::renameat2(self.parent.as_raw_fd(), self.name.as_ptr(), candidates.as_raw_fd(), id.as_ptr(), libc::RENAME_NOREPLACE) } < 0 {
+        if unsafe {
+            libc::renameat2(
+                self.parent.as_raw_fd(),
+                self.name.as_ptr(),
+                candidates.as_raw_fd(),
+                id.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        } < 0
+        {
             return Err(io::Error::last_os_error());
         }
         self.installed = true;
@@ -274,7 +312,9 @@ fn clear_directory(root: &File) -> io::Result<()> {
         let flags = if kind(root, n)? == Some(libc::S_IFDIR) {
             clear_directory(&open_at(root, n, libc::O_RDONLY | libc::O_DIRECTORY, 0)?)?;
             libc::AT_REMOVEDIR
-        } else { 0 };
+        } else {
+            0
+        };
         if unsafe { libc::unlinkat(root.as_raw_fd(), n.as_ptr(), flags) } < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -285,11 +325,22 @@ impl Drop for Candidate {
     fn drop(&mut self) {
         if !self.installed {
             let cleanup = clear_directory(&self.root).and_then(|()| {
-                if unsafe { libc::unlinkat(self.parent.as_raw_fd(), self.name.as_ptr(), libc::AT_REMOVEDIR) } < 0 {
+                if unsafe {
+                    libc::unlinkat(
+                        self.parent.as_raw_fd(),
+                        self.name.as_ptr(),
+                        libc::AT_REMOVEDIR,
+                    )
+                } < 0
+                {
                     Err(io::Error::last_os_error())
-                } else { Ok(()) }
+                } else {
+                    Ok(())
+                }
             });
-            if let Err(e) = cleanup { eprintln!("candidate cleanup: {e}"); }
+            if let Err(e) = cleanup {
+                eprintln!("candidate cleanup: {e}");
+            }
         }
     }
 }
@@ -327,7 +378,16 @@ pub fn install_blob(mut temp: Temporary, root: &File, digest: &str, size: u64) -
     let (dir, leaf) = parent(root, &path, true)?;
     let source = name(&format!("/proc/self/fd/{}", temp.file.as_raw_fd()))?;
     // SAFETY: all descriptors and names are live; linkat is atomic/no-replace.
-    if unsafe { libc::linkat(libc::AT_FDCWD, source.as_ptr(), dir.as_raw_fd(), leaf.as_ptr(), libc::AT_SYMLINK_FOLLOW) } < 0 {
+    if unsafe {
+        libc::linkat(
+            libc::AT_FDCWD,
+            source.as_ptr(),
+            dir.as_raw_fd(),
+            leaf.as_ptr(),
+            libc::AT_SYMLINK_FOLLOW,
+        )
+    } < 0
+    {
         let e = io::Error::last_os_error();
         if e.kind() != io::ErrorKind::AlreadyExists {
             return Err(e);
@@ -359,7 +419,10 @@ mod tests {
         let b = Candidate::new(&work).unwrap();
         write(&b, b"second");
         assert!(b.publish(&candidates, "id").is_err());
-        assert_eq!(std::fs::read(d.path().join("staging/id/public/nested/file")).unwrap(), b"first");
+        assert_eq!(
+            std::fs::read(d.path().join("staging/id/public/nested/file")).unwrap(),
+            b"first"
+        );
         assert_eq!(std::fs::read_dir(d.path().join("work")).unwrap().count(), 0);
         {
             let abandoned = Candidate::new(&work).unwrap();
@@ -386,17 +449,33 @@ mod tests {
                 });
             }
         });
-        let inode = blob(&root, &digest, size).unwrap().unwrap().metadata().unwrap().ino();
+        let inode = blob(&root, &digest, size)
+            .unwrap()
+            .unwrap()
+            .metadata()
+            .unwrap()
+            .ino();
         let mut duplicate = Temporary::new(&root).unwrap();
         duplicate.file.write_all(data).unwrap();
         install_blob(duplicate, &root, &digest, size).unwrap();
-        assert_eq!(blob(&root, &digest, size).unwrap().unwrap().metadata().unwrap().ino(), inode);
+        assert_eq!(
+            blob(&root, &digest, size)
+                .unwrap()
+                .unwrap()
+                .metadata()
+                .unwrap()
+                .ino(),
+            inode
+        );
         for bad in [&b"invalid!"[..], &b""[..], &b"verified-long"[..]] {
             let mut t = Temporary::new(&root).unwrap();
             t.file.write_all(bad).unwrap();
             assert!(install_blob(t, &root, &digest, size).is_err());
         }
-        assert_eq!(deploy_core::hash_reader(blob(&root, &digest, size).unwrap().unwrap()).unwrap(), (size, digest.clone()));
+        assert_eq!(
+            deploy_core::hash_reader(blob(&root, &digest, size).unwrap().unwrap()).unwrap(),
+            (size, digest.clone())
+        );
         assert_eq!(inventory(&root).unwrap(), vec![blob_path(&digest).unwrap()]);
         std::fs::write(dir.path().join(blob_path(&digest).unwrap()), b"corrupt!").unwrap();
         assert!(blob(&root, &digest, size).is_err());
@@ -411,7 +490,11 @@ mod tests {
             let mut t = Temporary::new(&root).unwrap();
             t.file.write_all(&bytes).unwrap();
             install_blob(t, &root, &digest, size as u64).unwrap();
-            assert_eq!(deploy_core::hash_reader(blob(&root, &digest, size as u64).unwrap().unwrap()).unwrap(), (size as u64, digest));
+            assert_eq!(
+                deploy_core::hash_reader(blob(&root, &digest, size as u64).unwrap().unwrap())
+                    .unwrap(),
+                (size as u64, digest)
+            );
         }
         for unsafe_shard in [true, false] {
             let dir = tempfile::tempdir().unwrap();
@@ -436,7 +519,13 @@ mod tests {
         let root = directory(dir.path()).unwrap();
         let (_, digest) = deploy_core::hash_reader(&b"x"[..]).unwrap();
         subdirectory(&root, &digest[..2]).unwrap();
-        let fifo = name(dir.path().join(blob_path(&digest).unwrap()).to_str().unwrap()).unwrap();
+        let fifo = name(
+            dir.path()
+                .join(blob_path(&digest).unwrap())
+                .to_str()
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
         assert!(blob(&root, &digest, 1).is_err());
     }
