@@ -81,9 +81,6 @@ fn scan(directory: &Path, options: &PushOptions) -> Result<PlanRequest, PushErro
             .strip_prefix(directory)
             .map_err(|e| PushError::new(entry.path(), e))?;
         if entry.file_type().is_dir() {
-            if relative == Path::new("release.json") {
-                return Err(PushError::new(relative, "reserved manifest path"));
-            }
             continue;
         }
         if !entry.file_type().is_file() {
@@ -406,7 +403,8 @@ mod tests {
         assert!(scan(dir.path(), &o).is_err());
         std::fs::remove_file(dir.path().join("fifo")).unwrap();
         std::fs::create_dir(dir.path().join("release.json")).unwrap();
-        assert!(scan(dir.path(), &o).is_err());
+        std::fs::write(dir.path().join("release.json/child"), b"user content").unwrap();
+        assert_eq!(scan(dir.path(), &o).unwrap().files[0].path, "release.json/child");
     }
     #[test]
     fn manifest_comparison() {

@@ -69,9 +69,24 @@ pub struct PlanRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlanResponse {
     pub plan_id: String,
-    pub site_uploads: Vec<String>,
+    pub missing_blobs: Vec<Blob>,
     pub assets: Vec<ResolvedAsset>,
     pub cdn_uploads: Vec<CdnUploadPlan>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Blob {
+    pub sha256: String,
+    pub size: u64,
+}
+/// Unique site content, independent of the paths that reference it.
+pub fn site_blobs(files: &[FileEntry]) -> Vec<Blob> {
+    files.iter()
+        .filter(|f| f.role == AssetRole::SiteFile)
+        .map(|f| (f.sha256.clone(), f.size))
+        .collect::<BTreeMap<_, _>>()
+        .into_iter()
+        .map(|(sha256, size)| Blob { sha256, size })
+        .collect()
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResolvedAsset {
@@ -187,25 +202,19 @@ pub fn canonical_inventory(request: &PlanRequest) -> Result<Vec<FileEntry>, Path
         return Err(PathError("target must be live"));
     }
     let mut paths = BTreeSet::new();
-    let mut keys = BTreeMap::new();
+    let mut sizes = BTreeMap::new();
     for entry in &request.files {
         validate_relative_path(&entry.path)?;
         validate_digest(&entry.sha256)?;
-        if entry.path == "release.json" || entry.path.starts_with("release.json/") {
-            return Err(PathError("reserved manifest path"));
-        }
         if !paths.insert(entry.path.as_str()) {
             return Err(PathError("duplicate path"));
         }
         if entry.role == AssetRole::SiteFile && entry.size > MAX_SITE_FILE_BYTES {
             return Err(PathError("oversized site file"));
         }
-        if entry.role == AssetRole::CdnAsset {
-            let key = cdn_object_key(&request.site, &entry.path, &entry.sha256)?;
-            if let Some(size) = keys.insert(key, entry.size) {
-                if size != entry.size {
-                    return Err(PathError("conflicting object size"));
-                }
+        if let Some(size) = sizes.insert(&entry.sha256, entry.size) {
+            if size != entry.size {
+                return Err(PathError("conflicting hash size"));
             }
         }
     }
@@ -319,7 +328,7 @@ mod tests {
     }
     #[test]
     fn inventory_validation() {
-        for path in ["release.json", "release.json/a", "a/../b"] {
+        for path in ["a/../b", "../release.json"] {
             assert!(canonical_inventory(&req(vec![entry(path)])).is_err());
         }
         assert!(canonical_inventory(&req(vec![entry("a"), entry("a")])).is_err());
@@ -335,6 +344,27 @@ mod tests {
         for hash in ["A".repeat(64), "g".repeat(64), "a".repeat(63)] {
             assert!(validate_digest(&hash).is_err());
         }
+    }
+    #[test]
+    fn site_content_aliases_and_boundaries() {
+        let mut a = entry("release.json");
+        a.role = AssetRole::SiteFile;
+        for size in [0, MAX_SITE_FILE_BYTES] {
+            a.size = size;
+            let mut b = a.clone();
+            b.path = "nested/alias".into();
+            let r = req(vec![b.clone(), a.clone()]);
+            let files = canonical_inventory(&r).unwrap();
+            assert_eq!(site_blobs(&files), vec![Blob { sha256: a.sha256.clone(), size }]);
+            assert_eq!(manifest_for("candidate", &r, &[]).files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), vec!["nested/alias", "release.json"]);
+            b.size += 1;
+            assert!(canonical_inventory(&req(vec![a.clone(), b.clone()])).is_err());
+            b.role = AssetRole::CdnAsset;
+            assert!(canonical_inventory(&req(vec![a.clone(), b])).is_err());
+        }
+        a.size = 0;
+        a.path = "release.json/child".into();
+        assert_eq!(canonical_inventory(&req(vec![a])).unwrap()[0].path, "release.json/child");
     }
     #[test]
     fn aliases_and_keys() {

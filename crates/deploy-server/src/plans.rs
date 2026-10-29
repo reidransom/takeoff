@@ -79,7 +79,7 @@ pub async fn plan(
     let plan_id = id();
     let mut response = PlanResponse {
         plan_id: plan_id.clone(),
-        site_uploads: vec![],
+        missing_blobs: site_blobs(&request.files),
         assets: vec![],
         cdn_uploads: vec![],
     };
@@ -89,7 +89,6 @@ pub async fn plan(
     for entry in &request.files {
         if entry.role == AssetRole::SiteFile {
             storage::check(&state.root, &entry.path).map_err(bad)?;
-            response.site_uploads.push(entry.path.clone());
             continue;
         }
         let key = cdn_object_key(&request.site, &entry.path, &entry.sha256).map_err(bad)?;
