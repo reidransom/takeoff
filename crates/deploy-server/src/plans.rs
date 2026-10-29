@@ -40,6 +40,15 @@ pub struct Plan {
     /// Writers hold a read guard through installation; finalization holds write.
     pub lifecycle: RwLock<Option<ReleaseManifest>>,
 }
+impl Plan {
+    pub async fn pending(&self) -> Result<tokio::sync::RwLockReadGuard<'_, Option<ReleaseManifest>>> {
+        let guard = self.lifecycle.read().await;
+        if guard.is_some() {
+            return Err(StatusCode::CONFLICT);
+        }
+        Ok(guard)
+    }
+}
 pub struct Multipart {
     pub entry: FileEntry,
     pub key: String,

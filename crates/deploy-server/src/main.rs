@@ -48,7 +48,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     )?);
     let app = Router::new()
         .route("/v0/plan", post(plans::plan))
-        .route("/v0/files/{*path}", put(uploads::site))
+        .route("/v0/plans/{id}/blobs/{sha256}", put(uploads::site))
         .route(
             "/v0/s3/object/{*key}",
             get(uploads::get_object).put(uploads::object),

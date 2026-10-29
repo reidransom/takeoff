@@ -14,14 +14,14 @@ use std::{
     io::{Read, Write},
     sync::Arc,
 };
-async fn find(state: &plans::State, id: &str) -> Result<Arc<plans::Multipart>> {
+async fn find(state: &plans::State, id: &str) -> Result<(Arc<plans::Plan>, Arc<plans::Multipart>)> {
     state
         .registry
         .lock()
         .await
         .plans
         .values()
-        .find_map(|p| p.multiparts.get(id).cloned())
+        .find_map(|p| p.multiparts.get(id).map(|upload| (p.clone(), upload.clone())))
         .ok_or(StatusCode::NOT_FOUND)
 }
 pub async fn part(
@@ -29,7 +29,8 @@ pub async fn part(
     Path((id, number)): Path<(String, u32)>,
     body: Body,
 ) -> Result<(StatusCode, HeaderMap)> {
-    let upload = find(&state, &id).await?;
+    let (plan, upload) = find(&state, &id).await?;
+    let _pending = plan.pending().await?;
     let index = number.checked_sub(1).ok_or(StatusCode::BAD_REQUEST)? as usize;
     let spec = upload.parts.get(index).ok_or(StatusCode::BAD_REQUEST)?;
     let _gate = upload.gate.read().await;
@@ -47,9 +48,9 @@ pub async fn complete(
     Json(request): Json<CompleteMultipartRequest>,
 ) -> Result<StatusCode> {
     let plan = state.get(&request.plan_id).await?;
-    let upload = find(&state, &request.upload_id).await?;
-    if !plan.multiparts.contains_key(&request.upload_id)
-        || upload.key != request.key
+    let _pending = plan.pending().await?;
+    let upload = plan.multiparts.get(&request.upload_id).ok_or(StatusCode::BAD_REQUEST)?;
+    if upload.key != request.key
         || upload.entry.sha256 != request.sha256
     {
         return Err(StatusCode::BAD_REQUEST);
@@ -174,7 +175,7 @@ mod tests {
         assert!(complete(State(s.clone()), Json(wrong)).await.is_err());
         assert!(storage::read(&s.cdn, key).is_err());
         assert_eq!(
-            complete(State(s.clone()), Json(req)).await.unwrap(),
+            complete(State(s.clone()), Json(req.clone())).await.unwrap(),
             StatusCode::OK
         );
         assert_eq!(
@@ -182,6 +183,10 @@ mod tests {
             (data.len() as u64, hash_reader(&data[..]).unwrap().1)
         );
         assert!(storage::inventory(&s.multipart_root).unwrap().is_empty());
+        let saved = s.get(&p.plan_id).await.unwrap();
+        *saved.lifecycle.write().await = Some(manifest_for(&p.plan_id, &saved.request, &p.assets));
+        assert_eq!(part(State(s.clone()), Path((upload_id.clone(), 1)), Body::from("x")).await.err(), Some(StatusCode::CONFLICT));
+        assert_eq!(complete(State(s.clone()), Json(req)).await.err(), Some(StatusCode::CONFLICT));
     }
     #[tokio::test]
     async fn completion_waits_for_inflight_part() {
