@@ -26,7 +26,6 @@ pub struct State {
 }
 #[derive(Default)]
 pub struct Registry {
-    pub identity: Option<String>,
     pub plans: HashMap<String, Arc<Plan>>,
 }
 pub struct Plan {
@@ -85,19 +84,56 @@ impl State {
             .ok_or(StatusCode::NOT_FOUND)
     }
 }
+#[derive(serde::Serialize)]
+pub struct InspectResponse {
+    pub missing_blobs: Vec<Blob>,
+}
+
+fn missing_blobs(
+    state: &State,
+    blobs: &std::collections::BTreeMap<String, u64>,
+) -> Result<Vec<Blob>> {
+    let mut missing = Vec::new();
+    for (sha256, size) in blobs {
+        if storage::blob(&state.cas, sha256, *size)
+            .map_err(bad)?
+            .is_none()
+        {
+            missing.push(Blob {
+                sha256: sha256.clone(),
+                size: *size,
+            });
+        }
+    }
+    Ok(missing)
+}
+
+pub async fn inspect(
+    axum::extract::State(state): axum::extract::State<Arc<State>>,
+    Json(mut request): Json<PlanRequest>,
+) -> Result<Json<InspectResponse>> {
+    request.files = canonical_inventory(&request).map_err(bad)?;
+    if request
+        .files
+        .iter()
+        .any(|entry| entry.role != AssetRole::SiteFile)
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let blobs = site_blobs(&request.files)
+        .into_iter()
+        .map(|blob| (blob.sha256, blob.size))
+        .collect();
+    Ok(Json(InspectResponse {
+        missing_blobs: missing_blobs(&state, &blobs)?,
+    }))
+}
+
 pub async fn plan(
     axum::extract::State(state): axum::extract::State<Arc<State>>,
     Json(mut request): Json<PlanRequest>,
 ) -> Result<Json<PlanResponse>> {
     request.files = canonical_inventory(&request).map_err(bad)?;
-    {
-        let registry = state.registry.lock().await;
-        if let Some(identity) = &registry.identity {
-            if identity != &request.site {
-                return Err(StatusCode::BAD_REQUEST);
-            }
-        }
-    }
     let plan_id = id();
     let mut response = PlanResponse {
         plan_id: plan_id.clone(),
@@ -109,17 +145,7 @@ pub async fn plan(
         .into_iter()
         .map(|blob| (blob.sha256, blob.size))
         .collect();
-    for (sha256, size) in &blobs {
-        if storage::blob(&state.cas, sha256, *size)
-            .map_err(bad)?
-            .is_none()
-        {
-            response.missing_blobs.push(Blob {
-                sha256: sha256.clone(),
-                size: *size,
-            });
-        }
-    }
+    response.missing_blobs = missing_blobs(&state, &blobs)?;
     let mut singles = HashMap::new();
     let mut multiparts = HashMap::new();
     let mut keys = std::collections::HashSet::new();
@@ -158,6 +184,7 @@ pub async fn plan(
                 put_url: format!("{url}?upload_token={token}"),
                 size: entry.size,
                 sha256: entry.sha256.clone(),
+                headers: Default::default(),
             });
             singles.insert(token, entry.clone());
         } else {
@@ -174,6 +201,7 @@ pub async fn plan(
                         "{}/v0/s3/multipart/{upload_id}/{}",
                         state.origin, p.part_number
                     ),
+                    headers: Default::default(),
                 })
                 .collect();
             let accepted = parts.iter().map(|_| Mutex::new(None)).collect();
@@ -207,12 +235,6 @@ pub async fn plan(
         lifecycle: RwLock::new(None),
     });
     let mut registry = state.registry.lock().await;
-    if let Some(identity) = &registry.identity {
-        if identity != &request.site {
-            return Err(StatusCode::BAD_REQUEST);
-        }
-    }
-    registry.identity = Some(request.site);
     registry.plans.insert(plan_id, saved);
     Ok(Json(response))
 }
@@ -241,6 +263,181 @@ mod tests {
             }],
         }
     }
+    struct TestConfig {
+        directory: tempfile::TempDir,
+        state: Arc<State>,
+    }
+    impl TestConfig {
+        fn new() -> Self {
+            let directory = tempfile::tempdir().unwrap();
+            let state = state(directory.path());
+            Self { directory, state }
+        }
+        fn snapshot(&self) -> std::collections::BTreeMap<std::path::PathBuf, Option<Vec<u8>>> {
+            fn visit(
+                root: &std::path::Path,
+                path: &std::path::Path,
+                entries: &mut std::collections::BTreeMap<std::path::PathBuf, Option<Vec<u8>>>,
+            ) {
+                for entry in std::fs::read_dir(path).unwrap() {
+                    let path = entry.unwrap().path();
+                    let relative = path.strip_prefix(root).unwrap().to_owned();
+                    if path.is_dir() {
+                        entries.insert(relative, None);
+                        visit(root, &path, entries);
+                    } else {
+                        entries.insert(relative, Some(std::fs::read(path).unwrap()));
+                    }
+                }
+            }
+            let mut entries = std::collections::BTreeMap::new();
+            visit(self.directory.path(), self.directory.path(), &mut entries);
+            entries
+        }
+    }
+    fn site_request() -> PlanRequest {
+        let mut request = request();
+        request.files[0].role = AssetRole::SiteFile;
+        request
+    }
+    #[tokio::test]
+    async fn inspect_verifies_missing_cas_without_plans_or_filesystem_changes() {
+        use std::io::Write;
+        let config = TestConfig::new();
+        let mut request = site_request();
+        let mut alias = request.files[0].clone();
+        alias.path = "alias".into();
+        request.files.push(alias);
+        let missing = FileEntry {
+            path: "missing".into(),
+            size: 3,
+            sha256: hash_reader(&b"xyz"[..]).unwrap().1,
+            role: AssetRole::SiteFile,
+        };
+        request.files.push(missing.clone());
+        let before = config.snapshot();
+        for _ in 0..2 {
+            let inspected = inspect(
+                axum::extract::State(config.state.clone()),
+                Json(request.clone()),
+            )
+            .await
+            .unwrap()
+            .0;
+            assert_eq!(inspected.missing_blobs, site_blobs(&request.files));
+            assert!(config.state.registry.lock().await.plans.is_empty());
+            assert_eq!(config.snapshot(), before);
+        }
+        let mut temporary = storage::Temporary::new(&config.state.cas).unwrap();
+        temporary.file.write_all(b"abc").unwrap();
+        storage::install_blob(temporary, &config.state.cas, &request.files[0].sha256, 3).unwrap();
+        let existing = plan(
+            axum::extract::State(config.state.clone()),
+            Json(PlanRequest {
+                site: "existing".into(),
+                target: "live".into(),
+                files: vec![],
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        let saved = config.state.get(&existing.plan_id).await.unwrap();
+        let before = config.snapshot();
+        request.site = "another-site".into();
+        request.target = "preview".into();
+        let inspected = inspect(axum::extract::State(config.state.clone()), Json(request))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(
+            inspected.missing_blobs,
+            vec![Blob {
+                sha256: missing.sha256,
+                size: 3
+            }]
+        );
+        assert_eq!(
+            serde_json::to_value(&inspected)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            vec!["missing_blobs"],
+        );
+        let registry = config.state.registry.lock().await;
+        assert_eq!(registry.plans.len(), 1);
+        assert!(Arc::ptr_eq(
+            registry.plans.get(&existing.plan_id).unwrap(),
+            &saved
+        ));
+        drop(registry);
+        assert_eq!(config.snapshot(), before);
+    }
+    #[tokio::test]
+    async fn inspect_rejects_cdn_and_invalid_inventory_without_side_effects() {
+        let config = TestConfig::new();
+        let before = config.snapshot();
+        let mut invalid = vec![request()];
+        let mut large_cdn = request();
+        large_cdn.files[0].size = CHUNK_BYTES + 1;
+        invalid.push(large_cdn);
+        let mut site = site_request();
+        site.site = "INVALID".into();
+        invalid.push(site);
+        let mut target = site_request();
+        target.target = "../live".into();
+        invalid.push(target);
+        let mut path = site_request();
+        path.files[0].path = "../unsafe".into();
+        invalid.push(path);
+        let mut duplicate = site_request();
+        duplicate.files.push(duplicate.files[0].clone());
+        invalid.push(duplicate);
+        let mut oversized = site_request();
+        oversized.files[0].size = CHUNK_BYTES + 1;
+        invalid.push(oversized);
+        for request in invalid {
+            assert_eq!(
+                inspect(axum::extract::State(config.state.clone()), Json(request))
+                    .await
+                    .err(),
+                Some(StatusCode::BAD_REQUEST),
+            );
+            assert!(config.state.registry.lock().await.plans.is_empty());
+            assert_eq!(config.snapshot(), before);
+        }
+    }
+    #[tokio::test]
+    async fn inspect_rejects_corrupt_existing_cas_without_mutation() {
+        use std::io::Write;
+        let config = TestConfig::new();
+        let request = site_request();
+        let digest = &request.files[0].sha256;
+        let mut temporary = storage::Temporary::new(&config.state.cas).unwrap();
+        temporary.file.write_all(b"abc").unwrap();
+        storage::install_blob(temporary, &config.state.cas, digest, 3).unwrap();
+        std::fs::write(
+            config
+                .directory
+                .path()
+                .join("site/blobs/sha256")
+                .join(storage::blob_path(digest).unwrap()),
+            b"bad",
+        )
+        .unwrap();
+        let before = config.snapshot();
+        assert_eq!(
+            inspect(axum::extract::State(config.state.clone()), Json(request))
+                .await
+                .err(),
+            Some(StatusCode::BAD_REQUEST),
+        );
+        assert!(config.state.registry.lock().await.plans.is_empty());
+        assert_eq!(config.snapshot(), before);
+    }
     #[tokio::test]
     async fn identity_aliases_and_dedup() {
         let dir = tempfile::tempdir().unwrap();
@@ -250,7 +447,7 @@ mod tests {
         assert!(plan(axum::extract::State(s.clone()), Json(r))
             .await
             .is_err());
-        assert!(s.registry.lock().await.identity.is_none());
+        assert!(s.registry.lock().await.plans.is_empty());
         let mut r = request();
         let mut alias = r.files[0].clone();
         alias.path = "b/logo".into();
@@ -292,12 +489,15 @@ mod tests {
         assert!(plan(axum::extract::State(s.clone()), Json(r)).await.is_ok());
         let mut foreign = request();
         foreign.site = "other".into();
-        assert_eq!(
-            plan(axum::extract::State(s.clone()), Json(foreign))
-                .await
-                .err(),
-            Some(StatusCode::BAD_REQUEST)
-        );
+        foreign.target = "preview".into();
+        let other = plan(axum::extract::State(s.clone()), Json(foreign))
+            .await
+            .unwrap()
+            .0;
+        assert_ne!(a.assets[0].key, other.assets[0].key);
+        let saved = s.get(&other.plan_id).await.unwrap();
+        assert_eq!(saved.request.site, "other");
+        assert_eq!(saved.request.target, "preview");
     }
     #[tokio::test]
     async fn changing_site_inventories_and_verified_cas() {

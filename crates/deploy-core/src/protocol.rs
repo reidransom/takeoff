@@ -40,7 +40,7 @@ pub fn plan_parts(size: u64, chunk: u64) -> Result<Vec<PartSpec>, PartPlanError>
     if chunk == 0 {
         return Err(PartPlanError("zero chunk size"));
     }
-    let count = size / chunk + u64::from(size % chunk != 0);
+    let count = size.div_ceil(chunk);
     if count > u32::MAX as u64 {
         return Err(PartPlanError("too many parts"));
     }
@@ -106,6 +106,8 @@ pub enum CdnUploadPlan {
         put_url: String,
         size: u64,
         sha256: String,
+        #[serde(default)]
+        headers: BTreeMap<String, String>,
     },
     Multipart {
         path: String,
@@ -122,6 +124,8 @@ pub struct PresignedPart {
     pub offset: u64,
     pub length: u64,
     pub put_url: String,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompleteMultipartRequest {
@@ -199,9 +203,7 @@ pub fn encode_path(path: &str) -> String {
 }
 pub fn canonical_inventory(request: &PlanRequest) -> Result<Vec<FileEntry>, PathError> {
     validate_site(&request.site)?;
-    if request.target != "live" {
-        return Err(PathError("target must be live"));
-    }
+    validate_site(&request.target).map_err(|_| PathError("invalid target identifier"))?;
     let mut paths = BTreeSet::new();
     let mut sizes = BTreeMap::new();
     for entry in &request.files {
@@ -344,6 +346,16 @@ mod tests {
         assert!(validate_site(&"a".repeat(65)).is_err());
         for hash in ["A".repeat(64), "g".repeat(64), "a".repeat(63)] {
             assert!(validate_digest(&hash).is_err());
+        }
+        for target in ["live", "preview", "stage-2"] {
+            let mut request = req(vec![entry("asset")]);
+            request.target = target.into();
+            assert!(canonical_inventory(&request).is_ok());
+        }
+        for target in ["", "../live", "UPPER", "-preview", "a/b"] {
+            let mut request = req(vec![]);
+            request.target = target.into();
+            assert!(canonical_inventory(&request).is_err());
         }
     }
     #[test]

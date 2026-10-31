@@ -34,10 +34,14 @@ fn upload(
             client,
             &part.put_url,
             path,
-            part.offset,
-            part.length,
-            source_size,
+            SourceSlice {
+                offset: part.offset,
+                length: part.length,
+                source_size,
+            },
             StatusCode::OK,
+            &part.headers,
+            None,
         ) {
             Ok(response) => {
                 let etag = response
@@ -216,6 +220,7 @@ mod tests {
                 offset: (n - 1) as u64,
                 length: 1,
                 put_url: format!("http://{address}/{n}"),
+                headers: Default::default(),
             })
             .collect::<Vec<_>>();
         let result = multipart_parts(&client, &path, &parts, concurrency);

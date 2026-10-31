@@ -1,0 +1,328 @@
+use super::*;
+use base64::{engine::general_purpose::STANDARD, Engine};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
+
+pub(super) struct Endpoint<'a> {
+    root: String,
+    local: bool,
+    token: Option<&'a str>,
+}
+impl<'a> Endpoint<'a> {
+    pub fn new(url: &str, site: &str, token: Option<&'a str>) -> Result<Self, &'static str> {
+        let url = reqwest::Url::parse(url).map_err(|_| "invalid endpoint URL")?;
+        if !matches!(url.scheme(), "http" | "https")
+            || url.host_str().is_none()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return Err("endpoint must be an HTTP(S) URL without credentials, query, or fragment");
+        }
+        let root = url.as_str().trim_end_matches('/');
+        let local = url.path().trim_end_matches('/').ends_with("/v0");
+        let loopback = url.host_str().is_some_and(|host| {
+            host == "localhost"
+                || host
+                    .trim_matches(&['[', ']'][..])
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        });
+        if !local && url.scheme() != "https" && !loopback {
+            return Err("Dash endpoint requires HTTPS unless its host is localhost or a literal loopback IP");
+        }
+        let token = if local {
+            None
+        } else {
+            Some(
+                token
+                    .filter(|t| !t.trim().is_empty())
+                    .ok_or("DASH_API_TOKEN is required for Dash pushes")?,
+            )
+        };
+        Ok(Self {
+            root: if local {
+                root.to_owned()
+            } else {
+                format!("{root}/api/v2/websites/{site}/sync")
+            },
+            local,
+            token,
+        })
+    }
+    pub fn production(&self) -> bool {
+        !self.local
+    }
+    pub fn token(&self) -> Option<&str> {
+        self.token
+    }
+    pub fn post(&self, client: &Client, url: &str) -> reqwest::blocking::RequestBuilder {
+        let request = client.post(url);
+        if let Some(token) = self.token {
+            request.bearer_auth(token)
+        } else {
+            request
+        }
+    }
+    pub fn plan_url(&self) -> String {
+        format!(
+            "{}/{}",
+            self.root,
+            if self.local { "plan" } else { "deployments" }
+        )
+    }
+    pub fn blob_url(&self, id: &str, digest: &str) -> String {
+        format!(
+            "{}/{}/{id}/blobs/{digest}",
+            self.root,
+            if self.local { "plans" } else { "deployments" }
+        )
+    }
+    pub fn complete_url(&self, id: &str) -> String {
+        if self.local {
+            format!("{}/multipart/complete", self.root)
+        } else {
+            format!("{}/deployments/{id}/multipart/complete", self.root)
+        }
+    }
+    pub fn commit_url(&self, id: &str) -> String {
+        if self.local {
+            format!("{}/plans/{id}/finalize", self.root)
+        } else {
+            format!("{}/deployments/{id}/commit", self.root)
+        }
+    }
+}
+
+// Whole-file and multipart digests share a single bounded streaming scan.
+pub(super) fn hash_source(mut source: File, cdn: bool) -> io::Result<(u64, String, Vec<String>)> {
+    let multipart = cdn && source.metadata()?.len() > CHUNK_BYTES;
+    let mut whole = Sha256::new();
+    let mut part = Sha256::new();
+    let mut parts = vec![];
+    let mut size = 0u64;
+    let mut part_bytes = 0u64;
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let n = source.read(&mut buffer[..((CHUNK_BYTES - part_bytes) as usize).min(64 * 1024)])?;
+        if n == 0 {
+            break;
+        }
+        whole.update(&buffer[..n]);
+        if multipart {
+            part.update(&buffer[..n]);
+        }
+        size = size
+            .checked_add(n as u64)
+            .ok_or_else(|| io::Error::other("size overflow"))?;
+        part_bytes += n as u64;
+        if part_bytes == CHUNK_BYTES {
+            if multipart {
+                parts.push(format!("{:x}", part.finalize_reset()));
+            }
+            part_bytes = 0;
+        }
+    }
+    if multipart && part_bytes > 0 {
+        parts.push(format!("{:x}", part.finalize()));
+    }
+    Ok((size, format!("{:x}", whole.finalize()), parts))
+}
+
+#[derive(Serialize)]
+pub(super) struct DeploymentRequest<'a> {
+    manifest: DeploymentManifest<'a>,
+}
+#[derive(Serialize)]
+struct DeploymentManifest<'a> {
+    version: u32,
+    site: &'a str,
+    target: &'a str,
+    upload_id: &'a str,
+    files: Vec<ManifestFile>,
+    assets: Vec<String>,
+    cdn_blobs: Vec<CdnBlob<'a>>,
+}
+#[derive(Serialize)]
+struct CdnBlob<'a> {
+    path: &'a str,
+    size: u64,
+    sha256: &'a str,
+    content_type: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parts_sha256: Option<&'a Vec<String>>,
+}
+pub(super) fn deployment_request<'a>(
+    upload_id: &'a str,
+    request: &'a PlanRequest,
+    checksums: &'a BTreeMap<String, Vec<String>>,
+) -> DeploymentRequest<'a> {
+    DeploymentRequest {
+        manifest: DeploymentManifest {
+            version: 1,
+            site: &request.site,
+            target: &request.target,
+            upload_id,
+            files: request
+                .files
+                .iter()
+                .filter(|f| f.role == AssetRole::SiteFile)
+                .map(|f| ManifestFile {
+                    path: f.path.clone(),
+                    size: f.size,
+                    sha256: f.sha256.clone(),
+                })
+                .collect(),
+            assets: vec![],
+            cdn_blobs: request
+                .files
+                .iter()
+                .filter(|f| f.role == AssetRole::CdnAsset)
+                .map(|f| CdnBlob {
+                    path: &f.path,
+                    size: f.size,
+                    sha256: &f.sha256,
+                    content_type: mime_guess::from_path(&f.path)
+                        .first_raw()
+                        .unwrap_or("application/octet-stream"),
+                    parts_sha256: checksums.get(&f.path),
+                })
+                .collect(),
+        },
+    }
+}
+
+pub(super) fn checksum_header(digest: &str) -> String {
+    fn nibble(b: u8) -> u8 {
+        if b <= b'9' {
+            b - b'0'
+        } else {
+            b - b'a' + 10
+        }
+    }
+    let bytes: [u8; 32] = std::array::from_fn(|i| {
+        let pair = &digest.as_bytes()[i * 2..i * 2 + 2];
+        nibble(pair[0]) * 16 + nibble(pair[1])
+    });
+    STANDARD.encode(bytes)
+}
+fn validate_headers(
+    headers: &BTreeMap<String, String>,
+    digest: &str,
+    production: bool,
+) -> Result<(), &'static str> {
+    if headers
+        .keys()
+        .any(|k| k.eq_ignore_ascii_case("authorization") || k.eq_ignore_ascii_case("cookie"))
+    {
+        return Err("credential header in storage upload plan");
+    }
+    let mut values = headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("x-amz-checksum-sha256"))
+        .map(|(_, v)| v);
+    if production && (values.next() != Some(&checksum_header(digest)) || values.next().is_some()) {
+        return Err("storage upload checksum differs from scanned source");
+    }
+    Ok(())
+}
+fn storage_url(url: &str) -> Result<(), &'static str> {
+    let url = reqwest::Url::parse(url).map_err(|_| "invalid storage upload URL")?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+    {
+        return Err("invalid storage upload URL");
+    }
+    Ok(())
+}
+pub(super) fn validate_plan(
+    request: &PlanRequest,
+    checksums: &BTreeMap<String, Vec<String>>,
+    plan: &PlanResponse,
+    production: bool,
+) -> Result<(), &'static str> {
+    validate_site(&plan.plan_id).map_err(|_| "invalid deployment plan identifier")?;
+    let mut uploaded = BTreeSet::new();
+    for upload in &plan.cdn_uploads {
+        let (path, key, url) = match upload {
+            CdnUploadPlan::SinglePut { path, key, url, .. }
+            | CdnUploadPlan::Multipart { path, key, url, .. } => (path, key, url),
+        };
+        let entry = request
+            .files
+            .iter()
+            .find(|f| &f.path == path && f.role == AssetRole::CdnAsset)
+            .ok_or("unplanned CDN source")?;
+        if !plan.assets.iter().any(|a| {
+            &a.path == path
+                && &a.key == key
+                && &a.url == url
+                && a.size == entry.size
+                && a.sha256 == entry.sha256
+        }) || !uploaded.insert(key)
+        {
+            return Err("inconsistent or duplicate CDN upload descriptor");
+        }
+        match upload {
+            CdnUploadPlan::SinglePut {
+                put_url,
+                size,
+                sha256,
+                headers,
+                ..
+            } => {
+                if *size != entry.size || sha256 != &entry.sha256 || entry.size > CHUNK_BYTES {
+                    return Err("inconsistent single upload descriptor");
+                }
+                storage_url(put_url)?;
+                validate_headers(headers, sha256, production)?;
+            }
+            CdnUploadPlan::Multipart {
+                upload_id,
+                part_size,
+                parts,
+                ..
+            } => {
+                if entry.size <= CHUNK_BYTES || *part_size != CHUNK_BYTES || upload_id.is_empty() {
+                    return Err("inconsistent multipart descriptor");
+                }
+                let expected =
+                    plan_parts(entry.size, CHUNK_BYTES).map_err(|_| "invalid multipart layout")?;
+                let digests = checksums
+                    .get(path)
+                    .ok_or("missing scanned part checksums")?;
+                if parts.len() != expected.len() || digests.len() != expected.len() {
+                    return Err("incomplete multipart descriptor");
+                }
+                for ((part, expected), digest) in parts.iter().zip(expected).zip(digests) {
+                    if part.part_number != expected.part_number
+                        || part.offset != expected.offset
+                        || part.length != expected.length
+                    {
+                        return Err("inconsistent multipart layout");
+                    }
+                    storage_url(&part.put_url)?;
+                    validate_headers(&part.headers, digest, production)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+#[derive(Deserialize)]
+pub(super) struct CommitResponse {
+    pub manifest: ReleaseManifest,
+    pub release_id: u64,
+    pub state: String,
+}
+pub(super) fn validate_commit(committed: &CommitResponse) -> Result<(), &'static str> {
+    if committed.state != "committed" || committed.release_id == 0 {
+        return Err("deployment was not committed to a release");
+    }
+    Ok(())
+}

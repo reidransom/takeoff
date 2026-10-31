@@ -7,8 +7,13 @@ edition.workspace = true
 deploy-core = { path = "../deploy-core" }
 clap = { version = "4", features = ["derive"] }
 walkdir = "2"
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "json"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
+base64 = "0.22"
+uuid = { version = "1", features = ["v4"] }
+mime_guess = "2"
 
 [dev-dependencies]
 tempfile = "3"

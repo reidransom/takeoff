@@ -53,6 +53,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         format!("http://{}", listener.local_addr()?),
     )?);
     let app = Router::new()
+        .route("/v0/inspect", post(plans::inspect))
         .route("/v0/plan", post(plans::plan))
         .route("/v0/plans/{id}/blobs/{sha256}", put(uploads::site))
         .route(

@@ -18,9 +18,10 @@ fn oversized_non_cdn_file_fails_before_any_request() {
         .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
-    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let origin = format!("http://{}/v0", listener.local_addr().unwrap());
     let options = PushOptions {
         site: "local".into(),
+        target: "live".into(),
         cdn_prefixes: vec!["assets/".into()],
         concurrency: 4,
     };
@@ -53,7 +54,7 @@ fn exercise(fault: Fault, repeat: bool) -> (bool, Vec<String>) {
         std::fs::write(dir.path().join(name), b"abc").unwrap();
     }
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let origin = format!("http://{}/v0", listener.local_addr().unwrap());
     listener.set_nonblocking(true).unwrap();
     let done = Arc::new(AtomicBool::new(false));
     let stop = done.clone();
@@ -152,6 +153,7 @@ fn exercise(fault: Fault, repeat: bool) -> (bool, Vec<String>) {
     });
     let options = PushOptions {
         site: "local".into(),
+        target: "live".into(),
         cdn_prefixes: vec![],
         concurrency: 4,
     };
@@ -159,6 +161,7 @@ fn exercise(fault: Fault, repeat: bool) -> (bool, Vec<String>) {
     let ok = result.is_ok();
     if let Ok(summary) = result {
         assert_eq!(summary.site_files, 3);
+        assert!(!summary.published);
         assert_eq!(summary.site_blobs_uploaded, 1);
         if repeat {
             let second = push_directory(dir.path(), &origin, &options).unwrap();

@@ -121,10 +121,10 @@ pub async fn get_object(
     }
     file.seek(SeekFrom::Start(0)).map_err(io)?;
     let stream = tokio_util::io::ReaderStream::new(tokio::fs::File::from_std(file));
-    Ok(Response::builder()
+    Response::builder()
         .header("content-length", entry.size)
         .body(Body::from_stream(stream))
-        .map_err(io)?)
+        .map_err(io)
 }
 #[cfg(test)]
 mod tests {
@@ -254,6 +254,127 @@ mod tests {
                 .ino(),
             inode
         );
+    }
+    #[tokio::test]
+    async fn different_private_sites_and_targets_keep_blob_inventories_bound() {
+        let (_dir, state, first) = setup().await;
+        let foreign_digest = hash_reader(&b"xyz"[..]).unwrap().1;
+        let second = plans::plan(
+            State(state.clone()),
+            axum::Json(PlanRequest {
+                site: "second-site".into(),
+                target: "preview".into(),
+                files: vec![
+                    FileEntry {
+                        path: "other".into(),
+                        size: 3,
+                        sha256: foreign_digest.clone(),
+                        role: AssetRole::SiteFile,
+                    },
+                    FileEntry {
+                        path: "cdn".into(),
+                        size: 1,
+                        sha256: hash_reader(&b"x"[..]).unwrap().1,
+                        role: AssetRole::CdnAsset,
+                    },
+                ],
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        let CdnUploadPlan::SinglePut {
+            key: first_key,
+            put_url: first_url,
+            ..
+        } = &first.cdn_uploads[0]
+        else {
+            panic!()
+        };
+        let CdnUploadPlan::SinglePut {
+            key: second_key,
+            put_url: second_url,
+            ..
+        } = &second.cdn_uploads[0]
+        else {
+            panic!()
+        };
+        let first_token = first_url.split("upload_token=").nth(1).unwrap();
+        let second_token = second_url.split("upload_token=").nth(1).unwrap();
+        for (key, token) in [(first_key, second_token), (second_key, first_token)] {
+            assert_eq!(
+                object(
+                    State(state.clone()),
+                    Path(key.clone()),
+                    Query(HashMap::from([("upload_token".into(), token.into())])),
+                    Body::from("x")
+                )
+                .await
+                .err(),
+                Some(StatusCode::BAD_REQUEST),
+            );
+        }
+        object(
+            State(state.clone()),
+            Path(second_key.clone()),
+            Query(HashMap::from([(
+                "upload_token".into(),
+                second_token.into(),
+            )])),
+            Body::from("x"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            site(
+                State(state.clone()),
+                Path((first.plan_id.clone(), foreign_digest.clone())),
+                Body::from("xyz")
+            )
+            .await
+            .err(),
+            Some(StatusCode::BAD_REQUEST),
+        );
+        let first_digest = first.missing_blobs[0].sha256.clone();
+        assert_eq!(
+            site(
+                State(state.clone()),
+                Path((second.plan_id.clone(), first_digest.clone())),
+                Body::from("abc")
+            )
+            .await
+            .err(),
+            Some(StatusCode::BAD_REQUEST),
+        );
+        assert_eq!(
+            site(
+                State(state.clone()),
+                Path((second.plan_id.clone(), foreign_digest)),
+                Body::from("xyz")
+            )
+            .await
+            .unwrap(),
+            StatusCode::NO_CONTENT,
+        );
+        assert_eq!(
+            site(
+                State(state.clone()),
+                Path((first.plan_id.clone(), first_digest)),
+                Body::from("abc")
+            )
+            .await
+            .unwrap(),
+            StatusCode::NO_CONTENT,
+        );
+        let second_manifest =
+            crate::finalize::finalize(State(state.clone()), Path(second.plan_id.clone()))
+                .await
+                .unwrap()
+                .0;
+        assert_eq!(second_manifest.site, "second-site");
+        assert_eq!(second_manifest.target, "preview");
+        assert_eq!(second_manifest.upload_id, second.plan_id);
+        assert_eq!(second_manifest.files[0].path, "other");
     }
     #[tokio::test]
     async fn lifecycle_waits_for_body_and_freezes_site_and_cdn() {

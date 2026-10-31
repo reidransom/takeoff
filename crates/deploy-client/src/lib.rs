@@ -1,3 +1,4 @@
+mod production;
 mod workers;
 use deploy_core::*;
 use reqwest::{
@@ -6,6 +7,7 @@ use reqwest::{
     StatusCode,
 };
 use std::{
+    collections::BTreeMap,
     error::Error,
     fmt,
     fs::File,
@@ -47,10 +49,12 @@ pub struct PushSummary {
     pub site_blobs_uploaded: usize,
     pub cdn_assets: usize,
     pub multipart_parts: usize,
+    pub published: bool,
 }
 #[derive(Debug)]
 pub struct PushOptions {
     pub site: String,
+    pub target: String,
     pub cdn_prefixes: Vec<String>,
     pub concurrency: usize,
 }
@@ -61,7 +65,10 @@ fn role(path: &str, prefixes: &[String]) -> AssetRole {
         AssetRole::SiteFile
     }
 }
-fn scan(directory: &Path, options: &PushOptions) -> Result<PlanRequest, PushError> {
+fn scan(
+    directory: &Path,
+    options: &PushOptions,
+) -> Result<(PlanRequest, BTreeMap<String, Vec<String>>), PushError> {
     if options.concurrency == 0 {
         return Err(PushError::new(directory, "concurrency must be positive"));
     }
@@ -75,6 +82,7 @@ fn scan(directory: &Path, options: &PushOptions) -> Result<PlanRequest, PushErro
         ));
     }
     let mut files = vec![];
+    let mut checksums = BTreeMap::new();
     for entry in WalkDir::new(directory).follow_links(false) {
         let entry = entry.map_err(|e| PushError::new(directory, e))?;
         let relative = entry
@@ -102,7 +110,11 @@ fn scan(directory: &Path, options: &PushOptions) -> Result<PlanRequest, PushErro
         {
             return Err(PushError::new(relative, "file exceeds 16 MiB and is outside every --cdn-prefix; add a matching --cdn-prefix to upload it as a CDN asset"));
         }
-        let (size, sha256) = hash_reader(source).map_err(|e| PushError::new(relative, e))?;
+        let (size, sha256, parts) = production::hash_source(source, role == AssetRole::CdnAsset)
+            .map_err(|e| PushError::new(relative, e))?;
+        if !parts.is_empty() {
+            checksums.insert(path.clone(), parts);
+        }
         files.push(FileEntry {
             role,
             path,
@@ -112,11 +124,11 @@ fn scan(directory: &Path, options: &PushOptions) -> Result<PlanRequest, PushErro
     }
     let mut request = PlanRequest {
         site: options.site.clone(),
-        target: "live".into(),
+        target: options.target.clone(),
         files,
     };
     request.files = canonical_inventory(&request).map_err(|e| PushError::new(directory, e))?;
-    Ok(request)
+    Ok((request, checksums))
 }
 fn open_source(path: &Path) -> io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
@@ -186,15 +198,25 @@ fn checked(response: Response, status: StatusCode, path: &Path) -> Result<Respon
     }
     Ok(response)
 }
+struct SourceSlice {
+    offset: u64,
+    length: u64,
+    source_size: u64,
+}
 fn put(
     client: &Client,
     url: &str,
     path: &Path,
-    offset: u64,
-    length: u64,
-    source_size: u64,
+    slice: SourceSlice,
     status: StatusCode,
+    headers: &BTreeMap<String, String>,
+    token: Option<&str>,
 ) -> Result<Response, PushError> {
+    let SourceSlice {
+        offset,
+        length,
+        source_size,
+    } = slice;
     let (reader, count) =
         SliceReader::new(path, offset, length).map_err(|e| PushError::new(path, e))?;
     if reader
@@ -207,12 +229,29 @@ fn put(
     {
         return Err(PushError::new(path, "source size changed after scanning"));
     }
-    let response = client
-        .put(url)
-        .header("content-type", "application/octet-stream")
+    let mut upload = client.put(url);
+    if !headers
+        .keys()
+        .any(|name| name.eq_ignore_ascii_case("content-type"))
+    {
+        upload = upload.header("content-type", "application/octet-stream");
+    }
+    for (name, value) in headers {
+        if name.eq_ignore_ascii_case("authorization") || name.eq_ignore_ascii_case("cookie") {
+            return Err(PushError::new(
+                path,
+                "credential header in storage upload plan",
+            ));
+        }
+        upload = upload.header(name.as_str(), value.as_str());
+    }
+    if let Some(token) = token {
+        upload = upload.bearer_auth(token);
+    }
+    let response = upload
         .body(Body::sized(reader, length))
         .send()
-        .map_err(|e| PushError::new(path, e))?;
+        .map_err(|e| PushError::new(path, e.without_url()))?;
     let response = checked(response, status, path)?;
     if count.load(Ordering::Relaxed) != length {
         return Err(PushError::new(path, "short source slice"));
@@ -246,28 +285,46 @@ fn missing_sources<'a>(
         })
         .collect()
 }
-/// Scan and hash the complete source before planning. Finalize only after every
-/// required transfer verifies; success is a local transfer, not publication.
+/// Scan and hash the source, transfer planned content, then validate the committed
+/// Dash release or explicitly selected local service's staged manifest.
 pub fn push_directory(
     directory: impl AsRef<Path>,
     base_url: &str,
     options: &PushOptions,
 ) -> Result<PushSummary, PushError> {
-    let directory = directory.as_ref();
-    let request = scan(directory, options)?;
+    let token = std::env::var("DASH_API_TOKEN").ok();
+    push_with_token(directory.as_ref(), base_url, options, token.as_deref())
+}
+fn push_with_token(
+    directory: &Path,
+    base_url: &str,
+    options: &PushOptions,
+    token: Option<&str>,
+) -> Result<PushSummary, PushError> {
+    let (request, checksums) = scan(directory, options)?;
     let client = Client::builder()
         .redirect(Policy::none())
         .retry(reqwest::retry::never())
         .build()
         .map_err(|e| PushError::new(directory, e))?;
-    let origin = base_url.trim_end_matches('/');
-    let response = client
-        .post(format!("{origin}/v0/plan"))
-        .json(&request)
-        .send()
+    let endpoint = production::Endpoint::new(base_url, &request.site, token)
         .map_err(|e| PushError::new(directory, e))?;
-    let plan: PlanResponse = checked(response, StatusCode::OK, directory)?
-        .json()
+    let upload_id = uuid::Uuid::new_v4().to_string();
+    let planning = endpoint.post(&client, &endpoint.plan_url());
+    let planning = if endpoint.production() {
+        planning.json(&production::deployment_request(
+            &upload_id, &request, &checksums,
+        ))
+    } else {
+        planning.json(&request)
+    };
+    let response = planning.send().map_err(|e| PushError::new(directory, e))?;
+    let status = response.status();
+    if !matches!(status, StatusCode::OK | StatusCode::CREATED) {
+        return Err(PushError::new(directory, workers::HttpFailure(status)));
+    }
+    let plan: PlanResponse = response.json().map_err(|e| PushError::new(directory, e))?;
+    production::validate_plan(&request, &checksums, &plan, endpoint.production())
         .map_err(|e| PushError::new(directory, e))?;
     // Resolve every CDN source, including objects omitted from upload work.
     let expected_paths: std::collections::BTreeSet<_> = request
@@ -299,12 +356,16 @@ pub fn push_directory(
     for entry in sources {
         put(
             &client,
-            &format!("{origin}/v0/plans/{}/blobs/{}", plan.plan_id, entry.sha256),
+            &endpoint.blob_url(&plan.plan_id, &entry.sha256),
             &directory.join(&entry.path),
-            0,
-            entry.size,
-            entry.size,
+            SourceSlice {
+                offset: 0,
+                length: entry.size,
+                source_size: entry.size,
+            },
             StatusCode::NO_CONTENT,
+            &BTreeMap::new(),
+            endpoint.token(),
         )?;
     }
     let mut chunks = 0;
@@ -314,16 +375,21 @@ pub fn push_directory(
                 path,
                 put_url,
                 size,
+                headers,
                 ..
             } => {
                 put(
                     &client,
                     put_url,
                     &directory.join(path),
-                    0,
-                    *size,
-                    *size,
+                    SourceSlice {
+                        offset: 0,
+                        length: *size,
+                        source_size: *size,
+                    },
                     StatusCode::OK,
+                    headers,
+                    None,
                 )?;
             }
             CdnUploadPlan::Multipart {
@@ -350,8 +416,8 @@ pub fn push_directory(
                     parts: completed,
                 };
                 checked(
-                    client
-                        .post(format!("{origin}/v0/multipart/complete"))
+                    endpoint
+                        .post(&client, &endpoint.complete_url(&plan.plan_id))
                         .json(&body)
                         .send()
                         .map_err(|e| PushError::new(path, e))?,
@@ -361,20 +427,26 @@ pub fn push_directory(
             }
         }
     }
-    let actual: ReleaseManifest = checked(
-        client
-            .post(format!("{origin}/v0/plans/{}/finalize", plan.plan_id))
+    let response = checked(
+        endpoint
+            .post(&client, &endpoint.commit_url(&plan.plan_id))
             .send()
             .map_err(|e| PushError::new(directory, e))?,
         StatusCode::OK,
         directory,
-    )?
-    .json()
-    .map_err(|e| PushError::new(directory, e))?;
-    if !validate_manifest(
-        &actual,
-        &manifest_for(&plan.plan_id, &request, &plan.assets),
-    ) {
+    )?;
+    let (actual, manifest_id) = if endpoint.production() {
+        let committed: production::CommitResponse =
+            response.json().map_err(|e| PushError::new(directory, e))?;
+        production::validate_commit(&committed).map_err(|e| PushError::new(directory, e))?;
+        (committed.manifest, upload_id.as_str())
+    } else {
+        (
+            response.json().map_err(|e| PushError::new(directory, e))?,
+            plan.plan_id.as_str(),
+        )
+    };
+    if !validate_manifest(&actual, &manifest_for(manifest_id, &request, &plan.assets)) {
         return Err(PushError::new(
             directory,
             "finalized manifest differs from planned inventory",
@@ -389,8 +461,11 @@ pub fn push_directory(
         site_blobs_uploaded: plan.missing_blobs.len(),
         cdn_assets: plan.assets.len(),
         multipart_parts: chunks,
+        published: endpoint.production(),
     })
 }
+#[cfg(test)]
+mod production_tests;
 #[cfg(test)]
 mod transfer_tests;
 #[cfg(test)]
@@ -403,14 +478,15 @@ mod tests {
         let source = File::create(&path).unwrap();
         let mut options = PushOptions {
             site: "local".into(),
+            target: "live".into(),
             cdn_prefixes: vec![],
             concurrency: 4,
         };
         for size in [0, MAX_SITE_FILE_BYTES] {
             source.set_len(size).unwrap();
             let request = scan(dir.path(), &options).unwrap();
-            assert_eq!(request.files[0].size, size);
-            assert_eq!(request.files[0].role, AssetRole::SiteFile);
+            assert_eq!(request.0.files[0].size, size);
+            assert_eq!(request.0.files[0].role, AssetRole::SiteFile);
         }
         source.set_len(MAX_SITE_FILE_BYTES + 1).unwrap();
         for prefixes in [vec![], vec!["other/".into()], vec!["Asset".into()]] {
@@ -424,8 +500,8 @@ mod tests {
         for size in [0, MAX_SITE_FILE_BYTES, MAX_SITE_FILE_BYTES + 1] {
             source.set_len(size).unwrap();
             let request = scan(dir.path(), &options).unwrap();
-            assert_eq!(request.files[0].size, size);
-            assert_eq!(request.files[0].role, AssetRole::CdnAsset);
+            assert_eq!(request.0.files[0].size, size);
+            assert_eq!(request.0.files[0].role, AssetRole::CdnAsset);
         }
         assert_eq!(
             role("assets/rev/logo", &["assets/rev/".into()]),
@@ -457,6 +533,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let o = PushOptions {
             site: "test".into(),
+            target: "live".into(),
             cdn_prefixes: vec![],
             concurrency: 1,
         };
@@ -471,7 +548,7 @@ mod tests {
         std::fs::create_dir(dir.path().join("release.json")).unwrap();
         std::fs::write(dir.path().join("release.json/child"), b"user content").unwrap();
         assert_eq!(
-            scan(dir.path(), &o).unwrap().files[0].path,
+            scan(dir.path(), &o).unwrap().0.files[0].path,
             "release.json/child"
         );
     }

@@ -14,6 +14,8 @@ enum Command {
         url: String,
         #[arg(long)]
         site: String,
+        #[arg(long, default_value = "live")]
+        target: String,
         #[arg(long)]
         cdn_prefix: Vec<String>,
         #[arg(long,default_value_t=4,value_parser=clap::value_parser!(u32).range(1..))]
@@ -26,6 +28,7 @@ fn main() {
             directory,
             url,
             site,
+            target,
             cdn_prefix,
             concurrency,
         } => match push_directory(
@@ -33,12 +36,18 @@ fn main() {
             &url,
             &PushOptions {
                 site,
+                target,
                 cdn_prefixes: cdn_prefix,
                 concurrency: concurrency as usize,
             },
         ) {
             Ok(summary) => println!(
-                "staged {} site files ({} blobs uploaded), {} cdn assets ({} multipart chunks)",
+                "{} {} site files ({} blobs uploaded), {} cdn assets ({} multipart chunks)",
+                if summary.published {
+                    "published"
+                } else {
+                    "staged"
+                },
                 summary.site_files,
                 summary.site_blobs_uploaded,
                 summary.cdn_assets,
