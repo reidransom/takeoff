@@ -111,7 +111,11 @@ A successful local push prints `staged`, not `published`. It creates a separate 
 
 Use `/` in prefixes and include a trailing slash when you mean a directory: `assets/` matches files inside that directory; `assets` also matches names such as `assets-old/logo.png`. Prefix matching is case-sensitive. Prefixes must be nonempty safe relative-path prefixes; absolute paths, traversal, empty components, backslashes, and NUL are rejected.
 
-Release-list, status, and rollback commands remain unsupported.
+Release-list, status, and rollback **CLI commands** remain unsupported. Dash now
+provides authenticated retained-release inspection and explicit request-bound
+rollback APIs; see [Dash's API guide](../dash/docs/api-v2.md#retained-releases-and-rollback).
+Record the operation UUID before sending a rollback, retry only its identical
+request, and inspect current selection separately from historical success.
 
 ## File routing and upload counts
 
