@@ -1,3 +1,4 @@
+pub mod operations;
 mod production;
 mod workers;
 use deploy_core::*;
@@ -433,6 +434,14 @@ fn push_with_token(
         return Err(PushError::new(directory, workers::HttpFailure(status)));
     }
     let plan: PlanResponse = response.json().map_err(|e| PushError::new(directory, e))?;
+    if endpoint.production() {
+        eprintln!(
+            "deployment identifier: {}; inspect: deploy-client status --deployment {} {}",
+            plan.plan_id,
+            plan.plan_id,
+            endpoint.command_options()
+        );
+    }
     production::validate_plan(&request, &checksums, &plan, endpoint.production())
         .map_err(|e| PushError::new(directory, e))?;
     // Resolve every CDN source, including objects omitted from upload work.
@@ -544,22 +553,29 @@ fn push_with_token(
             }
         }
     }
-    let response = checked(
-        endpoint
-            .post(&client, &endpoint.commit_url(&plan.plan_id))
-            .send()
-            .map_err(|e| PushError::new(directory, e))?,
-        StatusCode::OK,
-        directory,
-    )?;
+    let committed_value = if endpoint.production() {
+        Some(operations::commit(&client, &endpoint, &plan.plan_id)?)
+    } else {
+        None
+    };
     let (actual, manifest_id) = if endpoint.production() {
         let committed: production::CommitResponse =
-            response.json().map_err(|e| PushError::new(directory, e))?;
+            serde_json::from_value(committed_value.expect("Dash commit result"))
+                .map_err(|e| PushError::new(directory, e))?;
         production::validate_commit(&committed).map_err(|e| PushError::new(directory, e))?;
         (committed.manifest, upload_id.as_str())
     } else {
         (
-            response.json().map_err(|e| PushError::new(directory, e))?,
+            checked(
+                endpoint
+                    .post(&client, &endpoint.commit_url(&plan.plan_id))
+                    .send()
+                    .map_err(|e| PushError::new(directory, e))?,
+                StatusCode::OK,
+                directory,
+            )?
+            .json()
+            .map_err(|e| PushError::new(directory, e))?,
             plan.plan_id.as_str(),
         )
     };

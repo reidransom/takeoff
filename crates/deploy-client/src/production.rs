@@ -8,6 +8,7 @@ pub(super) struct Endpoint<'a> {
     root: String,
     local: bool,
     token: Option<&'a str>,
+    command_options: String,
 }
 impl<'a> Endpoint<'a> {
     pub fn new(url: &str, site: &str, token: Option<&'a str>) -> Result<Self, &'static str> {
@@ -43,6 +44,7 @@ impl<'a> Endpoint<'a> {
             )
         };
         Ok(Self {
+            command_options: format!("--url {} --site {}", shell_quote(root), shell_quote(site)),
             root: if local {
                 root.to_owned()
             } else {
@@ -57,6 +59,15 @@ impl<'a> Endpoint<'a> {
     }
     pub fn token(&self) -> Option<&str> {
         self.token
+    }
+    pub fn route(&self, suffix: &str) -> String {
+        format!("{}/{suffix}", self.root)
+    }
+    pub fn get(&self, client: &Client, url: &str) -> reqwest::blocking::RequestBuilder {
+        client.get(url).bearer_auth(self.token.unwrap_or_default())
+    }
+    pub fn command_options(&self) -> &str {
+        &self.command_options
     }
     pub fn post(&self, client: &Client, url: &str) -> reqwest::blocking::RequestBuilder {
         let request = client.post(url);
@@ -97,6 +108,10 @@ impl<'a> Endpoint<'a> {
             format!("{}/deployments/{id}/commit", self.root)
         }
     }
+}
+
+pub(super) fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
 }
 
 // Whole-file and multipart digests share a single bounded streaming scan.

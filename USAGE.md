@@ -111,11 +111,48 @@ A successful local push prints `staged`, not `published`. It creates a separate 
 
 Use `/` in prefixes and include a trailing slash when you mean a directory: `assets/` matches files inside that directory; `assets` also matches names such as `assets-old/logo.png`. Prefix matching is case-sensitive. Prefixes must be nonempty safe relative-path prefixes; absolute paths, traversal, empty components, backslashes, and NUL are rejected.
 
-Release-list, status, and rollback **CLI commands** remain unsupported. Dash now
-provides authenticated retained-release inspection and explicit request-bound
-rollback APIs; see [Dash's API guide](../dash/docs/api-v2.md#retained-releases-and-rollback).
-Record the operation UUID before sending a rollback, retry only its identical
-request, and inspect current selection separately from historical success.
+## Inspect and recover publication
+
+These authenticated Dash-only commands share `deploy.toml` URL/site/target
+resolution with push, but need no source directory. They print JSON to stdout.
+IDs and recovery commands go to stderr before commit/rollback effects:
+
+```sh
+deploy-client releases --url https://dash.example.com --site my-site
+deploy-client status --deployment <deployment-uuid>
+deploy-client commit --deployment <same-deployment-uuid>
+deploy-client rollback --release 123 --expected-generation 7
+deploy-client status --operation <rollback-uuid>
+deploy-client rollback --release 123 --expected-generation 7 --operation-id <same-rollback-uuid>
+```
+
+Except for the first example, these examples assume configured URL/site/target.
+`releases` reports retained IDs, presence/selection flags and the current
+selection/generation snapshot. Rollback requires an explicit retained release
+and the expected generation from inspection. The client generates a UUID unless
+`--operation-id` is supplied; it prints the complete identical retry command
+before submission. Never change its target/release/generation on retry.
+`commit` retries only that existing deployment, without scanning or uploading.
+It does not resume incomplete upload work.
+
+`status`, `commit` and `rollback` separate `historical_outcome` from
+`current_selection`. A committed outcome records success at the time of the
+operation, even if a newer release is now selected. `current_selection` is a
+separate snapshot, not an atomic promise; `null` means inspection was unavailable.
+Status can report planned/admitted/prepared work without claiming success.
+Status exits zero on a successful query; commit/rollback exit zero only for
+recorded committed success. Rejection, expired/conflicted state, and unknown/
+unresolved outcomes exit nonzero. Credential revocation remains authoritative.
+
+After an ambiguous commit/rollback response, automatic recovery performs one
+status query. Proven planned/admitted/prepared state (or an uncreated rollback)
+permits one same-identity retry, followed by one final status query if needed:
+at most two mutation attempts and two status queries, 30 seconds per request.
+It never creates a replacement deployment/rollback or repeats upload work.
+If status is unavailable/unresolved, the error retains the ID and a complete
+status command; rollback also printed its identical retry command. Restore the
+prerequisite and inspect/retry that operation. A failed connection does not prove
+the site is unchanged. No token, capability or recovery record is written to disk.
 
 ## File routing and upload counts
 
@@ -168,11 +205,15 @@ Site blobs and single PUTs remain sequential; multipart retries occupy their
 existing bounded worker slot. Successful parts are never resent and a failed
 part does not initialize another multipart upload. HTTP 4xx (including auth,
 checksum, and validation failures), local source/validation errors, and missing
-part ETags are terminal. Deployment creation, multipart completion, and commit
-are **not** automatically retried: their mutating outcomes may be ambiguous.
-Discovery SDK attempts are separate from these client upload attempts.
+part ETags are terminal. Deployment creation and multipart completion are **not**
+automatically retried. Commit/rollback use the bounded status-aware same-identity
+recovery above, not upload retries. Discovery SDK attempts remain separate.
 
-After fixing the cause, rerun the push command. It creates a new plan and can reuse verified content. There is no command to resume a specific old plan. If the connection was lost, a release may have committed even though the client did not receive success; a failed connection does not prove deployment failed.
+For a definite pre-publication upload/source failure, fix the cause and start a
+fresh push to reuse verified content. For an ambiguous publication, first use
+the emitted status/commit or identical rollback command, not a replacement push.
+Lost deployment-creation responses are not retried; without a received deployment
+ID that invocation never advances to uploads or commit.
 
 ### Transfer-service restarts
 
@@ -220,8 +261,8 @@ prerequisite restored; deleting evidence is not recovery.
 A committed result records historical success, not a promise that the release
 is still selected. Repeating that commit after a newer publication never
 reactivates it. A lost response alone proves neither success nor failure;
-retain the deployment ID and query the existing Dash status/commit API.
-CLI status/lost-response automation remains separate work.
+retain the emitted ID and use the status/commit or identical rollback commands
+above. Only a separate current-selection snapshot identifies what is live.
 
 | Error or symptom | Action |
 | --- | --- |

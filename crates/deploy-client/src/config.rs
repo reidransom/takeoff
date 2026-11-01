@@ -42,6 +42,48 @@ struct Deploy {
     cdn_prefixes: Option<Vec<String>>,
 }
 
+#[derive(Args, Default)]
+pub(super) struct ConnectionArgs {
+    #[arg(long)]
+    pub url: Option<String>,
+    #[arg(long)]
+    pub site: Option<String>,
+    #[arg(long)]
+    pub target: Option<String>,
+}
+pub(super) struct Connection {
+    pub url: String,
+    pub site: String,
+    pub target: String,
+}
+impl ConnectionArgs {
+    pub fn resolve(self, cwd: &Path) -> Result<Connection, String> {
+        let deploy = load_project(cwd)?.deploy;
+        Ok(Connection {
+            url: self
+                .url
+                .or(deploy.url)
+                .ok_or("URL is required (--url or deploy.url)")?,
+            site: self
+                .site
+                .or(deploy.site)
+                .ok_or("site is required (--site or deploy.site)")?,
+            target: self
+                .target
+                .or(deploy.target)
+                .unwrap_or_else(|| "live".into()),
+        })
+    }
+}
+fn load_project(cwd: &Path) -> Result<Project, String> {
+    match std::fs::read_to_string(cwd.join("deploy.toml")) {
+        Ok(text) => toml::from_str(&text)
+            .map_err(|_| "invalid deploy.toml: expected only supported [deploy] fields".to_owned()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Project::default()),
+        Err(_) => Err("cannot read deploy.toml".into()),
+    }
+}
+
 pub(super) struct Resolved {
     pub directory: PathBuf,
     pub url: String,
@@ -50,17 +92,7 @@ pub(super) struct Resolved {
 }
 impl PushArgs {
     pub fn resolve(self, cwd: &Path) -> Result<Resolved, String> {
-        let config = cwd.join("deploy.toml");
-        let project: Project = match std::fs::read_to_string(&config) {
-            Ok(text) => toml::from_str(&text)
-                // Do not echo TOML excerpts: a mistaken credential field may contain a secret.
-                .map_err(|_| {
-                    "invalid deploy.toml: expected only supported [deploy] fields".to_owned()
-                })?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Project::default(),
-            Err(_) => return Err("cannot read deploy.toml".into()),
-        };
-        let deploy = project.deploy;
+        let deploy = load_project(cwd)?.deploy;
         let directory = self
             .directory
             .or(deploy.directory)
@@ -182,6 +214,25 @@ cdn_prefixes = ["assets/", "media/"]
         ] {
             assert!(args(&values).resolve(&child).is_err());
         }
+    }
+    #[test]
+    fn inspection_uses_connection_config_without_source_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("deploy.toml"),
+            "[deploy]\nurl = 'https://configured.example'\nsite = 'configured'\ntarget = 'preview'\n").unwrap();
+        let configured = ConnectionArgs::default().resolve(dir.path()).unwrap();
+        assert_eq!(configured.site, "configured");
+        assert_eq!(configured.target, "preview");
+        let explicit = ConnectionArgs {
+            url: Some("https://explicit.example".into()),
+            site: Some("explicit".into()),
+            target: Some("live".into()),
+        }
+        .resolve(dir.path())
+        .unwrap();
+        assert_eq!(explicit.url, "https://explicit.example");
+        assert_eq!(explicit.site, "explicit");
+        assert_eq!(explicit.target, "live");
     }
     #[test]
     fn invalid_config_never_echoes_values() {
