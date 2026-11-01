@@ -199,8 +199,25 @@ completion or returning success. A visible envelope left by a failed directory
 sync is revalidated and synced on a same-process retry, never blindly replaced.
 Rename visibility alone is not a power-loss guarantee. Roots must already be
 durably provisioned by the operator, and the underlying filesystem/storage must
-honor syncs. Local SIGKILL/restart tests do not prove physical power-loss safety
-or complete Dash publication reconciliation.
+honor syncs. Local SIGKILL/restart tests do not prove physical power-loss safety.
+
+### Dash publication restarts
+
+Dash durably installs its own staged/admitted envelopes before activation.
+Under the site lock it persists activation intent and prior selection before
+changing Caddy/pointers, then records generation and outcome. Before accepting
+conflicting publication work after restart, Dash revalidates the candidate,
+actual target pointer and loaded Caddy configuration. It either proves and
+records success, restores the prior edge and permits the same admitted commit,
+or retains an explicitly unresolved intent that blocks unsafe progress.
+Unavailable edge, disabled target, or corrupt/missing candidate needs its real
+prerequisite restored; deleting evidence is not recovery.
+
+A committed result records historical success, not a promise that the release
+is still selected. Repeating that commit after a newer publication never
+reactivates it. A lost response alone proves neither success nor failure;
+retain the deployment ID and query the existing Dash status/commit API.
+CLI status/lost-response automation remains separate work.
 
 | Error or symptom | Action |
 | --- | --- |
