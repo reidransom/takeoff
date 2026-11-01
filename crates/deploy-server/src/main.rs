@@ -40,12 +40,6 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     if root_path.starts_with(&cdn_path) || cdn_path.starts_with(&root_path) {
         return Err("root and cdn-root must be disjoint directories".into());
     }
-    if storage::inventory(&root)?
-        .iter()
-        .any(|p| !p.starts_with("blobs/") && !p.starts_with("staging/") && !p.starts_with("work/"))
-    {
-        return Err("root contains an old mutable tree; use a fresh transfer root".into());
-    }
     let listener = tokio::net::TcpListener::bind(cli.listen).await?;
     let state = Arc::new(plans::State::new(
         root,
@@ -55,6 +49,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     let app = Router::new()
         .route("/v0/inspect", post(plans::inspect))
         .route("/v0/plan", post(plans::plan))
+        .route("/v0/plans/{id}", get(plans::status))
         .route("/v0/plans/{id}/blobs/{sha256}", put(uploads::site))
         .route(
             "/v0/s3/object/{*key}",

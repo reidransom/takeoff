@@ -57,6 +57,22 @@ pub fn directory(path: &Path) -> io::Result<File> {
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
         .open(path)
 }
+/// A transfer root has one service owner; recovery must never clean live work.
+pub fn lock_transfer_root(root: &File) -> io::Result<()> {
+    if unsafe { libc::flock(root.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } < 0 {
+        return Err(io::Error::other("transfer root is already in use"));
+    }
+    entries(root, |entry| {
+        if !matches!(entry.to_bytes(), b"blobs" | b"staging" | b"work")
+            || kind(root, entry)? != Some(libc::S_IFDIR)
+        {
+            return Err(io::Error::other(
+                "root contains an old mutable tree; use a fresh transfer root",
+            ));
+        }
+        Ok(())
+    })
+}
 pub fn open_directory(root: &File, path: &str) -> io::Result<File> {
     let (dir, leaf) = parent(root, path, false)?;
     open_at(&dir, &leaf, libc::O_RDONLY | libc::O_DIRECTORY, 0)
@@ -288,7 +304,9 @@ impl Candidate {
     }
     pub fn publish(mut self, candidates: &File, id: &str) -> io::Result<()> {
         let id = name(id)?;
-        self.root.sync_all()?;
+        // Persist content inodes and nested directories before the envelope
+        // becomes visible in staging; rename alone is not durability.
+        sync_tree(&self.root)?;
         // No replacement, even if a completed envelope already exists.
         if unsafe {
             libc::renameat2(
@@ -320,6 +338,13 @@ fn clear_directory(root: &File) -> io::Result<()> {
         }
         Ok(())
     })
+}
+/// Only work/ is unreferenced after all process-local capabilities are lost.
+/// Never sweep staging/: Dash may still need an unresolved publication candidate.
+/// Walk pinned descriptors without following links, then persist the removals.
+pub fn recover_work(work: &File) -> io::Result<()> {
+    clear_directory(work)?;
+    work.sync_all()
 }
 impl Drop for Candidate {
     fn drop(&mut self) {
@@ -403,6 +428,55 @@ pub fn install_blob(mut temp: Temporary, root: &File, digest: &str, size: u64) -
 mod tests {
     use super::*;
     use std::io::{Read, Write};
+    #[test]
+    fn interrupted_blob_never_installs_and_corrupt_winner_is_not_repaired() {
+        let d = tempfile::tempdir().unwrap();
+        let root = directory(d.path()).unwrap();
+        let (size, digest) = deploy_core::hash_reader(&b"complete"[..]).unwrap();
+        {
+            let mut interrupted = Temporary::new(&root).unwrap();
+            interrupted.file.write_all(b"comp").unwrap();
+        }
+        assert!(blob(&root, &digest, size).unwrap().is_none());
+        assert!(inventory(&root).unwrap().is_empty());
+        subdirectory(&root, &digest[..2]).unwrap();
+        let path = d.path().join(blob_path(&digest).unwrap());
+        std::fs::write(&path, b"corrupt!").unwrap();
+        let mut replacement = Temporary::new(&root).unwrap();
+        replacement.file.write_all(b"complete").unwrap();
+        assert!(install_blob(replacement, &root, &digest, size).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), b"corrupt!");
+    }
+
+    #[test]
+    fn recovery_unlinks_work_without_following_external_or_namespace_links() {
+        use std::os::unix::fs::symlink;
+        let d = tempfile::tempdir().unwrap();
+        let root = directory(&d.path().join("root")).unwrap();
+        let work = subdirectory(&root, "work").unwrap();
+        let outside = d.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("precious"), b"retained").unwrap();
+        std::fs::create_dir(d.path().join("root/work/attempt")).unwrap();
+        std::fs::write(d.path().join("root/work/attempt/partial"), b"bad").unwrap();
+        symlink(&outside, d.path().join("root/work/attempt/link")).unwrap();
+        symlink(&outside, d.path().join("root/work/link")).unwrap();
+        recover_work(&work).unwrap();
+        recover_work(&work).unwrap();
+        assert!(inventory(&work).unwrap().is_empty());
+        assert_eq!(
+            std::fs::read(outside.join("precious")).unwrap(),
+            b"retained"
+        );
+        // The namespace itself must be a real directory, never an alias.
+        std::fs::remove_dir(d.path().join("root/work")).unwrap();
+        symlink(&outside, d.path().join("root/work")).unwrap();
+        assert!(lock_transfer_root(&root).is_err());
+        assert_eq!(
+            std::fs::read(outside.join("precious")).unwrap(),
+            b"retained"
+        );
+    }
     #[test]
     fn candidate_cleanup_and_no_replacement() {
         let d = tempfile::tempdir().unwrap();

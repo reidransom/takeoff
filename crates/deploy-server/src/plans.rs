@@ -15,6 +15,8 @@ pub fn id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 pub struct State {
+    /// Keeps the exclusive ownership lock alive until all request state is gone.
+    _root: File,
     pub cas: File,
     pub candidates: File,
     pub work: File,
@@ -59,11 +61,14 @@ pub struct Multipart {
 }
 impl State {
     pub fn new(root: File, cdn: File, origin: String) -> std::io::Result<Self> {
+        storage::lock_transfer_root(&root)?;
         let cas = storage::subdirectory(&root, "blobs/sha256")?;
         let candidates = storage::subdirectory(&root, "staging")?;
         let work = storage::subdirectory(&root, "work")?;
+        storage::recover_work(&work)?;
         let multipart_root = storage::subdirectory(&work, "multipart")?;
         Ok(Self {
+            _root: root,
             cas,
             candidates,
             work,
@@ -83,6 +88,14 @@ impl State {
             .cloned()
             .ok_or(StatusCode::NOT_FOUND)
     }
+}
+/// Registration, not candidate visibility, is the authority for live transfers.
+pub async fn status(
+    axum::extract::State(state): axum::extract::State<Arc<State>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Result<StatusCode> {
+    state.get(&id).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 #[derive(serde::Serialize)]
 pub struct InspectResponse {
@@ -299,6 +312,136 @@ mod tests {
         let mut request = request();
         request.files[0].role = AssetRole::SiteFile;
         request
+    }
+    #[tokio::test]
+    async fn restart_loses_capabilities_preserves_candidates_and_reuses_verified_blobs() {
+        use axum::extract::{Path, Query, State as ExtractState};
+        let d = tempfile::tempdir().unwrap();
+        let s = state(d.path());
+        let site = site_request();
+        let digest = site.files[0].sha256.clone();
+        let p = plan(ExtractState(s.clone()), Json(site.clone()))
+            .await
+            .unwrap()
+            .0;
+        crate::uploads::site(
+            ExtractState(s.clone()),
+            Path((p.plan_id.clone(), digest.clone())),
+            axum::body::Body::from("abc"),
+        )
+        .await
+        .unwrap();
+        let initial_manifest =
+            crate::finalize::finalize(ExtractState(s.clone()), Path(p.plan_id.clone()))
+                .await
+                .unwrap()
+                .0;
+        let mut cdn = request();
+        let mut large = cdn.files[0].clone();
+        large.path = "large".into();
+        large.size = CHUNK_BYTES + 1;
+        large.sha256 = hash_reader(&b"large"[..]).unwrap().1;
+        cdn.files.push(large);
+        let uploads = plan(ExtractState(s.clone()), Json(cdn)).await.unwrap().0;
+        let (key, token) = match &uploads.cdn_uploads[0] {
+            CdnUploadPlan::SinglePut { key, put_url, .. } => (
+                key.clone(),
+                put_url.split_once("upload_token=").unwrap().1.to_owned(),
+            ),
+            _ => panic!("expected single capability"),
+        };
+        let upload_id = match &uploads.cdn_uploads[1] {
+            CdnUploadPlan::Multipart { upload_id, .. } => upload_id.clone(),
+            _ => panic!("expected multipart capability"),
+        };
+        let work = d.path().join("site/work");
+        std::fs::create_dir_all(work.join("candidate-interrupted/public")).unwrap();
+        std::fs::write(work.join("candidate-interrupted/public/partial"), b"bad").unwrap();
+        let unknown = d.path().join("site/staging/unresolved");
+        std::fs::create_dir_all(&unknown).unwrap();
+        std::fs::write(unknown.join("release.json"), b"{").unwrap();
+        let completed = d.path().join("site/staging").join(&p.plan_id);
+        let metadata = std::fs::read(completed.join("release.json")).unwrap();
+        // A second process cannot clean roots owned by still-live sessions.
+        assert!(State::new(
+            storage::directory(&d.path().join("site")).unwrap(),
+            storage::directory(&d.path().join("cdn")).unwrap(),
+            "http://127.0.0.1:1".into(),
+        )
+        .is_err());
+        assert!(work.join("candidate-interrupted/public/partial").exists());
+        drop(s);
+        let s = state(d.path());
+        assert_eq!(
+            status(ExtractState(s.clone()), Path(p.plan_id.clone()))
+                .await
+                .err(),
+            Some(StatusCode::NOT_FOUND)
+        );
+        assert_eq!(
+            crate::finalize::finalize(ExtractState(s.clone()), Path(p.plan_id.clone()))
+                .await
+                .err(),
+            Some(StatusCode::NOT_FOUND)
+        );
+        assert_eq!(
+            crate::uploads::site(
+                ExtractState(s.clone()),
+                Path((p.plan_id, digest)),
+                axum::body::Body::from("abc")
+            )
+            .await
+            .err(),
+            Some(StatusCode::NOT_FOUND)
+        );
+        assert_eq!(
+            crate::uploads::object(
+                ExtractState(s.clone()),
+                Path(key),
+                Query(HashMap::from([("upload_token".into(), token)])),
+                axum::body::Body::from("abc"),
+            )
+            .await
+            .err(),
+            Some(StatusCode::NOT_FOUND)
+        );
+        assert_eq!(
+            crate::multipart::part(
+                ExtractState(s.clone()),
+                Path((upload_id, 1)),
+                axum::body::Body::from("abc")
+            )
+            .await
+            .err(),
+            Some(StatusCode::NOT_FOUND)
+        );
+        assert_eq!(
+            std::fs::read(completed.join("release.json")).unwrap(),
+            metadata
+        );
+        assert_eq!(
+            std::fs::read(completed.join("public/a/logo")).unwrap(),
+            b"abc"
+        );
+        assert_eq!(std::fs::read(unknown.join("release.json")).unwrap(), b"{");
+        assert_eq!(std::fs::read_dir(&work).unwrap().count(), 1); // fresh empty multipart/
+        assert_eq!(
+            std::fs::read_dir(work.join("multipart")).unwrap().count(),
+            0
+        );
+        let fresh = plan(ExtractState(s.clone()), Json(site)).await.unwrap().0;
+        assert!(fresh.missing_blobs.is_empty());
+        assert_eq!(
+            status(ExtractState(s.clone()), Path(fresh.plan_id.clone()))
+                .await
+                .unwrap(),
+            StatusCode::NO_CONTENT
+        );
+        let fresh_manifest = crate::finalize::finalize(ExtractState(s), Path(fresh.plan_id))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(fresh_manifest.files, initial_manifest.files);
     }
     #[tokio::test]
     async fn inspect_verifies_missing_cas_without_plans_or_filesystem_changes() {

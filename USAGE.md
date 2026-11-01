@@ -170,6 +170,38 @@ Discovery SDK attempts are separate from these client upload attempts.
 
 After fixing the cause, rerun the push command. It creates a new plan and can reuse verified content. There is no command to resume a specific old plan. If the connection was lost, a release may have committed even though the client did not receive success; a failed connection does not prove deployment failed.
 
+### Transfer-service restarts
+
+Private transfer plans and capabilities are process-local, not resumable.
+After a private service restart, Dash checks the persisted deployment binding
+against the private plan registry. Authoritative plan loss closes a still-planned
+deployment with HTTP `409` / `transfer_lost`; a timeout or unavailable service
+does **not** establish loss. Start a fresh push to reuse durable verified blobs.
+Old blob URLs, local CDN tokens, and multipart capabilities are not resurrected
+from files on disk. Already admitted/activating/committed Dash work retains its
+persisted publication state and is not invalidated just because Rust restarted.
+
+One private service exclusively owns each transfer root. Startup removes only
+abandoned `work/` contents without following links. In-progress blob streams use
+anonymous temporary inodes and leave no reusable partial blob after a crash.
+Verified CAS and all visible `staging/` envelopes are preserved: an envelope can
+be evidence needed for unresolved Dash publication, even when no private plan
+survives. Rust does not decide which release is active or collect these roots.
+
+Blob installation verifies size/SHA-256, syncs the inode, creates its immutable
+no-replacement CAS link, then syncs its containing directory; newly created
+ancestor directories are synced too. Finalization copies verified CAS content
+into an isolated work envelope, installs/syncs the exact `public/` files, then
+installs/syncs internal `release.json`. It revalidates the envelope, syncs all
+files and directories bottom-up, renames without replacement into `staging/`,
+and syncs both destination and source directories before recording in-memory
+completion or returning success. A visible envelope left by a failed directory
+sync is revalidated and synced on a same-process retry, never blindly replaced.
+Rename visibility alone is not a power-loss guarantee. Roots must already be
+durably provisioned by the operator, and the underlying filesystem/storage must
+honor syncs. Local SIGKILL/restart tests do not prove physical power-loss safety
+or complete Dash publication reconciliation.
+
 | Error or symptom | Action |
 | --- | --- |
 | `DASH_API_TOKEN` required | Set the token for a Dash push, or use the explicit `/v0` URL for a local service. |
@@ -191,6 +223,10 @@ Normal pushes use the Dash root's `/api/v2/websites/{site}/sync` API:
 The local `/v0` API retains its site/target/file-role plan request, plan-scoped blobs, filesystem-backed CDN stand-in, multipart completion, and staging finalization semantics. A single private service can hold independent site and target plans; blob writes remain bound to each plan's inventory.
 
 Dash's read-only planning uses `POST /v0/inspect` internally with the same site/target inventory but only `SiteFile` entries. It returns `{missing_blobs: [{sha256, size}]}` after validating the inventory and verifying cached content. Inspection creates no saved plan, staging root, multipart work, or CDN objects; corrupt cached bytes are errors, not reusable content or silent misses.
+
+`GET /v0/plans/{id}` returns `204` only for a plan registered in the current
+process, otherwise `404`. Candidate files are never treated as authority to
+recreate a lost plan, token, accepted part, or completed operation.
 
 ## Help
 

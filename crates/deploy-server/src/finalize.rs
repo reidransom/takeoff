@@ -106,7 +106,6 @@ pub async fn finalize(
         .install(&candidate.root, "release.json")
         .map_err(io)?;
     verify(&candidate.root, &expected)?;
-    storage::sync_tree(&candidate.root).map_err(io)?;
     candidate.publish(&state.candidates, &id).map_err(io)?;
     *lifecycle = Some(expected.clone());
     Ok(Json(expected))
@@ -251,6 +250,38 @@ mod tests {
         )
         .unwrap()
         .is_empty());
+    }
+    #[tokio::test]
+    async fn visible_incomplete_envelopes_are_never_completed_or_overwritten() {
+        for (metadata, complete_public) in [
+            (b"{".as_slice(), true),
+            (b"{}".as_slice(), true),
+            (b"{".as_slice(), false),
+        ] {
+            let (d, s) = setup().await;
+            let p = plan(&s, vec![entry("index.html", b"abc")]).await;
+            upload(&s, &p, "abc").await;
+            let envelope = d.path().join("root/staging").join(&p.plan_id);
+            std::fs::create_dir_all(envelope.join("public")).unwrap();
+            std::fs::write(envelope.join("release.json"), metadata).unwrap();
+            if complete_public {
+                std::fs::write(envelope.join("public/index.html"), b"abc").unwrap();
+            }
+            // Neither invalid metadata nor missing site bytes may be repaired
+            // inside a visible candidate. Preserve evidence and fail closed.
+            assert_eq!(
+                finalize(State(s.clone()), Path(p.plan_id.clone()))
+                    .await
+                    .err(),
+                Some(StatusCode::BAD_REQUEST)
+            );
+            assert_eq!(
+                std::fs::read(envelope.join("release.json")).unwrap(),
+                metadata
+            );
+            assert_eq!(envelope.join("public/index.html").exists(), complete_public);
+            assert!(s.get(&p.plan_id).await.unwrap().pending().await.is_ok());
+        }
     }
     #[tokio::test]
     async fn missing_and_corrupt_content_clean_attempt_and_allow_retry() {
