@@ -149,6 +149,25 @@ Edit, add, rename, or remove files in your source directory, then push again. Ea
 
 The client writes errors to standard error and exits with status `1` on a failed push. Argument errors also exit nonzero. A successful Dash exit requires a `committed` response with a positive release ID and a manifest matching the source inventory, client upload ID, and server-resolved CDN assets. A successful explicit local exit means only that a candidate was staged and its manifest matched the plan.
 
+Site-blob, single CDN PUT, and individual multipart-part uploads retry only
+HTTP 5xx, connection-reset, or interrupted request-body transport failures,
+with **three total attempts**.
+Backoff is 250 ms before attempt 2 and 500 ms before attempt 3 (500 ms cap;
+750 ms total deliberate waiting per failed upload). Bodies/responses are
+closed before waiting. Each retry reopens the source, verifies its size and
+the intended whole-file/slice SHA-256 against the scan, then seeks back to
+stream exactly that slice. Changed or shortened sources fail without another
+request. Keep sources unchanged throughout; storage still verifies the streamed
+checksum, including changes racing the local recheck.
+
+Site blobs and single PUTs remain sequential; multipart retries occupy their
+existing bounded worker slot. Successful parts are never resent and a failed
+part does not initialize another multipart upload. HTTP 4xx (including auth,
+checksum, and validation failures), local source/validation errors, and missing
+part ETags are terminal. Deployment creation, multipart completion, and commit
+are **not** automatically retried: their mutating outcomes may be ambiguous.
+Discovery SDK attempts are separate from these client upload attempts.
+
 After fixing the cause, rerun the push command. It creates a new plan and can reuse verified content. There is no command to resume a specific old plan. If the connection was lost, a release may have committed even though the client did not receive success; a failed connection does not prove deployment failed.
 
 | Error or symptom | Action |

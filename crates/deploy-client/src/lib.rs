@@ -183,7 +183,9 @@ impl SliceReader {
 }
 impl Read for SliceReader {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-        let n = self.reader.read(bytes)?;
+        // Preserve local read failures as terminal, even if a filesystem reports
+        // a socket-like error kind. Only upload transport resets are replayable.
+        let n = self.reader.read(bytes).map_err(io::Error::other)?;
         if n == 0 && self.reader.limit() > 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -203,26 +205,54 @@ fn checked(response: Response, status: StatusCode, path: &Path) -> Result<Respon
     }
     Ok(response)
 }
-struct SourceSlice {
+#[derive(Clone, Copy)]
+struct SourceSlice<'a> {
     offset: u64,
     length: u64,
     source_size: u64,
+    sha256: &'a str,
 }
 fn put(
     client: &Client,
     url: &str,
     path: &Path,
-    slice: SourceSlice,
+    slice: SourceSlice<'_>,
     status: StatusCode,
     headers: &BTreeMap<String, String>,
     token: Option<&str>,
+) -> Result<Response, PushError> {
+    workers::retry(|attempt| {
+        put_once(
+            client,
+            url,
+            path,
+            slice,
+            status,
+            headers,
+            token,
+            attempt > 0,
+        )
+    })
+}
+
+#[expect(clippy::too_many_arguments)]
+fn put_once(
+    client: &Client,
+    url: &str,
+    path: &Path,
+    slice: SourceSlice<'_>,
+    status: StatusCode,
+    headers: &BTreeMap<String, String>,
+    token: Option<&str>,
+    recheck: bool,
 ) -> Result<Response, PushError> {
     let SourceSlice {
         offset,
         length,
         source_size,
+        sha256,
     } = slice;
-    let (reader, count) =
+    let (mut reader, count) =
         SliceReader::new(path, offset, length).map_err(|e| PushError::new(path, e))?;
     if reader
         .reader
@@ -233,6 +263,30 @@ fn put(
         != source_size
     {
         return Err(PushError::new(path, "source size changed after scanning"));
+    }
+    if recheck {
+        use sha2::{Digest, Sha256};
+        let mut digest = Sha256::new();
+        let mut buffer = [0u8; 64 * 1024];
+        loop {
+            let n = reader
+                .read(&mut buffer)
+                .map_err(|e| PushError::new(path, e))?;
+            if n == 0 {
+                break;
+            }
+            digest.update(&buffer[..n]);
+        }
+        if format!("{:x}", digest.finalize()) != sha256 {
+            return Err(PushError::new(path, "source bytes changed after scanning"));
+        }
+        reader
+            .reader
+            .get_mut()
+            .seek(SeekFrom::Start(offset))
+            .map_err(|e| PushError::new(path, e))?;
+        reader.reader.set_limit(length);
+        count.store(0, Ordering::Relaxed);
     }
     let mut upload = client.put(url);
     if !headers
@@ -417,6 +471,7 @@ fn push_with_token(
                 offset: 0,
                 length: entry.size,
                 source_size: entry.size,
+                sha256: &entry.sha256,
             },
             StatusCode::NO_CONTENT,
             &BTreeMap::new(),
@@ -431,6 +486,7 @@ fn push_with_token(
                 put_url,
                 size,
                 headers,
+                sha256,
                 ..
             } => {
                 put(
@@ -441,6 +497,7 @@ fn push_with_token(
                         offset: 0,
                         length: *size,
                         source_size: *size,
+                        sha256,
                     },
                     StatusCode::OK,
                     headers,
@@ -459,8 +516,13 @@ fn push_with_token(
                     .iter()
                     .find(|f| f.path == *path)
                     .ok_or_else(|| PushError::new(path, "unplanned source"))?;
-                let mut completed =
-                    multipart_parts(&client, &directory.join(path), parts, options.concurrency)?;
+                let mut completed = multipart_parts(
+                    &client,
+                    &directory.join(path),
+                    parts,
+                    options.concurrency,
+                    &checksums[path],
+                )?;
                 completed.sort_by_key(|p| p.part_number);
                 chunks += completed.len();
                 let body = CompleteMultipartRequest {

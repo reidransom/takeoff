@@ -8,73 +8,105 @@ impl fmt::Display for HttpFailure {
     }
 }
 impl Error for HttpFailure {}
+
+const MAX_ATTEMPTS: usize = 3;
+const MAX_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
+
+fn delay(retry: usize) -> std::time::Duration {
+    std::time::Duration::from_millis(250)
+        .saturating_mul(2u32.saturating_pow(retry as u32))
+        .min(MAX_DELAY)
+}
+
+pub(super) fn retry<T>(
+    operation: impl FnMut(usize) -> Result<T, PushError>,
+) -> Result<T, PushError> {
+    retry_with(operation, std::thread::sleep)
+}
+
+fn retry_with<T>(
+    mut operation: impl FnMut(usize) -> Result<T, PushError>,
+    mut sleep: impl FnMut(std::time::Duration),
+) -> Result<T, PushError> {
+    for attempt in 0..MAX_ATTEMPTS {
+        match operation(attempt) {
+            Ok(value) => return Ok(value),
+            Err(error) if attempt + 1 < MAX_ATTEMPTS && transient(&error) => {
+                // The operation has returned and dropped its body/response before waiting.
+                drop(error);
+                sleep(delay(attempt));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    unreachable!()
+}
 fn transient(error: &PushError) -> bool {
     if let Some(status) = error.source.downcast_ref::<HttpFailure>() {
         return status.0.is_server_error();
     }
-    let mut current = error.source.source();
+    // Blocking reqwest can lose the socket error when its streaming-body
+    // channel disconnects. Local reader failures retain an io::Error source
+    // and must not be mistaken for that transport interruption.
+    let Some(transport) = error.source.downcast_ref::<reqwest::Error>() else {
+        return false;
+    };
+    let disconnected_body = transport.is_body();
+    let mut current = transport.source();
     while let Some(e) = current {
-        if e.downcast_ref::<io::Error>()
-            .is_some_and(|e| e.kind() == io::ErrorKind::ConnectionReset)
-        {
-            return true;
+        if let Some(error) = e.downcast_ref::<io::Error>() {
+            return error.kind() == io::ErrorKind::ConnectionReset;
         }
         current = e.source();
     }
-    false
+    disconnected_body
 }
 fn upload(
     client: &Client,
     path: &Path,
     part: &PresignedPart,
     source_size: u64,
+    sha256: &str,
 ) -> Result<CompletedPart, PushError> {
-    for attempt in 0..3 {
-        match put(
-            client,
-            &part.put_url,
-            path,
-            SourceSlice {
-                offset: part.offset,
-                length: part.length,
-                source_size,
-            },
-            StatusCode::OK,
-            &part.headers,
-            None,
-        ) {
-            Ok(response) => {
-                let etag = response
-                    .headers()
-                    .get("etag")
-                    .ok_or_else(|| PushError::new(path, "missing part ETag"))?
-                    .to_str()
-                    .map_err(|e| PushError::new(path, e))?
-                    .to_owned();
-                return Ok(CompletedPart {
-                    part_number: part.part_number,
-                    etag,
-                });
-            }
-            Err(error) if attempt < 2 && transient(&error) => continue,
-            Err(error) => {
-                return Err(PushError::new(
-                    path,
-                    format!("part {}: {error}", part.part_number),
-                ))
-            }
-        }
-    }
-    unreachable!()
+    let response = put(
+        client,
+        &part.put_url,
+        path,
+        SourceSlice {
+            offset: part.offset,
+            length: part.length,
+            source_size,
+            sha256,
+        },
+        StatusCode::OK,
+        &part.headers,
+        None,
+    )
+    .map_err(|error| PushError::new(path, format!("part {}: {error}", part.part_number)))?;
+    let etag = response
+        .headers()
+        .get("etag")
+        .ok_or_else(|| PushError::new(path, "missing part ETag"))?
+        .to_str()
+        .map_err(|e| PushError::new(path, e))?
+        .to_owned();
+    Ok(CompletedPart {
+        part_number: part.part_number,
+        etag,
+    })
 }
 pub(super) fn multipart_parts(
     client: &Client,
     path: &Path,
     parts: &[PresignedPart],
     concurrency: usize,
+    checksums: &[String],
 ) -> Result<Vec<CompletedPart>, PushError> {
     if concurrency == 0 {
         return Err(PushError::new(path, "concurrency must be positive"));
+    }
+    if parts.len() != checksums.len() {
+        return Err(PushError::new(path, "missing scanned part checksums"));
     }
     let source_size = parts.iter().map(|p| p.offset + p.length).max().unwrap_or(0);
     struct Queue {
@@ -101,7 +133,7 @@ pub(super) fn multipart_parts(
                     q.next += 1;
                     index
                 };
-                let result = upload(client, path, &parts[index], source_size);
+                let result = upload(client, path, &parts[index], source_size, &checksums[index]);
                 let mut q = queue.lock().unwrap();
                 match result {
                     Ok(part) => q.completed.push(part),
@@ -133,6 +165,67 @@ pub(super) fn multipart_parts(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::Digest;
+
+    #[test]
+    fn backoff_progression_cap_and_exhaustion() {
+        use std::time::Duration;
+        assert_eq!(
+            (0..5).map(delay).collect::<Vec<_>>(),
+            [250, 500, 500, 500, 500].map(Duration::from_millis)
+        );
+        let mut attempts = vec![];
+        let mut waits = vec![];
+        let result: Result<(), _> = retry_with(
+            |attempt| {
+                attempts.push(attempt);
+                Err(PushError::new(
+                    "source",
+                    HttpFailure(StatusCode::SERVICE_UNAVAILABLE),
+                ))
+            },
+            |delay| waits.push(delay),
+        );
+        assert!(result.is_err());
+        assert_eq!(attempts, [0, 1, 2]);
+        assert_eq!(waits, [250, 500].map(Duration::from_millis));
+    }
+
+    #[test]
+    fn permanent_errors_never_wait() {
+        for code in [400, 401, 403, 404, 409, 422] {
+            let mut attempts = 0;
+            let result: Result<(), _> = retry_with(
+                |_| {
+                    attempts += 1;
+                    Err(PushError::new(
+                        "source",
+                        HttpFailure(StatusCode::from_u16(code).unwrap()),
+                    ))
+                },
+                |_| panic!("permanent error waited"),
+            );
+            assert!(result.is_err());
+            assert_eq!(attempts, 1);
+        }
+        for kind in [
+            io::ErrorKind::UnexpectedEof,
+            io::ErrorKind::InvalidData,
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::ConnectionReset,
+        ] {
+            let result: Result<(), _> = retry_with(
+                |_| {
+                    Err(PushError::new(
+                        "source",
+                        io::Error::new(kind, "source failure"),
+                    ))
+                },
+                |_| panic!("local source error waited"),
+            );
+            assert!(result.is_err());
+        }
+    }
     use std::{
         io::{BufRead, BufReader, Write},
         net::TcpListener,
@@ -178,7 +271,7 @@ mod tests {
                         }
                         let mut data = vec![0; length];
                         reader.read_exact(&mut data).unwrap();
-                        assert_eq!(data, vec![number as u8]);
+                        assert_eq!(data, vec![number as u8; 3]);
                         let attempt = {
                             let mut a = a.lock().unwrap();
                             a[number - 1] += 1;
@@ -208,7 +301,11 @@ mod tests {
         });
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("source");
-        std::fs::write(&path, (1..=count).map(|n| n as u8).collect::<Vec<_>>()).unwrap();
+        std::fs::write(
+            &path,
+            (1..=count).flat_map(|n| [n as u8; 3]).collect::<Vec<_>>(),
+        )
+        .unwrap();
         let client = Client::builder()
             .redirect(Policy::none())
             .retry(reqwest::retry::never())
@@ -217,13 +314,16 @@ mod tests {
         let parts = (1..=count)
             .map(|n| PresignedPart {
                 part_number: n as u32,
-                offset: (n - 1) as u64,
-                length: 1,
+                offset: ((n - 1) * 3) as u64,
+                length: 3,
                 put_url: format!("http://{address}/{n}"),
                 headers: Default::default(),
             })
             .collect::<Vec<_>>();
-        let result = multipart_parts(&client, &path, &parts, concurrency);
+        let checksums = (1..=count)
+            .map(|n| format!("{:x}", sha2::Sha256::digest([n as u8; 3])))
+            .collect::<Vec<_>>();
+        let result = multipart_parts(&client, &path, &parts, concurrency, &checksums);
         server.join().unwrap();
         if let Ok(parts) = &result {
             assert_eq!(
@@ -260,5 +360,129 @@ mod tests {
         let (ok, _, attempts) = exercise(0, 1, 1, 1, 2);
         assert!(ok);
         assert_eq!(attempts, vec![2]);
+    }
+
+    #[test]
+    fn retry_rechecks_failed_slice_with_controlled_sleeper() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source");
+        std::fs::write(&path, b"aaaBBBccc").unwrap();
+        let digest = format!("{:x}", sha2::Sha256::digest(b"BBB"));
+        let client = Client::new();
+        let mut attempts = 0;
+        let result: Result<Response, _> = retry_with(
+            |attempt| {
+                attempts += 1;
+                if attempt == 0 {
+                    return Err(PushError::new(&path, HttpFailure(StatusCode::BAD_GATEWAY)));
+                }
+                put_once(
+                    &client,
+                    "http://127.0.0.1:1/",
+                    &path,
+                    SourceSlice {
+                        offset: 3,
+                        length: 3,
+                        source_size: 9,
+                        sha256: &digest,
+                    },
+                    StatusCode::OK,
+                    &BTreeMap::new(),
+                    None,
+                    true,
+                )
+            },
+            |_| std::fs::write(&path, b"aaaNEWccc").unwrap(),
+        );
+        assert_eq!(attempts, 2);
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("source bytes changed"));
+    }
+
+    #[test]
+    fn streaming_reset_reopens_and_seeks_failed_part() {
+        use std::os::fd::AsRawFd;
+        use std::time::Duration;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let bytes = vec![b'x'; 4 * 1024 * 1024];
+        let expected = bytes.clone();
+        let server = std::thread::spawn(move || {
+            for attempt in 0..2 {
+                let (socket, _) = listener.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut reader = BufReader::new(socket);
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                if attempt == 0 {
+                    reader.read_exact(&mut [0; 4096]).unwrap();
+                    let linger = libc::linger {
+                        l_onoff: 1,
+                        l_linger: 0,
+                    };
+                    assert_eq!(
+                        unsafe {
+                            libc::setsockopt(
+                                reader.get_ref().as_raw_fd(),
+                                libc::SOL_SOCKET,
+                                libc::SO_LINGER,
+                                (&linger as *const libc::linger).cast(),
+                                std::mem::size_of::<libc::linger>() as libc::socklen_t,
+                            )
+                        },
+                        0
+                    );
+                } else {
+                    let mut actual = vec![0; expected.len()];
+                    reader.read_exact(&mut actual).unwrap();
+                    assert_eq!(actual, expected);
+                    write!(reader.get_mut(), "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\nETag: exact\r\n\r\n").unwrap();
+                }
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source");
+        let mut source = b"not-this".to_vec();
+        source.extend_from_slice(&bytes);
+        std::fs::write(&path, source).unwrap();
+        let part = PresignedPart {
+            part_number: 2,
+            offset: 8,
+            length: bytes.len() as u64,
+            put_url: format!("http://{address}/2"),
+            headers: BTreeMap::new(),
+        };
+        let client = Client::builder()
+            .retry(reqwest::retry::never())
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let digest = format!("{:x}", sha2::Sha256::digest(&bytes));
+        let result = put(
+            &client,
+            &part.put_url,
+            &path,
+            SourceSlice {
+                offset: 8,
+                length: bytes.len() as u64,
+                source_size: bytes.len() as u64 + 8,
+                sha256: &digest,
+            },
+            StatusCode::OK,
+            &BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(result.headers()["etag"], "exact");
+        server.join().unwrap();
     }
 }

@@ -479,6 +479,7 @@ fn refused_storage_transport_redacts_presigned_capabilities() {
             offset: 0,
             length: size,
             source_size: size,
+            sha256: &hash_reader(open_source(&path).unwrap()).unwrap().1,
         },
         StatusCode::OK,
         &BTreeMap::new(),

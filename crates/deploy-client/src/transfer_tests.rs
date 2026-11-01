@@ -46,6 +46,11 @@ enum Fault {
     RejectPut,
     RejectFinalize,
     WrongManifest,
+    RetryPut,
+    ExhaustPut,
+    RetryMutation,
+    RetryGrowth,
+    RejectFinalizeTransient,
 }
 
 fn exercise(fault: Fault, repeat: bool) -> (bool, Vec<String>) {
@@ -63,6 +68,7 @@ fn exercise(fault: Fault, repeat: bool) -> (bool, Vec<String>) {
         let mut calls = vec![];
         let mut blobs = BTreeSet::new();
         let mut saved = None;
+        let mut put_attempts = 0;
         while !stop.load(Ordering::SeqCst) {
             let socket = match listener.accept() {
                 Ok((s, _)) => s,
@@ -122,6 +128,22 @@ fn exercise(fault: Fault, repeat: bool) -> (bool, Vec<String>) {
                 .unwrap();
             } else if method == "PUT" {
                 let digest = path.rsplit('/').next().unwrap();
+                put_attempts += 1;
+                if matches!(
+                    fault,
+                    Fault::RetryPut | Fault::RetryMutation | Fault::RetryGrowth
+                ) && put_attempts == 1
+                    || matches!(fault, Fault::ExhaustPut)
+                {
+                    if matches!(fault, Fault::RetryMutation) {
+                        std::fs::write(source.join("a"), b"new").unwrap();
+                    }
+                    if matches!(fault, Fault::RetryGrowth) {
+                        std::fs::write(source.join("a"), b"longer").unwrap();
+                    }
+                    write!(r.get_mut(), "HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                    continue;
+                }
                 if matches!(fault, Fault::RejectPut) || hash_reader(&body[..]).unwrap().1 != digest
                 {
                     status = 400;
@@ -134,8 +156,15 @@ fn exercise(fault: Fault, repeat: bool) -> (bool, Vec<String>) {
                 assert!(site_blobs(&request.files)
                     .iter()
                     .all(|b| blobs.contains(&b.sha256)));
-                if matches!(fault, Fault::RejectFinalize) {
-                    status = 400;
+                if matches!(
+                    fault,
+                    Fault::RejectFinalize | Fault::RejectFinalizeTransient
+                ) {
+                    status = if matches!(fault, Fault::RejectFinalizeTransient) {
+                        503
+                    } else {
+                        400
+                    };
                 } else {
                     let mut manifest = manifest_for("plan", request, &[]);
                     if matches!(fault, Fault::WrongManifest) {
@@ -203,4 +232,36 @@ fn rejected_or_inconsistent_finalization_fails_push() {
         assert!(!ok);
         assert!(calls.last().unwrap().ends_with("/finalize"));
     }
+}
+
+#[test]
+fn site_upload_retries_only_replayable_unchanged_bytes() {
+    let (ok, calls) = exercise(Fault::RetryPut, false);
+    assert!(ok);
+    assert_eq!(
+        calls.iter().filter(|call| call.starts_with("PUT")).count(),
+        2
+    );
+    for (fault, expected) in [
+        (Fault::ExhaustPut, 3),
+        (Fault::RetryMutation, 1),
+        (Fault::RetryGrowth, 1),
+    ] {
+        let (ok, calls) = exercise(fault, false);
+        assert!(!ok);
+        assert_eq!(
+            calls.iter().filter(|call| call.starts_with("PUT")).count(),
+            expected
+        );
+        assert!(!calls.iter().any(|call| call.ends_with("/finalize")));
+    }
+    let (ok, calls) = exercise(Fault::RejectFinalizeTransient, false);
+    assert!(!ok);
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| call.ends_with("/finalize"))
+            .count(),
+        1
+    );
 }
