@@ -66,6 +66,9 @@ impl<'a> Endpoint<'a> {
             request
         }
     }
+    pub fn inspect_url(&self) -> String {
+        format!("{}/plan", self.root)
+    }
     pub fn plan_url(&self) -> String {
         format!(
             "{}/{}",

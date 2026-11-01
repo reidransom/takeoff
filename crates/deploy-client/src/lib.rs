@@ -69,6 +69,11 @@ fn scan(
     directory: &Path,
     options: &PushOptions,
 ) -> Result<(PlanRequest, BTreeMap<String, Vec<String>>), PushError> {
+    for prefix in &options.cdn_prefixes {
+        let path = prefix.strip_suffix('/').unwrap_or(prefix);
+        validate_relative_path(path)
+            .map_err(|_| PushError::new(directory, "invalid literal CDN prefix"))?;
+    }
     if options.concurrency == 0 {
         return Err(PushError::new(directory, "concurrency must be positive"));
     }
@@ -284,6 +289,56 @@ fn missing_sources<'a>(
                 .ok_or("foreign or inconsistent missing blob")
         })
         .collect()
+}
+/// Compare the source with Dash's selected release without creating upload authority.
+#[derive(Debug, serde::Deserialize, serde::Serialize, PartialEq, Eq)]
+pub struct DryRunSummary {
+    pub added: Vec<String>,
+    pub changed: Vec<String>,
+    pub removed: Vec<String>,
+    pub missing_bytes: u64,
+}
+pub fn dry_run_directory(
+    directory: impl AsRef<Path>,
+    base_url: &str,
+    options: &PushOptions,
+) -> Result<DryRunSummary, PushError> {
+    let token = std::env::var("DASH_API_TOKEN").ok();
+    dry_run_with_token(directory.as_ref(), base_url, options, token.as_deref())
+}
+fn dry_run_with_token(
+    directory: &Path,
+    base_url: &str,
+    options: &PushOptions,
+    token: Option<&str>,
+) -> Result<DryRunSummary, PushError> {
+    let (request, checksums) = scan(directory, options)?;
+    let endpoint = production::Endpoint::new(base_url, &request.site, token)
+        .map_err(|e| PushError::new(directory, e))?;
+    if !endpoint.production() {
+        return Err(PushError::new(
+            directory,
+            "--dry-run requires a Dash endpoint, not /v0",
+        ));
+    }
+    let client = Client::builder()
+        .redirect(Policy::none())
+        .retry(reqwest::retry::never())
+        .build()
+        .map_err(|e| PushError::new(directory, e))?;
+    let upload_id = uuid::Uuid::new_v4().to_string();
+    let response = checked(
+        endpoint
+            .post(&client, &endpoint.inspect_url())
+            .json(&production::deployment_request(
+                &upload_id, &request, &checksums,
+            ))
+            .send()
+            .map_err(|e| PushError::new(directory, e))?,
+        StatusCode::OK,
+        directory,
+    )?;
+    response.json().map_err(|e| PushError::new(directory, e))
 }
 /// Scan and hash the source, transfer planned content, then validate the committed
 /// Dash release or explicitly selected local service's staged manifest.

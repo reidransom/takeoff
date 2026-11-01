@@ -29,6 +29,52 @@ published 1 site files (0 blobs uploaded), 0 cdn assets (0 multipart chunks)
 
 Each push has a fresh upload identity. The client still scans and hashes the source on every push; zero uploads does not mean zero local work or zero HTTP requests.
 
+### Project configuration and read-only planning
+
+Optionally put `deploy.toml` in the directory from which you run the client:
+
+```toml
+[deploy]
+url = "https://dash.example.com"
+site = "my-site"
+target = "live"
+directory = "./_site"
+cdn_prefixes = ["assets/rev/", "media/"]
+```
+
+Only `./deploy.toml` is discovered: no parent-directory search and no search
+inside the source tree. Relative configured directories resolve against that
+file's directory (the working directory). An explicit positional directory
+resolves against the working directory. Explicit `DIRECTORY`, `--url`,
+`--site`, and `--target` override their configured values. If target is omitted
+from both, it defaults to `live`. One or more explicit `--cdn-prefix` values
+replace the entire configured list; they are never concatenated. Without
+either list, no files are CDN assets. To configure no prefixes, use
+`cdn_prefixes = []`. Concurrency remains a CLI option, defaulting to 4.
+
+Unknown configuration fields, malformed TOML, and invalid effective values
+fail before network requests. Credentials are not configuration fields:
+keep `DASH_API_TOKEN` in the environment, never in this file. Parsing errors
+do not echo configuration contents. Configuration files inside the source
+directory are still ordinary input; keep project configuration outside output.
+
+```sh
+./target/debug/deploy-client push
+./target/debug/deploy-client push --dry-run
+./target/debug/deploy-client push ./other-output --target preview --dry-run
+```
+
+`push --dry-run` scans, hashes, classifies, and validates exactly like push,
+then calls Dash's authenticated read-only `POST /plan`. It prints JSON with
+`added`, `changed`, and `removed` source-relative paths compared with the
+selected release, plus `missing_bytes` (unique missing site blobs and CDN
+objects, not all changed path bytes). The comparison includes CDN source
+paths for releases published through HTTP sync; historical manual releases
+have no CDN source-path inventory. This snapshot creates no deployment,
+private plan, upload capabilities, multipart uploads, or publication changes.
+A subsequent push always plans afresh. `--dry-run` rejects `/v0` endpoints
+without invoking their mutating `/plan`.
+
 ### Local transfer service
 
 An explicit URL ending in `/v0` selects the private local transfer API instead of Dash. Local pushes do not require `DASH_API_TOKEN` and do not send it, even when it is set:
@@ -55,16 +101,17 @@ A successful local push prints `staged`, not `published`. It creates a separate 
 
 | Argument or option | Meaning |
 | --- | --- |
-| `DIRECTORY` | Existing directory containing the files to transfer. |
-| `--url` | Required Dash root URL; an explicit URL ending in `/v0` selects local staging. |
-| `--site` | Required site identifier: 1–64 lowercase ASCII letters, digits, or hyphens; the first character must be a letter or digit. The website must already exist in Dash. |
+| `DIRECTORY` | Existing source directory; optional when `deploy.directory` is configured. |
+| `--url` | Dash root URL, required unless configured; an explicit URL ending in `/v0` selects local staging. |
+| `--site` | Site identifier, required unless configured: 1–64 lowercase ASCII letters, digits, or hyphens; the first character must be a letter or digit. The website must already exist in Dash. |
 | `--target` | Target identifier, default `live`. Dash enforces target existence, naming, and authorization. Local identifiers use the same general slug syntax as sites. |
 | `--cdn-prefix` | Optional, repeatable literal prefix of a source-relative path. Matching files become CDN assets. This is not a glob. |
 | `--concurrency` | Positive integer, default `4`. Bounds concurrent multipart part uploads; it does not make all site-file uploads parallel. |
+| `--dry-run` | Read-only Dash comparison; prints JSON paths and missing byte count, without uploads or deployment creation. |
 
-Use `/` in prefixes and include a trailing slash when you mean a directory: `assets/` matches files inside that directory; `assets` also matches names such as `assets-old/logo.png`. Prefix matching is case-sensitive.
+Use `/` in prefixes and include a trailing slash when you mean a directory: `assets/` matches files inside that directory; `assets` also matches names such as `assets-old/logo.png`. Prefix matching is case-sensitive. Prefixes must be nonempty safe relative-path prefixes; absolute paths, traversal, empty components, backslashes, and NUL are rejected.
 
-There is no configuration-file support, dry-run command, release-list command, or rollback command.
+Release-list, status, and rollback commands remain unsupported.
 
 ## File routing and upload counts
 

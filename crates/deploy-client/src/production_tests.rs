@@ -503,3 +503,139 @@ fn refused_storage_transport_redacts_presigned_capabilities() {
         "transport error chain must remain available"
     );
 }
+
+#[test]
+fn dry_run_uses_only_authenticated_read_only_comparison() {
+    let config = TestConfig::new(false);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let (socket, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut reader = BufReader::new(socket);
+        let mut first = String::new();
+        reader.read_line(&mut first).unwrap();
+        assert_eq!(
+            first.trim(),
+            "POST /api/v2/websites/test-site/sync/plan HTTP/1.1"
+        );
+        let mut headers = BTreeMap::new();
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if line == "\r\n" {
+                break;
+            }
+            let (name, value) = line.split_once(':').unwrap();
+            headers.insert(name.to_ascii_lowercase(), value.trim().to_owned());
+        }
+        assert_eq!(headers["authorization"], "Bearer isolated-dash-secret");
+        let mut bytes = vec![0; headers["content-length"].parse().unwrap()];
+        reader.read_exact(&mut bytes).unwrap();
+        let submitted: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let manifest = &submitted["manifest"];
+        assert_eq!(manifest["target"], "preview");
+        assert_eq!(manifest["files"][0]["path"], "release.json");
+        assert_eq!(manifest["cdn_blobs"][0]["path"], "assets/icon.png");
+        assert!(!String::from_utf8(bytes)
+            .unwrap()
+            .contains("isolated-dash-secret"));
+        let body = r#"{"added":["assets/icon.png"],"changed":["release.json"],"removed":["old.html"],"missing_bytes":11,"missing_blobs":[],"missing_assets":[],"assets":[]}"#;
+        write!(
+            reader.get_mut(),
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+    });
+    let comparison = dry_run_with_token(
+        config.source.path(),
+        &origin,
+        &config.options,
+        Some(config.token),
+    )
+    .unwrap();
+    assert_eq!(
+        comparison,
+        DryRunSummary {
+            added: vec!["assets/icon.png".into()],
+            changed: vec!["release.json".into()],
+            removed: vec!["old.html".into()],
+            missing_bytes: 11,
+        }
+    );
+    server.join().unwrap();
+}
+
+#[test]
+fn invalid_effective_options_and_private_dry_run_have_no_network_effects() {
+    let mut config = TestConfig::new(false);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    for (site, target, prefix, url, token) in [
+        ("BAD", "live", "assets/", origin.clone(), Some(config.token)),
+        (
+            "test-site",
+            "",
+            "assets/",
+            origin.clone(),
+            Some(config.token),
+        ),
+        (
+            "test-site",
+            "live",
+            "../assets/",
+            origin.clone(),
+            Some(config.token),
+        ),
+        ("test-site", "live", "", origin.clone(), Some(config.token)),
+        (
+            "test-site",
+            "live",
+            "assets//",
+            origin.clone(),
+            Some(config.token),
+        ),
+        (
+            "test-site",
+            "live",
+            "assets/",
+            format!("{origin}/v0"),
+            Some(config.token),
+        ),
+        ("test-site", "live", "assets/", origin.clone(), None),
+        (
+            "test-site",
+            "live",
+            "assets/",
+            "https://user:secret@example.invalid".into(),
+            Some(config.token),
+        ),
+    ] {
+        config.options.site = site.into();
+        config.options.target = target.into();
+        config.options.cdn_prefixes = vec![prefix.into()];
+        let error =
+            dry_run_with_token(config.source.path(), &url, &config.options, token).unwrap_err();
+        assert!(!error.to_string().contains(config.token));
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+}
+
+#[test]
+fn literal_prefixes_preserve_directory_and_case_boundaries() {
+    for (prefix, matched, unmatched) in [
+        ("assets/", "assets/logo", "assets-old/logo"),
+        ("assets", "assets-old/logo", "Assets/logo"),
+        ("media/rev/", "media/rev/video", "media/revision/video"),
+    ] {
+        assert_eq!(role(matched, &[prefix.into()]), AssetRole::CdnAsset);
+        assert_eq!(role(unmatched, &[prefix.into()]), AssetRole::SiteFile);
+    }
+}
