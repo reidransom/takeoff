@@ -409,6 +409,17 @@ reactivates it. A lost response alone proves neither success nor failure;
 retain the emitted ID and use the status/commit or identical rollback commands
 above. Only a separate current-selection snapshot identifies what is live.
 
+The durable local Linux failure matrix lives in Dash
+`testdb/test_external_sync_client.py`, using the same actual CLI/private Rust,
+Dash HTTP, disposable PostgreSQL, loopback S3 and real Caddy fixtures as repeat
+publication. It covers CAS/candidate/admission/activation/outcome interruption,
+independent and combined process restart, maintenance ownership after lost
+acknowledgements, competing publication/rollback/retention and exact deletions
+from the next served release. Real Caddy validation/load rejection preserves
+the previous selection until the same deployment can complete safely.
+These checks require no cloud credentials and establish process-restart behavior,
+not physical power-loss durability or live-provider/deployed-topology acceptance.
+
 | Error or symptom | Action |
 | --- | --- |
 | `DASH_API_TOKEN` required | Set the token for a Dash push, or use the explicit `/v0` URL for a local service. |
