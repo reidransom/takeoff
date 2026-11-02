@@ -1,8 +1,13 @@
 use crate::storage;
 use axum::{http::StatusCode, Json};
 use deploy_core::*;
-use std::{collections::HashMap, fs::File, sync::Arc};
-use tokio::sync::{Mutex, RwLock};
+use std::{
+    collections::HashMap,
+    fs::File,
+    sync::{Arc, Mutex as StdMutex},
+    time::Duration,
+};
+use tokio::sync::{watch, Mutex, RwLock};
 pub type Result<T, E = StatusCode> = std::result::Result<T, E>;
 pub fn bad(_: impl std::fmt::Display) -> StatusCode {
     StatusCode::BAD_REQUEST
@@ -14,9 +19,95 @@ pub fn io(e: impl std::fmt::Display) -> StatusCode {
 pub fn id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
+#[derive(Clone, Debug, clap::Args)]
+pub struct Limits {
+    #[arg(long, default_value_t = 2 * 1024 * 1024)]
+    pub max_manifest_bytes: usize,
+    #[arg(long, default_value_t = 128)]
+    pub max_pending_plans: usize,
+    #[arg(long, default_value_t = 16)]
+    pub max_concurrent_uploads: usize,
+    #[arg(long, default_value_t = 10 * 1024 * 1024 * 1024)]
+    pub max_temporary_bytes: u64,
+    #[arg(long, default_value_t = 3600)]
+    pub plan_ttl_seconds: u64,
+}
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_pending_plans: 128,
+            max_manifest_bytes: 2 * 1024 * 1024,
+            max_concurrent_uploads: 16,
+            max_temporary_bytes: 10 * 1024 * 1024 * 1024,
+            plan_ttl_seconds: 3600,
+        }
+    }
+}
+#[derive(Default)]
+struct Usage {
+    bytes: u64,
+    plans: usize,
+    uploads: usize,
+}
+pub struct Resources {
+    limits: Limits,
+    usage: StdMutex<Usage>,
+}
+pub struct Reservation {
+    resources: Arc<Resources>,
+    bytes: u64,
+    plans: usize,
+    uploads: usize,
+}
+impl Resources {
+    fn reserve(self: &Arc<Self>, bytes: u64, plans: usize, uploads: usize) -> Result<Reservation> {
+        let mut usage = self.usage.lock().unwrap();
+        if plans > self.limits.max_pending_plans.saturating_sub(usage.plans)
+            || uploads
+                > self
+                    .limits
+                    .max_concurrent_uploads
+                    .saturating_sub(usage.uploads)
+        {
+            return Err(StatusCode::TOO_MANY_REQUESTS);
+        }
+        if bytes > self.limits.max_temporary_bytes.saturating_sub(usage.bytes) {
+            return Err(StatusCode::PAYLOAD_TOO_LARGE);
+        }
+        usage.bytes += bytes;
+        usage.plans += plans;
+        usage.uploads += uploads;
+        Ok(Reservation {
+            resources: self.clone(),
+            bytes,
+            plans,
+            uploads,
+        })
+    }
+}
+impl Reservation {
+    fn add_bytes(&mut self, bytes: u64) -> Result<()> {
+        let mut extra = self.resources.reserve(bytes, 0, 0)?;
+        self.bytes += extra.bytes;
+        extra.bytes = 0;
+        Ok(())
+    }
+    /// A failed unlink must not make still-allocated bytes available again.
+    pub fn preserve(mut self) {
+        self.bytes = 0;
+        self.plans = 0;
+        self.uploads = 0;
+    }
+}
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        let mut usage = self.resources.usage.lock().unwrap();
+        usage.bytes -= self.bytes;
+        usage.plans -= self.plans;
+        usage.uploads -= self.uploads;
+    }
+}
 pub struct State {
-    /// Keeps the exclusive ownership lock alive until all request state is gone.
-    _root: File,
     pub cas: File,
     pub candidates: File,
     pub work: File,
@@ -25,6 +116,11 @@ pub struct State {
     pub origin: String,
     pub registry: Mutex<Registry>,
     pub writes: Mutex<()>,
+    pub resources: Arc<Resources>,
+    retained: StdMutex<HashMap<String, Reservation>>,
+    cleanup: Mutex<()>,
+    /// Declared last so registry cleanup finishes before root ownership unlocks.
+    _root: File,
 }
 #[derive(Default)]
 pub struct Registry {
@@ -39,12 +135,33 @@ pub struct Plan {
     /// Lock order: lifecycle -> multipart gate -> accepted part -> shared writes.
     /// Writers hold a read guard through installation; finalization holds write.
     pub lifecycle: RwLock<Option<ReleaseManifest>>,
+    pub expires: tokio::time::Instant,
+    closed: watch::Sender<bool>,
+    reservation: StdMutex<Option<(Reservation, Reservation)>>,
 }
 impl Plan {
+    pub fn open(&self) -> Result<()> {
+        if *self.closed.borrow() || tokio::time::Instant::now() >= self.expires {
+            return Err(StatusCode::GONE);
+        }
+        Ok(())
+    }
+    pub async fn stopped(&self) {
+        let mut closed = self.closed.subscribe();
+        if *closed.borrow() {
+            return;
+        }
+        tokio::select! {
+            _ = closed.changed() => {},
+            _ = tokio::time::sleep_until(self.expires) => {},
+        }
+    }
     pub async fn pending(
         &self,
     ) -> Result<tokio::sync::RwLockReadGuard<'_, Option<ReleaseManifest>>> {
+        self.open()?;
         let guard = self.lifecycle.read().await;
+        self.open()?;
         if guard.is_some() {
             return Err(StatusCode::CONFLICT);
         }
@@ -58,15 +175,68 @@ pub struct Multipart {
     pub root: File,
     pub gate: RwLock<()>,
     pub accepted: Vec<Mutex<Option<String>>>,
+    parent: File,
+    id: String,
+}
+impl Drop for Multipart {
+    fn drop(&mut self) {
+        if let Err(error) = storage::remove_tree(&self.parent, &self.id) {
+            eprintln!("multipart cleanup: {error}");
+        }
+    }
 }
 impl State {
+    #[cfg(test)]
     pub fn new(root: File, cdn: File, origin: String) -> std::io::Result<Self> {
+        Self::with_limits(root, cdn, origin, Limits::default())
+    }
+    pub fn with_limits(
+        root: File,
+        cdn: File,
+        origin: String,
+        limits: Limits,
+    ) -> std::io::Result<Self> {
+        if limits.max_manifest_bytes == 0
+            || limits.max_pending_plans == 0
+            || limits.max_concurrent_uploads == 0
+            || limits.max_temporary_bytes == 0
+            || limits.plan_ttl_seconds == 0
+            || tokio::time::Instant::now()
+                .checked_add(Duration::from_secs(limits.plan_ttl_seconds))
+                .is_none()
+        {
+            return Err(std::io::Error::other(
+                "resource limits must be positive and TTL representable",
+            ));
+        }
         storage::lock_transfer_root(&root)?;
         let cas = storage::subdirectory(&root, "blobs/sha256")?;
         let candidates = storage::subdirectory(&root, "staging")?;
         let work = storage::subdirectory(&root, "work")?;
         storage::recover_work(&work)?;
         let multipart_root = storage::subdirectory(&work, "multipart")?;
+        let resources = Arc::new(Resources {
+            limits,
+            usage: StdMutex::new(Usage::default()),
+        });
+        let mut retained = HashMap::new();
+        for (id, bytes) in storage::candidate_bytes(&candidates)? {
+            let mut usage = resources.usage.lock().unwrap();
+            usage.bytes = usage
+                .bytes
+                .checked_add(bytes)
+                .ok_or_else(|| std::io::Error::other("candidate byte count overflow"))?;
+            drop(usage);
+            retained.insert(
+                id,
+                Reservation {
+                    resources: resources.clone(),
+                    bytes,
+                    plans: 0,
+                    uploads: 0,
+                },
+            );
+        }
         Ok(Self {
             _root: root,
             cas,
@@ -77,16 +247,61 @@ impl State {
             origin,
             registry: Mutex::new(Registry::default()),
             writes: Mutex::new(()),
+            resources,
+            retained: StdMutex::new(retained),
+            cleanup: Mutex::new(()),
         })
     }
     pub async fn get(&self, id: &str) -> Result<Arc<Plan>> {
-        self.registry
+        let plan = self
+            .registry
             .lock()
             .await
             .plans
             .get(id)
             .cloned()
-            .ok_or(StatusCode::NOT_FOUND)
+            .ok_or(StatusCode::NOT_FOUND)?;
+        plan.open()?;
+        Ok(plan)
+    }
+    pub fn upload(&self, bytes: u64) -> Result<Reservation> {
+        self.resources.reserve(bytes, 0, 1)
+    }
+    pub fn candidate(&self, bytes: u64) -> Result<Reservation> {
+        self.resources.reserve(bytes, 0, 0)
+    }
+    pub fn retain(&self, id: &str, reservation: Reservation) {
+        self.retained
+            .lock()
+            .unwrap()
+            .insert(id.to_owned(), reservation);
+    }
+    pub async fn close(&self, id: &str) -> Result<()> {
+        self.finish(id, true).await
+    }
+    async fn finish(&self, id: &str, remove_candidate: bool) -> Result<()> {
+        // Set the signal before waiting for readers: stalled bodies must wake.
+        let plan = self.registry.lock().await.plans.get(id).cloned();
+        if let Some(plan) = &plan {
+            plan.closed.send_replace(true);
+        }
+        let _cleanup = self.cleanup.lock().await;
+        let _lifecycle = match &plan {
+            Some(plan) => Some(plan.lifecycle.write().await),
+            None => None,
+        };
+        if remove_candidate {
+            storage::remove_tree(&self.candidates, id).map_err(io)?;
+            self.retained.lock().unwrap().remove(id);
+        }
+        if let Some(plan) = &plan {
+            for upload in plan.multiparts.values() {
+                storage::remove_tree(&self.multipart_root, &upload.id).map_err(io)?;
+            }
+            plan.reservation.lock().unwrap().take();
+        }
+        self.registry.lock().await.plans.remove(id);
+        Ok(())
     }
 }
 /// Registration, not candidate visibility, is the authority for live transfers.
@@ -95,6 +310,20 @@ pub async fn status(
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> Result<StatusCode> {
     state.get(&id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+/// Exact requested UUIDs may clean retained restart evidence; never sweep others.
+pub async fn delete(
+    axum::extract::State(state): axum::extract::State<Arc<State>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Result<StatusCode> {
+    if uuid::Uuid::parse_str(&id).is_err() {
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    // Cleanup continues even if the caller disconnects while waiting.
+    tokio::spawn(async move { state.close(&id).await })
+        .await
+        .map_err(io)??;
     Ok(StatusCode::NO_CONTENT)
 }
 #[derive(serde::Serialize)]
@@ -142,11 +371,47 @@ pub async fn inspect(
     }))
 }
 
+pub async fn plan_http(
+    axum::extract::State(state): axum::extract::State<Arc<State>>,
+    headers: axum::http::HeaderMap,
+    Json(request): Json<PlanRequest>,
+) -> Result<Json<PlanResponse>> {
+    let now = tokio::time::Instant::now();
+    let mut expires = now + Duration::from_secs(state.resources.limits.plan_ttl_seconds);
+    if let Some(header) = headers.get("x-deploy-expires-at") {
+        let seconds: u64 = header.to_str().map_err(bad)?.parse().map_err(bad)?;
+        let deadline = std::time::UNIX_EPOCH
+            .checked_add(Duration::from_secs(seconds))
+            .ok_or(StatusCode::BAD_REQUEST)?;
+        let remaining = deadline
+            .duration_since(std::time::SystemTime::now())
+            .map_err(|_| StatusCode::GONE)?;
+        if let Some(deadline) = now.checked_add(remaining) {
+            expires = expires.min(deadline);
+        }
+    }
+    create_plan(state, request, expires).await
+}
+#[cfg(test)]
 pub async fn plan(
     axum::extract::State(state): axum::extract::State<Arc<State>>,
-    Json(mut request): Json<PlanRequest>,
+    Json(request): Json<PlanRequest>,
 ) -> Result<Json<PlanResponse>> {
+    let expires =
+        tokio::time::Instant::now() + Duration::from_secs(state.resources.limits.plan_ttl_seconds);
+    create_plan(state, request, expires).await
+}
+async fn create_plan(
+    state: Arc<State>,
+    mut request: PlanRequest,
+    expires: tokio::time::Instant,
+) -> Result<Json<PlanResponse>> {
+    if tokio::time::Instant::now() >= expires {
+        return Err(StatusCode::GONE);
+    }
     request.files = canonical_inventory(&request).map_err(bad)?;
+    let pending = state.resources.reserve(0, 1, 0)?;
+    let mut multipart_reservation = state.resources.reserve(0, 0, 0)?;
     let plan_id = id();
     let mut response = PlanResponse {
         plan_id: plan_id.clone(),
@@ -201,8 +466,15 @@ pub async fn plan(
             });
             singles.insert(token, entry.clone());
         } else {
+            multipart_reservation.add_bytes(
+                entry
+                    .size
+                    .checked_mul(2)
+                    .ok_or(StatusCode::PAYLOAD_TOO_LARGE)?,
+            )?;
             let upload_id = id();
             let parts = plan_parts(entry.size, CHUNK_BYTES).map_err(bad)?;
+            let parent = state.multipart_root.try_clone().map_err(io)?;
             let root = storage::subdirectory(&state.multipart_root, &upload_id).map_err(io)?;
             let urls = parts
                 .iter()
@@ -227,7 +499,7 @@ pub async fn plan(
                 parts: urls,
             });
             multiparts.insert(
-                upload_id,
+                upload_id.clone(),
                 Arc::new(Multipart {
                     entry: entry.clone(),
                     key,
@@ -235,9 +507,14 @@ pub async fn plan(
                     root,
                     gate: RwLock::new(()),
                     accepted,
+                    parent,
+                    id: upload_id.clone(),
                 }),
             );
         }
+    }
+    if tokio::time::Instant::now() >= expires {
+        return Err(StatusCode::GONE);
     }
     let saved = Arc::new(Plan {
         request: request.clone(),
@@ -246,9 +523,25 @@ pub async fn plan(
         multiparts,
         blobs,
         lifecycle: RwLock::new(None),
+        expires,
+        closed: watch::channel(false).0,
+        reservation: StdMutex::new(Some((pending, multipart_reservation))),
     });
-    let mut registry = state.registry.lock().await;
-    registry.plans.insert(plan_id, saved);
+    let expires = saved.expires;
+    state
+        .registry
+        .lock()
+        .await
+        .plans
+        .insert(plan_id.clone(), saved);
+    let weak = Arc::downgrade(&state);
+    tokio::spawn(async move {
+        tokio::time::sleep_until(expires).await;
+        if let Some(state) = weak.upgrade() {
+            let _ = state.finish(&plan_id, false).await;
+        }
+    });
+
     Ok(Json(response))
 }
 #[cfg(test)]
@@ -695,5 +988,338 @@ mod tests {
             plan(axum::extract::State(s), Json(r)).await.err(),
             Some(StatusCode::BAD_REQUEST)
         );
+    }
+    fn limited(dir: &std::path::Path, bytes: u64, plans: usize, uploads: usize) -> Arc<State> {
+        Arc::new(
+            State::with_limits(
+                storage::directory(&dir.join("site")).unwrap(),
+                storage::directory(&dir.join("cdn")).unwrap(),
+                "http://127.0.0.1:1".into(),
+                Limits {
+                    max_manifest_bytes: 2 * 1024 * 1024,
+                    max_temporary_bytes: bytes,
+                    max_pending_plans: plans,
+                    max_concurrent_uploads: uploads,
+                    plan_ttl_seconds: 60,
+                },
+            )
+            .unwrap(),
+        )
+    }
+    fn usage(state: &State) -> (u64, usize, usize) {
+        let usage = state.resources.usage.lock().unwrap();
+        (usage.bytes, usage.plans, usage.uploads)
+    }
+    #[tokio::test]
+    async fn pending_and_multipart_admission_is_atomic_and_rolls_back() {
+        use axum::extract::{Path, State as Extract};
+        let d = tempfile::tempdir().unwrap();
+        let s = limited(d.path(), 3, 1, 1);
+        let (a, b) = tokio::join!(
+            plan(Extract(s.clone()), Json(site_request())),
+            plan(Extract(s.clone()), Json(site_request())),
+        );
+        let accepted = match (a, b) {
+            (Ok(p), Err(StatusCode::TOO_MANY_REQUESTS))
+            | (Err(StatusCode::TOO_MANY_REQUESTS), Ok(p)) => p.0,
+            _ => panic!("exactly one pending plan must be authorized"),
+        };
+        assert_eq!(usage(&s), (0, 1, 0));
+        delete(Extract(s.clone()), Path(accepted.plan_id.clone()))
+            .await
+            .unwrap();
+        delete(Extract(s.clone()), Path(accepted.plan_id))
+            .await
+            .unwrap();
+        assert_eq!(usage(&s), (0, 0, 0));
+        let mut request = request();
+        request.files[0].size = CHUNK_BYTES + 1;
+        assert_eq!(
+            plan(Extract(s.clone()), Json(request.clone())).await.err(),
+            Some(StatusCode::PAYLOAD_TOO_LARGE)
+        );
+        assert_eq!(usage(&s), (0, 0, 0));
+        assert!(storage::inventory(&s.multipart_root).unwrap().is_empty());
+        drop(s);
+        let bound = 2 * request.files[0].size;
+        let s = limited(d.path(), bound, 1, 1);
+        let p = plan(Extract(s.clone()), Json(request)).await.unwrap().0;
+        assert_eq!(usage(&s), (bound, 1, 0));
+        assert!(s.candidate(1).is_err());
+        delete(Extract(s.clone()), Path(p.plan_id)).await.unwrap();
+        assert_eq!(usage(&s), (0, 0, 0));
+        assert!(storage::inventory(&s.multipart_root).unwrap().is_empty());
+    }
+    #[tokio::test]
+    async fn competing_physical_reservations_hold_exact_capacity() {
+        let d = tempfile::tempdir().unwrap();
+        let s = limited(d.path(), 3, 2, 2);
+        let barrier = Arc::new(std::sync::Barrier::new(3));
+        std::thread::scope(|scope| {
+            let workers = (0..2)
+                .map(|_| {
+                    let s = s.clone();
+                    let barrier = barrier.clone();
+                    scope.spawn(move || {
+                        barrier.wait();
+                        let reservation = s.candidate(3);
+                        barrier.wait();
+                        let accepted = reservation.is_ok();
+                        drop(reservation);
+                        accepted
+                    })
+                })
+                .collect::<Vec<_>>();
+            barrier.wait();
+            barrier.wait();
+            assert_eq!(
+                workers
+                    .into_iter()
+                    .map(|worker| worker.join().unwrap())
+                    .filter(|accepted| *accepted)
+                    .count(),
+                1
+            );
+        });
+        assert_eq!(usage(&s), (0, 0, 0));
+        assert_eq!(s.candidate(4).err(), Some(StatusCode::PAYLOAD_TOO_LARGE));
+        assert_eq!(usage(&s), (0, 0, 0));
+    }
+    #[tokio::test]
+    async fn stream_abort_disconnect_overflow_and_delete_release_after_close() {
+        use axum::{
+            body::Body,
+            extract::{Path, State as Extract},
+        };
+        use std::{
+            future::Future,
+            task::{Context, Waker},
+        };
+        let d = tempfile::tempdir().unwrap();
+        let s = limited(d.path(), 3, 1, 1);
+        let p = plan(Extract(s.clone()), Json(site_request()))
+            .await
+            .unwrap()
+            .0;
+        let digest = p.missing_blobs[0].sha256.clone();
+        let mut cx = Context::from_waker(Waker::noop());
+        let (writer, reader) = tokio::io::duplex(1);
+        let mut incoming = Box::pin(crate::uploads::site(
+            Extract(s.clone()),
+            Path((p.plan_id.clone(), digest.clone())),
+            Body::from_stream(tokio_util::io::ReaderStream::new(reader)),
+        ));
+        assert!(incoming.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(usage(&s), (3, 1, 1));
+        assert_eq!(
+            crate::uploads::site(
+                Extract(s.clone()),
+                Path((p.plan_id.clone(), digest.clone())),
+                Body::from("abc")
+            )
+            .await
+            .err(),
+            Some(StatusCode::TOO_MANY_REQUESTS)
+        );
+        drop(incoming); // request-task cancellation, not merely EOF
+        drop(writer);
+        assert_eq!(usage(&s), (0, 1, 0));
+        for (body, expected) in [
+            ("ab", StatusCode::BAD_REQUEST),
+            ("abcd", StatusCode::PAYLOAD_TOO_LARGE),
+        ] {
+            assert_eq!(
+                crate::uploads::site(
+                    Extract(s.clone()),
+                    Path((p.plan_id.clone(), digest.clone())),
+                    Body::from(body)
+                )
+                .await
+                .err(),
+                Some(expected)
+            );
+            assert_eq!(usage(&s), (0, 1, 0));
+        }
+        let (writer, reader) = tokio::io::duplex(1);
+        let mut incoming = Box::pin(crate::uploads::site(
+            Extract(s.clone()),
+            Path((p.plan_id.clone(), digest.clone())),
+            Body::from_stream(tokio_util::io::ReaderStream::new(reader)),
+        ));
+        assert!(incoming.as_mut().poll(&mut cx).is_pending());
+        drop(writer); // disconnected stream is short, never a verified blob
+        assert_eq!(incoming.await.err(), Some(StatusCode::BAD_REQUEST));
+        assert_eq!(usage(&s), (0, 1, 0));
+        let (_writer, reader) = tokio::io::duplex(1);
+        let mut incoming = Box::pin(crate::uploads::site(
+            Extract(s.clone()),
+            Path((p.plan_id.clone(), digest.clone())),
+            Body::from_stream(tokio_util::io::ReaderStream::new(reader)),
+        ));
+        assert!(incoming.as_mut().poll(&mut cx).is_pending());
+        let mut deleting = Box::pin(s.close(&p.plan_id));
+        assert!(deleting.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(usage(&s), (3, 1, 1)); // cannot reclaim a live inode
+        assert_eq!(incoming.await.err(), Some(StatusCode::GONE));
+        deleting.await.unwrap();
+        assert_eq!(usage(&s), (0, 0, 0));
+        assert!(storage::blob(&s.cas, &digest, 3).unwrap().is_none());
+        assert_eq!(s.get(&p.plan_id).await.err(), Some(StatusCode::NOT_FOUND));
+        let next = plan(Extract(s.clone()), Json(site_request()))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(
+            crate::uploads::site(
+                Extract(s.clone()),
+                Path((next.plan_id.clone(), digest.clone())),
+                Body::from("abc")
+            )
+            .await
+            .unwrap(),
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(usage(&s), (0, 1, 0));
+        s.close(&next.plan_id).await.unwrap();
+        assert!(storage::blob(&s.cas, &digest, 3).unwrap().is_some());
+    }
+    #[tokio::test(start_paused = true)]
+    async fn expiry_closes_stalled_upload_and_waiting_finalize() {
+        use axum::{
+            body::Body,
+            extract::{Path, State as Extract},
+        };
+        use std::{
+            future::Future,
+            task::{Context, Waker},
+        };
+        let d = tempfile::tempdir().unwrap();
+        let s = limited(d.path(), 1024, 1, 1);
+        let p = plan(Extract(s.clone()), Json(site_request()))
+            .await
+            .unwrap()
+            .0;
+        let (_writer, reader) = tokio::io::duplex(1);
+        let mut incoming = Box::pin(crate::uploads::site(
+            Extract(s.clone()),
+            Path((p.plan_id.clone(), p.missing_blobs[0].sha256.clone())),
+            Body::from_stream(tokio_util::io::ReaderStream::new(reader)),
+        ));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(incoming.as_mut().poll(&mut cx).is_pending());
+        let mut finalizing = Box::pin(crate::finalize::finalize(
+            Extract(s.clone()),
+            Path(p.plan_id.clone()),
+        ));
+        assert!(finalizing.as_mut().poll(&mut cx).is_pending());
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert_eq!(incoming.await.err(), Some(StatusCode::GONE));
+        assert_eq!(finalizing.await.err(), Some(StatusCode::GONE));
+        s.finish(&p.plan_id, false).await.unwrap();
+        assert_eq!(usage(&s), (0, 0, 0));
+        assert!(storage::inventory(&s.candidates).unwrap().is_empty());
+    }
+    #[tokio::test(start_paused = true)]
+    async fn candidate_exact_boundary_restart_and_expiry_preserve_physical_charge() {
+        use axum::{
+            body::Body,
+            extract::{Path, State as Extract},
+        };
+        let d = tempfile::tempdir().unwrap();
+        let mut request = site_request();
+        let mut alias = request.files[0].clone();
+        alias.path = "alias".into();
+        request.files.push(alias);
+        request.files = canonical_inventory(&request).unwrap();
+        let manifest = manifest_for("00000000-0000-0000-0000-000000000000", &request, &[]);
+        let bound = 6 + serde_json::to_vec(&manifest).unwrap().len() as u64 + 1;
+        let s = limited(d.path(), bound - 1, 2, 1);
+        let p = plan(Extract(s.clone()), Json(request.clone()))
+            .await
+            .unwrap()
+            .0;
+        crate::uploads::site(
+            Extract(s.clone()),
+            Path((p.plan_id.clone(), p.missing_blobs[0].sha256.clone())),
+            Body::from("abc"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(usage(&s), (0, 1, 0)); // durable CAS, one hash for both aliases
+        assert_eq!(
+            crate::finalize::finalize(Extract(s.clone()), Path(p.plan_id.clone()))
+                .await
+                .err(),
+            Some(StatusCode::PAYLOAD_TOO_LARGE)
+        );
+        assert_eq!(usage(&s), (0, 1, 0));
+        assert!(storage::inventory(&s.work).unwrap().is_empty());
+        drop(s);
+        let s = limited(d.path(), bound, 2, 1);
+        let p = plan(Extract(s.clone()), Json(request)).await.unwrap().0;
+        assert!(p.missing_blobs.is_empty());
+        let finalized = crate::finalize::finalize(Extract(s.clone()), Path(p.plan_id.clone()))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(finalized.files.len(), 2);
+        assert_eq!(usage(&s), (bound, 1, 0));
+        tokio::time::advance(Duration::from_secs(60)).await;
+        s.finish(&p.plan_id, false).await.unwrap();
+        assert_eq!(usage(&s), (bound, 0, 0));
+        assert!(storage::open_directory(&s.candidates, &p.plan_id).is_ok());
+        drop(s);
+        let other = "00000000-0000-0000-0000-000000000001";
+        let incomplete = d.path().join("site/staging").join(other);
+        std::fs::create_dir(&incomplete).unwrap();
+        std::fs::write(incomplete.join("release.json"), b"{").unwrap();
+        let s = limited(d.path(), bound - 1, 2, 1);
+        assert_eq!(usage(&s), (bound + 1, 0, 0)); // includes truncated restart evidence
+        assert_eq!(s.candidate(1).err(), Some(StatusCode::PAYLOAD_TOO_LARGE));
+        assert!(s.get(&p.plan_id).await.is_err()); // accounting is not authorization
+        delete(Extract(s.clone()), Path(p.plan_id.clone()))
+            .await
+            .unwrap();
+        delete(Extract(s.clone()), Path(p.plan_id)).await.unwrap();
+        assert_eq!(usage(&s), (1, 0, 0));
+        assert_eq!(
+            std::fs::read(incomplete.join("release.json")).unwrap(),
+            b"{"
+        );
+        delete(Extract(s.clone()), Path(other.into()))
+            .await
+            .unwrap();
+        assert_eq!(usage(&s), (0, 0, 0));
+        assert!(storage::inventory(&s.candidates).unwrap().is_empty());
+    }
+    #[tokio::test]
+    async fn private_deadline_header_is_capped_and_expired_admission_has_no_effects() {
+        use axum::{extract::State as Extract, http::HeaderMap};
+        let d = tempfile::tempdir().unwrap();
+        let s = limited(d.path(), 1024, 1, 1);
+        let mut headers = HeaderMap::new();
+        headers.insert("x-deploy-expires-at", "1".parse().unwrap());
+        assert_eq!(
+            plan_http(Extract(s.clone()), headers, Json(site_request()))
+                .await
+                .err(),
+            Some(StatusCode::GONE)
+        );
+        assert_eq!(usage(&s), (0, 0, 0));
+        let future = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 3600;
+        let mut headers = HeaderMap::new();
+        headers.insert("x-deploy-expires-at", future.to_string().parse().unwrap());
+        let start = tokio::time::Instant::now();
+        let p = plan_http(Extract(s.clone()), headers, Json(site_request()))
+            .await
+            .unwrap()
+            .0;
+        let expires = s.get(&p.plan_id).await.unwrap().expires;
+        assert!(expires <= tokio::time::Instant::now() + Duration::from_secs(60));
+        assert!(expires >= start + Duration::from_secs(59));
     }
 }

@@ -39,7 +39,10 @@ pub async fn part(
     let spec = upload.parts.get(index).ok_or(StatusCode::BAD_REQUEST)?;
     let _gate = upload.gate.read().await;
     let mut accepted = upload.accepted[index].lock().await;
-    let (temp, etag) = uploads::receive(body, spec.length, None, &upload.root).await?;
+    let _reservation = state.upload(0)?;
+    let (temp, etag) =
+        uploads::receive_for_plan(&plan, body, spec.length, None, &upload.root).await?;
+    plan.open()?;
     temp.install(&upload.root, &format!("part-{number}"))
         .map_err(bad)?;
     *accepted = Some(etag.clone());
@@ -64,6 +67,8 @@ pub async fn complete(
     if request.parts.len() != upload.parts.len() {
         return Err(StatusCode::BAD_REQUEST);
     }
+    let _reservation = state.upload(0)?;
+    plan.open()?;
     let mut temp = storage::Temporary::new(&state.cdn).map_err(io)?;
     let mut full = Sha256::new();
     let mut total = 0u64;
@@ -84,6 +89,7 @@ pub async fn complete(
                 break;
             }
             length += n as u64;
+            plan.open()?;
             if length > spec.length {
                 return Err(StatusCode::BAD_REQUEST);
             }
@@ -100,6 +106,7 @@ pub async fn complete(
         return Err(StatusCode::BAD_REQUEST);
     }
     let _writes = state.writes.lock().await;
+    plan.open()?;
     temp.install(&state.cdn, &upload.key).map_err(bad)?;
     for spec in &upload.parts {
         storage::remove(&upload.root, &format!("part-{}", spec.part_number)).map_err(io)?;

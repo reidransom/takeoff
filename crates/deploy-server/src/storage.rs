@@ -288,6 +288,7 @@ pub struct Candidate {
     parent: File,
     name: CString,
     installed: bool,
+    pub reservation: Option<crate::plans::Reservation>,
 }
 impl Candidate {
     pub fn new(work: &File) -> io::Result<Self> {
@@ -300,13 +301,25 @@ impl Candidate {
             parent: work.try_clone()?,
             name: n,
             installed: false,
+            reservation: None,
         })
     }
-    pub fn publish(mut self, candidates: &File, id: &str) -> io::Result<()> {
+    pub fn publish(
+        &mut self,
+        candidates: &File,
+        id: &str,
+        deadline: tokio::time::Instant,
+    ) -> io::Result<()> {
         let id = name(id)?;
         // Persist content inodes and nested directories before the envelope
         // becomes visible in staging; rename alone is not durability.
         sync_tree(&self.root)?;
+        if tokio::time::Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "candidate deadline expired",
+            ));
+        }
         // No replacement, even if a completed envelope already exists.
         if unsafe {
             libc::renameat2(
@@ -323,6 +336,9 @@ impl Candidate {
         self.installed = true;
         candidates.sync_all()?;
         self.parent.sync_all()
+    }
+    pub fn published(&self) -> bool {
+        self.installed
     }
 }
 fn clear_directory(root: &File) -> io::Result<()> {
@@ -346,6 +362,48 @@ pub fn recover_work(work: &File) -> io::Result<()> {
     clear_directory(work)?;
     work.sync_all()
 }
+/// Remove only an explicitly owned tree; absence is already cleaned.
+pub fn remove_tree(parent: &File, path: &str) -> io::Result<()> {
+    let root = match open_directory(parent, path) {
+        Ok(root) => root,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    clear_directory(&root)?;
+    remove_directory(parent, path)?;
+    parent.sync_all()
+}
+/// Retained candidate payload bytes, including incomplete metadata. No manifest
+/// is trusted as an accounting source and no CAS logical references are counted.
+pub fn candidate_bytes(candidates: &File) -> io::Result<Vec<(String, u64)>> {
+    fn bytes(root: &File) -> io::Result<u64> {
+        let mut total = 0u64;
+        entries(root, |n| {
+            let size = match kind(root, n)? {
+                Some(libc::S_IFDIR) => {
+                    bytes(&open_at(root, n, libc::O_RDONLY | libc::O_DIRECTORY, 0)?)?
+                }
+                Some(libc::S_IFREG) => open_at(root, n, libc::O_RDONLY, 0)?.metadata()?.len(),
+                _ => return Err(io::Error::other("unsafe candidate accounting entry")),
+            };
+            total = total
+                .checked_add(size)
+                .ok_or_else(|| io::Error::other("candidate byte count overflow"))?;
+            Ok(())
+        })?;
+        Ok(total)
+    }
+    let mut out = Vec::new();
+    entries(candidates, |n| {
+        let root = open_at(candidates, n, libc::O_RDONLY | libc::O_DIRECTORY, 0)?;
+        out.push((
+            n.to_str().map_err(io::Error::other)?.to_owned(),
+            bytes(&root)?,
+        ));
+        Ok(())
+    })?;
+    Ok(out)
+}
 impl Drop for Candidate {
     fn drop(&mut self) {
         if !self.installed {
@@ -365,6 +423,9 @@ impl Drop for Candidate {
             });
             if let Err(e) = cleanup {
                 eprintln!("candidate cleanup: {e}");
+                if let Some(reservation) = self.reservation.take() {
+                    reservation.preserve();
+                }
             }
         }
     }
@@ -487,12 +548,36 @@ mod tests {
             t.file.write_all(bytes).unwrap();
             t.install(&candidate.root, "public/nested/file").unwrap();
         };
-        let a = Candidate::new(&work).unwrap();
+        let mut expired = Candidate::new(&work).unwrap();
+        write(&expired, b"expired");
+        assert_eq!(
+            expired
+                .publish(&candidates, "expired", tokio::time::Instant::now())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
+        assert!(!expired.published());
+        drop(expired);
+        assert!(open_directory(&candidates, "expired").is_err());
+        let mut a = Candidate::new(&work).unwrap();
         write(&a, b"first");
-        a.publish(&candidates, "id").unwrap();
-        let b = Candidate::new(&work).unwrap();
+        a.publish(
+            &candidates,
+            "id",
+            tokio::time::Instant::now() + std::time::Duration::from_secs(60),
+        )
+        .unwrap();
+        let mut b = Candidate::new(&work).unwrap();
         write(&b, b"second");
-        assert!(b.publish(&candidates, "id").is_err());
+        assert!(b
+            .publish(
+                &candidates,
+                "id",
+                tokio::time::Instant::now() + std::time::Duration::from_secs(60)
+            )
+            .is_err());
+        drop(b);
         assert_eq!(
             std::fs::read(d.path().join("staging/id/public/nested/file")).unwrap(),
             b"first"

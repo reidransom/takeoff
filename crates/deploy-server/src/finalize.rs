@@ -48,6 +48,7 @@ pub async fn finalize(
     let plan = state.get(&id).await?;
     // The exclusive guard is the finalizing state. An error drops it back to pending.
     let mut lifecycle = plan.lifecycle.write().await;
+    plan.open()?;
     if let Some(manifest) = lifecycle.as_ref() {
         return Ok(Json(manifest.clone()));
     }
@@ -67,16 +68,41 @@ pub async fn finalize(
             storage::sync_tree(&root).map_err(io)?;
             state.candidates.sync_all().map_err(io)?;
             state.work.sync_all().map_err(io)?;
+            plan.open()?;
             *lifecycle = Some(expected.clone());
             return Ok(Json(expected));
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(bad(e)),
     }
-    let candidate = storage::Candidate::new(&state.work).map_err(io)?;
+    // Count serialized metadata without allocating a second manifest buffer.
+    struct Counter(u64);
+    impl Write for Counter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 = self
+                .0
+                .checked_add(bytes.len() as u64)
+                .ok_or_else(|| std::io::Error::other("metadata size overflow"))?;
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Counter(1); // final newline
+    serde_json::to_writer(&mut counter, &expected).map_err(io)?;
+    let bytes = expected
+        .files
+        .iter()
+        .try_fold(counter.0, |sum, file| sum.checked_add(file.size))
+        .ok_or(StatusCode::PAYLOAD_TOO_LARGE)?;
+    let reservation = state.candidate(bytes)?;
+    let mut candidate = storage::Candidate::new(&state.work).map_err(io)?;
+    candidate.reservation = Some(reservation);
     let public = storage::subdirectory(&candidate.root, "public").map_err(io)?;
     let mut buffer = [0u8; 64 * 1024];
     for file in &expected.files {
+        plan.open()?;
         let mut source = storage::blob(&state.cas, &file.sha256, file.size)
             .map_err(bad)?
             .ok_or(StatusCode::BAD_REQUEST)?;
@@ -87,6 +113,7 @@ pub async fn finalize(
             if n == 0 {
                 break;
             }
+            plan.open()?;
             count += n as u64;
             if count > file.size {
                 return Err(StatusCode::BAD_REQUEST);
@@ -97,8 +124,10 @@ pub async fn finalize(
         if hash_reader(&mut temp.file).map_err(io)? != (file.size, file.sha256.clone()) {
             return Err(StatusCode::BAD_REQUEST);
         }
+        plan.open()?;
         temp.install(&public, &file.path).map_err(io)?;
     }
+    plan.open()?;
     let mut metadata = storage::Temporary::new(&candidate.root).map_err(io)?;
     serde_json::to_writer(&mut metadata.file, &expected).map_err(io)?;
     metadata.file.write_all(b"\n").map_err(io)?;
@@ -106,7 +135,15 @@ pub async fn finalize(
         .install(&candidate.root, "release.json")
         .map_err(io)?;
     verify(&candidate.root, &expected)?;
-    candidate.publish(&state.candidates, &id).map_err(io)?;
+    plan.open()?;
+    let published = candidate.publish(&state.candidates, &id, plan.expires);
+    // A rename followed by a failed sync still leaves physical evidence. Keep
+    // its charge until explicit cleanup, even when this request reports failure.
+    if candidate.published() {
+        state.retain(&id, candidate.reservation.take().unwrap());
+    }
+    plan.open()?;
+    published.map_err(io)?;
     *lifecycle = Some(expected.clone());
     Ok(Json(expected))
 }

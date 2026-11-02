@@ -246,6 +246,73 @@ Rename visibility alone is not a power-loss guarantee. Roots must already be
 durably provisioned by the operator, and the underlying filesystem/storage must
 honor syncs. Local SIGKILL/restart tests do not prove physical power-loss safety.
 
+### Private transfer resource limits
+
+`deploy-server` accepts normal deployment configuration flags (all positive):
+
+| Flag | Default | Scope |
+| --- | ---: | --- |
+| `--max-manifest-bytes` | `2097152` (2 MiB) | JSON/control-body bytes, bounded before deserialization |
+| `--max-pending-plans` | `128` | Registered plans, including finalized plans awaiting explicit cleanup |
+| `--max-concurrent-uploads` | `16` | Active site/single/part body streams and local multipart assembly |
+| `--max-temporary-bytes` | `10737418240` (10 GiB) | Reserved private temporary/candidate payload bytes |
+| `--plan-ttl-seconds` | `3600` | Maximum private plan lifetime |
+
+Admissions are atomic and nonblocking: plan/upload count exhaustion returns
+`429`, and byte exhaustion returns `413`, before creating the bounded files or
+reading their request bodies. Each transfer root's exclusive Linux `flock`
+excludes a second service process, including during startup recovery.
+
+The byte model counts actual new file payloads, not logical CAS references:
+
+- Each site-blob or local single-object stream reserves its entire declared
+  size before opening its anonymous inode. Failed/disconnected/cancelled streams
+  release only after that inode closes. Verified CAS and installed CDN objects
+  are durable caches, outside this **temporary** quota; provision their durable
+  storage separately. Shared CAS hashes are not charged once per reference.
+- Each distinct missing local multipart object reserves twice its declared
+  whole-object bytes before its multipart directory or capability is created.
+  Reused objects and duplicate logical references do not add reservations. This
+  conservative reservation covers accepted parts plus simultaneous replacement
+  parts, or accepted parts plus one assembled output under the exclusive
+  multipart gate.
+  It remains reserved until plan cleanup, including after successful completion.
+- Finalization reserves the sum of copied site-file sizes plus exact serialized
+  internal metadata and its newline before creating candidate work. Copies of
+  an aliased CAS blob really allocate separate files and are counted separately.
+  Publication transfers this reservation to the visible candidate, even if a
+  post-rename sync reports failure. Failed candidate cleanup keeps its charge
+  unavailable until restart rather than advertising potentially occupied bytes.
+- Startup scans every retained visible candidate's regular-file lengths,
+  including truncated metadata, before admitting new allocations. It never
+  trusts a manifest to determine size or reconstructs capabilities from it.
+  A lower configured quota may start already over capacity; no additional
+  positive-byte reservation is then accepted. Unknown candidates remain evidence,
+  not automatic garbage-collection targets.
+
+These are reserved file-content bytes, not filesystem block/inode/directory
+overhead or a total-disk quota. Use filesystem capacity controls in addition.
+Dash separately accounts its own staging/admission copies and provider work;
+direct presigned Spaces traffic does not traverse Rust, and these private
+stream slots are not a claim to limit provider wire concurrency.
+
+Expiry revokes capabilities and interrupts stalled body reads, drains lifecycle
+operations, removes private multipart work, and releases the pending reservation.
+Visible candidates remain charged and preserved for unresolved publication.
+Dash can shorten a private plan deadline with the internal
+`x-deploy-expires-at` Unix-seconds header on `POST /v0/plan`; it cannot extend the
+configured maximum. New/continuing operations reject expiry with `410`.
+
+`DELETE /v0/plans/{uuid}` is the trusted private terminal-cleanup boundary:
+it first closes authorization, interrupts pending streams, waits for outstanding
+writes/finalization to close, then removes that exact candidate and multipart work
+before releasing reservations. It returns `204` idempotently for unknown/closed
+IDs, and can clean that exact retained UUID after restart without resurrecting
+authorization. Cleanup continues if the DELETE caller disconnects; storage
+failure returns an error and retains ownership/charges for retry. Dash must use
+this only after resolving whether its candidate is still required; Rust never
+selects, evicts, or deletes an active Dash release.
+
 ### Dash publication restarts
 
 Dash durably installs its own staged/admitted envelopes before activation.
@@ -286,9 +353,10 @@ The local `/v0` API retains its site/target/file-role plan request, plan-scoped 
 
 Dash's read-only planning uses `POST /v0/inspect` internally with the same site/target inventory but only `SiteFile` entries. It returns `{missing_blobs: [{sha256, size}]}` after validating the inventory and verifying cached content. Inspection creates no saved plan, staging root, multipart work, or CDN objects; corrupt cached bytes are errors, not reusable content or silent misses.
 
-`GET /v0/plans/{id}` returns `204` only for a plan registered in the current
-process, otherwise `404`. Candidate files are never treated as authority to
-recreate a lost plan, token, accepted part, or completed operation.
+`GET /v0/plans/{id}` returns `204` only for an unexpired open plan registered
+in the current process, `410` when still registered but closed/expired, otherwise
+`404`. Candidate files are never treated as authority to recreate a lost plan,
+token, accepted part, or completed operation.
 
 ## Help
 

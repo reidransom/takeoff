@@ -17,11 +17,21 @@ use std::{
     sync::Arc,
 };
 
+#[cfg(test)]
 pub async fn receive(
+    body: Body,
+    expected: u64,
+    digest: Option<&str>,
+    staging: &std::fs::File,
+) -> Result<(storage::Temporary, String)> {
+    receive_inner(body, expected, digest, staging, None).await
+}
+async fn receive_inner(
     mut body: Body,
     expected: u64,
     digest: Option<&str>,
     staging: &std::fs::File,
+    plan: Option<&plans::Plan>,
 ) -> Result<(storage::Temporary, String)> {
     let mut temp = storage::Temporary::new(staging).map_err(io)?;
     let mut count = 0u64;
@@ -29,6 +39,9 @@ pub async fn receive(
     while let Some(frame) = body.frame().await {
         let frame = frame.map_err(bad)?;
         if let Ok(bytes) = frame.into_data() {
+            if let Some(plan) = plan {
+                plan.open()?;
+            }
             if bytes.len() as u64 > expected.saturating_sub(count)
                 || bytes.len() as u64 > CHUNK_BYTES.saturating_sub(count)
             {
@@ -48,6 +61,23 @@ pub async fn receive(
     }
     Ok((temp, format!("\"{hash}\"")))
 }
+pub async fn receive_for_plan(
+    plan: &plans::Plan,
+    body: Body,
+    expected: u64,
+    digest: Option<&str>,
+    staging: &std::fs::File,
+) -> Result<(storage::Temporary, String)> {
+    plan.open()?;
+    tokio::select! {
+        biased;
+        _ = plan.stopped() => Err(StatusCode::GONE),
+        result = receive_inner(body, expected, digest, staging, Some(plan)) => {
+            plan.open()?;
+            result
+        },
+    }
+}
 fn only(query: &HashMap<String, String>, field: &str) -> Result<String> {
     if query.len() != 1 {
         return Err(StatusCode::BAD_REQUEST);
@@ -63,7 +93,9 @@ pub async fn site(
     validate_digest(&digest).map_err(bad)?;
     let size = *plan.blobs.get(&digest).ok_or(StatusCode::BAD_REQUEST)?;
     let _pending = plan.pending().await?;
-    let (temp, _) = receive(body, size, Some(&digest), &state.cas).await?;
+    let _reservation = state.upload(size)?;
+    let (temp, _) = receive_for_plan(&plan, body, size, Some(&digest), &state.cas).await?;
+    plan.open()?;
     storage::install_blob(temp, &state.cas, &digest, size).map_err(bad)?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -86,8 +118,17 @@ pub async fn object(
     if cdn_object_key(&entry.0.request.site, &entry.1.path, &entry.1.sha256).map_err(bad)? != key {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let (temp, etag) = receive(body, entry.1.size, Some(&entry.1.sha256), &state.cdn).await?;
+    let _reservation = state.upload(entry.1.size)?;
+    let (temp, etag) = receive_for_plan(
+        &entry.0,
+        body,
+        entry.1.size,
+        Some(&entry.1.sha256),
+        &state.cdn,
+    )
+    .await?;
     let _guard = state.writes.lock().await;
+    entry.0.open()?;
     temp.install(&state.cdn, &key).map_err(bad)?;
     let mut headers = HeaderMap::new();
     headers.insert("etag", HeaderValue::from_str(&etag).map_err(io)?);
@@ -104,6 +145,7 @@ pub async fn get_object(
         registry
             .plans
             .values()
+            .filter(|p| p.open().is_ok())
             .flat_map(|p| p.response.assets.iter())
             .find(|a| a.key == key)
             .cloned()
