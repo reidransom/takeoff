@@ -50,13 +50,18 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         format!("http://{}", listener.local_addr()?),
         cli.limits,
     )?);
-    let app = app(state, max_manifest_bytes);
+    let app = app(state.clone(), max_manifest_bytes);
     eprintln!("listening on {}", listener.local_addr()?);
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await?;
+    tokio::select! {
+        result = async {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async {
+                    let _ = tokio::signal::ctrl_c().await;
+                })
+                .await
+        } => result?,
+        _ = state.expire_plans() => {},
+    }
     Ok(())
 }
 fn app(state: Arc<plans::State>, max_manifest_bytes: usize) -> Router {

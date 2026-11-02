@@ -366,7 +366,9 @@ pub fn recover_work(work: &File) -> io::Result<()> {
 pub fn remove_tree(parent: &File, path: &str) -> io::Result<()> {
     let root = match open_directory(parent, path) {
         Ok(root) => root,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        // A previous attempt may have unlinked successfully but failed to sync
+        // the parent. Confirm that durability before callers release quota.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return parent.sync_all(),
         Err(error) => return Err(error),
     };
     clear_directory(&root)?;

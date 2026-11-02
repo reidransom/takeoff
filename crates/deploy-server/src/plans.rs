@@ -276,6 +276,40 @@ impl State {
             .unwrap()
             .insert(id.to_owned(), reservation);
     }
+    /// One service-owned worker bounds expiry bookkeeping independently of how
+    /// many plans were created and explicitly closed during their TTL.
+    pub async fn expire_plans(&self) {
+        let mut interval = tokio::time::interval(Duration::from_secs(30));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            self.expire().await;
+        }
+    }
+    async fn expire(&self) {
+        let expired = {
+            let registry = self.registry.lock().await;
+            let now = tokio::time::Instant::now();
+            registry
+                .plans
+                .iter()
+                .filter(|(_, plan)| now >= plan.expires)
+                .map(|(id, plan)| {
+                    // Revoke every expired writer before waiting for any drain.
+                    plan.closed.send_replace(true);
+                    id.clone()
+                })
+                .collect::<Vec<_>>()
+        };
+        for id in expired {
+            // Visible candidates belong to Dash, including ambiguous finalizes.
+            // Failed local removal keeps the plan and reservation for the next
+            // pass; it must not turn a still-allocated payload into free quota.
+            if let Err(error) = self.finish(&id, false).await {
+                eprintln!("plan expiry: {id}: {error}");
+            }
+        }
+    }
     pub async fn close(&self, id: &str) -> Result<()> {
         self.finish(id, true).await
     }
@@ -527,20 +561,12 @@ async fn create_plan(
         closed: watch::channel(false).0,
         reservation: StdMutex::new(Some((pending, multipart_reservation))),
     });
-    let expires = saved.expires;
     state
         .registry
         .lock()
         .await
         .plans
         .insert(plan_id.clone(), saved);
-    let weak = Arc::downgrade(&state);
-    tokio::spawn(async move {
-        tokio::time::sleep_until(expires).await;
-        if let Some(state) = weak.upgrade() {
-            let _ = state.finish(&plan_id, false).await;
-        }
-    });
 
     Ok(Json(response))
 }
@@ -647,6 +673,23 @@ mod tests {
             CdnUploadPlan::Multipart { upload_id, .. } => upload_id.clone(),
             _ => panic!("expected multipart capability"),
         };
+        crate::multipart::part(
+            ExtractState(s.clone()),
+            Path((upload_id.clone(), 2)),
+            axum::body::Body::from("x"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            std::fs::read(
+                d.path()
+                    .join("site/work/multipart")
+                    .join(&upload_id)
+                    .join("part-2")
+            )
+            .unwrap(),
+            b"x"
+        );
         let work = d.path().join("site/work");
         std::fs::create_dir_all(work.join("candidate-interrupted/public")).unwrap();
         std::fs::write(work.join("candidate-interrupted/public/partial"), b"bad").unwrap();
@@ -1183,6 +1226,257 @@ mod tests {
         s.close(&next.plan_id).await.unwrap();
         assert!(storage::blob(&s.cas, &digest, 3).unwrap().is_some());
     }
+    fn multipart_request() -> PlanRequest {
+        let mut request = request();
+        let mut large = request.files[0].clone();
+        large.path = "large".into();
+        large.size = CHUNK_BYTES + 1;
+        large.sha256 = hash_reader(&b"large"[..]).unwrap().1;
+        request.files.push(large);
+        request
+    }
+    #[tokio::test(start_paused = true)]
+    async fn periodic_expiry_drains_parts_drops_capabilities_and_preserves_live_writer() {
+        use axum::{
+            body::Body,
+            extract::{Path, Query, State as Extract},
+        };
+        use std::{
+            future::Future,
+            task::{Context, Waker},
+        };
+        let d = tempfile::tempdir().unwrap();
+        let bound = 2 * (CHUNK_BYTES + 1);
+        let s = limited(d.path(), 2 * bound, 2, 2);
+        let expired = plan(Extract(s.clone()), Json(multipart_request()))
+            .await
+            .unwrap()
+            .0;
+        let saved = s.get(&expired.plan_id).await.unwrap();
+        let weak = Arc::downgrade(&saved);
+        drop(saved);
+        let mut other = multipart_request();
+        other.site = "neighbor".into();
+        let live = create_plan(
+            s.clone(),
+            other,
+            tokio::time::Instant::now() + Duration::from_secs(120),
+        )
+        .await
+        .unwrap()
+        .0;
+        let CdnUploadPlan::Multipart { upload_id, .. } = &expired.cdn_uploads[1] else {
+            panic!("expected multipart");
+        };
+        let CdnUploadPlan::Multipart {
+            upload_id: live_id, ..
+        } = &live.cdn_uploads[1]
+        else {
+            panic!("expected multipart");
+        };
+        let CdnUploadPlan::SinglePut { key, put_url, .. } = &expired.cdn_uploads[0] else {
+            panic!("expected single capability");
+        };
+        let token = put_url.split_once("upload_token=").unwrap().1.to_owned();
+        let (_writer, reader) = tokio::io::duplex(1);
+        let mut incoming = Box::pin(crate::multipart::part(
+            Extract(s.clone()),
+            Path((upload_id.clone(), 2)),
+            Body::from_stream(tokio_util::io::ReaderStream::new(reader)),
+        ));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(incoming.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(usage(&s), (2 * bound, 2, 1));
+        let mut expiry = Box::pin(s.expire_plans());
+        assert!(expiry.as_mut().poll(&mut cx).is_pending());
+        tokio::time::advance(Duration::from_secs(59)).await;
+        assert!(expiry.as_mut().poll(&mut cx).is_pending());
+        assert!(s.get(&expired.plan_id).await.is_ok());
+        assert!(storage::open_directory(&s.multipart_root, upload_id).is_ok());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(expiry.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(usage(&s), (2 * bound, 2, 1)); // wait for the live inode
+        assert_eq!(incoming.await.err(), Some(StatusCode::GONE));
+        assert!(expiry.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(usage(&s), (bound, 1, 0));
+        assert!(weak.upgrade().is_none()); // inventory, tokens and parts are gone
+        assert_eq!(
+            s.get(&expired.plan_id).await.err(),
+            Some(StatusCode::NOT_FOUND)
+        );
+        assert!(storage::open_directory(&s.multipart_root, upload_id).is_err());
+        assert_eq!(
+            crate::uploads::object(
+                Extract(s.clone()),
+                Path(key.clone()),
+                Query(HashMap::from([("upload_token".into(), token)])),
+                Body::from("abc"),
+            )
+            .await
+            .err(),
+            Some(StatusCode::NOT_FOUND)
+        );
+        assert_eq!(
+            crate::multipart::part(
+                Extract(s.clone()),
+                Path((upload_id.clone(), 2)),
+                Body::from("x"),
+            )
+            .await
+            .err(),
+            Some(StatusCode::NOT_FOUND)
+        );
+        crate::multipart::part(
+            Extract(s.clone()),
+            Path((live_id.clone(), 2)),
+            Body::from("x"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            std::fs::read(
+                d.path()
+                    .join("site/work/multipart")
+                    .join(live_id)
+                    .join("part-2")
+            )
+            .unwrap(),
+            b"x"
+        );
+        s.close(&expired.plan_id).await.unwrap();
+        s.close(&expired.plan_id).await.unwrap();
+        assert_eq!(usage(&s), (bound, 1, 0));
+        assert!(s.get(&live.plan_id).await.is_ok());
+        s.close(&live.plan_id).await.unwrap();
+        assert_eq!(usage(&s), (0, 0, 0));
+    }
+    #[tokio::test(start_paused = true)]
+    async fn failed_expiry_is_revoked_charged_and_retried_without_sweeping_neighbors() {
+        use axum::extract::State as Extract;
+        use std::os::unix::fs::symlink;
+        let d = tempfile::tempdir().unwrap();
+        let bound = 2 * (CHUNK_BYTES + 1);
+        let s = limited(d.path(), bound, 2, 1);
+        let expired = plan(Extract(s.clone()), Json(multipart_request()))
+            .await
+            .unwrap()
+            .0;
+        let clean = plan(Extract(s.clone()), Json(site_request()))
+            .await
+            .unwrap()
+            .0;
+        let CdnUploadPlan::Multipart { upload_id, .. } = &expired.cdn_uploads[1] else {
+            panic!("expected multipart");
+        };
+        let multipart = d.path().join("site/work/multipart");
+        let owned = multipart.join(upload_id);
+        let held = d.path().join("held");
+        std::fs::rename(&owned, &held).unwrap();
+        let outside = d.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("sentinel"), b"neighbor").unwrap();
+        symlink(&outside, &owned).unwrap();
+        let unknown = multipart.join("unknown");
+        std::fs::create_dir(&unknown).unwrap();
+        std::fs::write(unknown.join("part"), b"not authorized by a plan").unwrap();
+        tokio::time::advance(Duration::from_secs(60)).await;
+        for _ in 0..2 {
+            s.expire().await;
+            assert_eq!(usage(&s), (bound, 1, 0));
+            assert_eq!(s.get(&expired.plan_id).await.err(), Some(StatusCode::GONE));
+            assert_eq!(
+                s.get(&clean.plan_id).await.err(),
+                Some(StatusCode::NOT_FOUND)
+            );
+            assert_eq!(s.candidate(1).err(), Some(StatusCode::PAYLOAD_TOO_LARGE));
+            assert_eq!(
+                std::fs::read(outside.join("sentinel")).unwrap(),
+                b"neighbor"
+            );
+        }
+        std::fs::remove_file(&owned).unwrap();
+        std::fs::rename(&held, &owned).unwrap();
+        s.expire().await;
+        s.expire().await;
+        assert_eq!(usage(&s), (0, 0, 0));
+        assert!(s.registry.lock().await.plans.is_empty());
+        assert!(!owned.exists());
+        assert_eq!(
+            std::fs::read(unknown.join("part")).unwrap(),
+            b"not authorized by a plan"
+        );
+        s.close(&expired.plan_id).await.unwrap();
+        assert_eq!(usage(&s), (0, 0, 0));
+    }
+    #[tokio::test(start_paused = true)]
+    async fn failed_exact_candidate_cleanup_preserves_expired_evidence_and_charge() {
+        use axum::{
+            body::Body,
+            extract::{Path, State as Extract},
+        };
+        use std::os::unix::fs::symlink;
+        let d = tempfile::tempdir().unwrap();
+        let s = limited(d.path(), 1024, 1, 1);
+        let p = plan(Extract(s.clone()), Json(site_request()))
+            .await
+            .unwrap()
+            .0;
+        crate::uploads::site(
+            Extract(s.clone()),
+            Path((p.plan_id.clone(), p.missing_blobs[0].sha256.clone())),
+            Body::from("abc"),
+        )
+        .await
+        .unwrap();
+        let finalized = crate::finalize::finalize(Extract(s.clone()), Path(p.plan_id.clone()))
+            .await
+            .unwrap();
+        assert_eq!(finalized.0.files.len(), 1);
+        let charged = usage(&s).0;
+        assert!(charged > 3);
+        let owned = d.path().join("site/staging").join(&p.plan_id);
+        let held = d.path().join("held");
+        std::fs::rename(&owned, &held).unwrap();
+        let outside = d.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("sentinel"), b"neighbor").unwrap();
+        symlink(&outside, &owned).unwrap();
+        assert_eq!(
+            delete(Extract(s.clone()), Path(p.plan_id.clone()))
+                .await
+                .err(),
+            Some(StatusCode::INTERNAL_SERVER_ERROR)
+        );
+        assert_eq!(usage(&s), (charged, 1, 0));
+        assert_eq!(s.get(&p.plan_id).await.err(), Some(StatusCode::GONE));
+        tokio::time::advance(Duration::from_secs(60)).await;
+        s.expire().await;
+        assert_eq!(usage(&s), (charged, 0, 0));
+        assert!(s.registry.lock().await.plans.is_empty());
+        assert_eq!(
+            delete(Extract(s.clone()), Path(p.plan_id.clone()))
+                .await
+                .err(),
+            Some(StatusCode::INTERNAL_SERVER_ERROR)
+        );
+        assert_eq!(usage(&s), (charged, 0, 0));
+        assert_eq!(
+            std::fs::read(outside.join("sentinel")).unwrap(),
+            b"neighbor"
+        );
+        std::fs::remove_file(&owned).unwrap();
+        std::fs::rename(&held, &owned).unwrap();
+        for _ in 0..2 {
+            delete(Extract(s.clone()), Path(p.plan_id.clone()))
+                .await
+                .unwrap();
+            assert_eq!(usage(&s), (0, 0, 0));
+        }
+        assert!(!owned.exists());
+        assert!(storage::blob(&s.cas, &p.missing_blobs[0].sha256, 3)
+            .unwrap()
+            .is_some());
+    }
     #[tokio::test(start_paused = true)]
     async fn expiry_closes_stalled_upload_and_waiting_finalize() {
         use axum::{
@@ -1215,7 +1509,7 @@ mod tests {
         tokio::time::advance(Duration::from_secs(60)).await;
         assert_eq!(incoming.await.err(), Some(StatusCode::GONE));
         assert_eq!(finalizing.await.err(), Some(StatusCode::GONE));
-        s.finish(&p.plan_id, false).await.unwrap();
+        s.expire().await;
         assert_eq!(usage(&s), (0, 0, 0));
         assert!(storage::inventory(&s.candidates).unwrap().is_empty());
     }
@@ -1265,7 +1559,7 @@ mod tests {
         assert_eq!(finalized.files.len(), 2);
         assert_eq!(usage(&s), (bound, 1, 0));
         tokio::time::advance(Duration::from_secs(60)).await;
-        s.finish(&p.plan_id, false).await.unwrap();
+        s.expire().await;
         assert_eq!(usage(&s), (bound, 0, 0));
         assert!(storage::open_directory(&s.candidates, &p.plan_id).is_ok());
         drop(s);

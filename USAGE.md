@@ -296,8 +296,11 @@ Dash separately accounts its own staging/admission copies and provider work;
 direct presigned Spaces traffic does not traverse Rust, and these private
 stream slots are not a claim to limit provider wire concurrency.
 
-Expiry revokes capabilities and interrupts stalled body reads, drains lifecycle
-operations, removes private multipart work, and releases the pending reservation.
+Expiry revokes capabilities and interrupts stalled body reads at the deadline.
+A single service-owned reaper runs every 30 seconds, drains expired lifecycle
+operations, removes their private multipart work and registry/capability metadata,
+then releases pending reservations. Failed removal remains revoked and charged
+for retry; it cannot advertise potentially occupied bytes as free capacity.
 Visible candidates remain charged and preserved for unresolved publication.
 Dash can shorten a private plan deadline with the internal
 `x-deploy-expires-at` Unix-seconds header on `POST /v0/plan`; it cannot extend the
@@ -312,6 +315,16 @@ authorization. Cleanup continues if the DELETE caller disconnects; storage
 failure returns an error and retains ownership/charges for retry. Dash must use
 this only after resolving whether its candidate is still required; Rust never
 selects, evicts, or deletes an active Dash release.
+
+Private startup still clears only abandoned `work/` (including accepted local
+multipart parts); it never sweeps visible `staging/` envelopes by age. Dash's
+five-minute cleanup closes exact known private/provider IDs. Confirmed terminal
+unadmitted session metadata expires one day after its original deadline; admitted
+mappings and historical publication outcomes are preserved. Unknown provider
+UploadIds lost before persistence are **not** inferred from prefix/key/age:
+they can outlast application expiry under the operator-managed one-day multipart
+lifecycle policy. Local lifecycle emulation does not establish live Spaces policy
+configuration or its compatibility with other producers.
 
 ### Dash publication restarts
 
