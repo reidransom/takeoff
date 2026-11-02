@@ -173,6 +173,65 @@ and use a **new, nonexistent** `--destination` instead of forcing regeneration.
 Do not put ownership markers, deployment configuration, credentials, tools,
 inventories or logs inside `takeoff-test/`: every source file becomes public.
 
+#### Full local Dash publication lifecycle
+
+With Dash's existing `.venv` dependencies, PostgreSQL on loopback (inert
+`dashu`/`password` role with `CREATEDB`), `just`, and native `caddy` available:
+
+```sh
+cargo build --workspace
+python3 tools/website_fixture/publication.py --dash-root ../dash \
+  --caddy-directory /usr/local/bin \
+  --evidence .scratch/takeoff-test/publication-evidence.json --regressions
+```
+
+Set `--caddy-directory` to your native binary's directory, or omit it when
+`caddy` is directly executable on `PATH`; inactive version-manager shims do
+not suffice. Temporary paths are deliberately short for Caddy's Unix socket.
+
+This Takeoff-owned runner imports Dash's existing DB/sandbox, real-service,
+S3 and Caddy fixtures **read-only**. Missing dependencies fail explicitly. It
+creates a unique `dashdb_test_takeoff_website_*`, sets identical explicit
+`TEST_DBSTRING`/`GOOSE_DBSTRING` and `DW_CONFIG_CLS=app.config.TestConfig`,
+creates schema `app`, runs Dash's `just migrate`, and drops only its database
+in `finally`. It uses offline/no-sync dependency execution, disables bytecode
+and pytest cache writes, strips inherited credentials/proxies/configuration,
+and cleans temporary filesystem/process resources. It never uses a live site.
+
+The durable integration test generates isolated A/B/rename trees (leaving root
+`takeoff-test/` at A), invokes the actual CLI through disposable Dash HTTP,
+private Rust, PostgreSQL, loopback S3 and native Caddy, and checks initial A,
+unchanged A, read-only dry-run B, B, rename, and explicit retained-A rollback
+using the inspected current generation. It compares exact staged/sealed
+inventories and bytes, every ordinary HTTP path plus `/`, encoded/nested/empty
+and boundary downloads, MIME types, authoritative CDN URLs/checksums, alias
+associations, absent CDN source paths, immutable historical envelopes, and
+selection/pointer/generation. Private metadata is checked separately from
+ordinary public `release.json`.
+
+Evidence categorizes discovery LIST/targeted HEAD separately from upload
+PUT/parts, SDK retries, verification/readback and CDN probes, with exact
+site/CDN upload bytes. Repeat and rollback reuse content without upload;
+renaming reuses the duplicate's CAS blob but updates `downloads.html`.
+Multipart changes send complete parts, not binary deltas. `--regressions`
+also runs Dash's existing actual-client repeat/configuration-dry-run tests and
+admission, activation and release-contract modules; omit it for the focused
+website test alone. No browser is opened; visual appearance, real-provider
+compatibility and deployed topology remain unverified.
+
+Observed local lifecycle: **1 website test + 65 existing Dash regressions
+passed**, using Caddy 2.11.7. Initial A uploaded 18 site blobs / 16,786,522 bytes
+and 33,556,481 CDN bytes (three single PUTs, two multipart parts). Repeat A
+uploaded zero bytes. Dry-run B reported exactly 16,784,104 missing bytes and
+left selection, sessions, private storage and provider objects unchanged.
+B uploaded four site blobs / 4,839 bytes and 16,779,265 CDN bytes (two single
+PUTs, two whole multipart parts). Rename uploaded only the 2,818-byte download
+page, reusing renamed duplicate content. Four publications advanced generation
+1 → 2 → 3 → 4; explicit retained-A rollback advanced it to 5 without upload or
+private-service calls. Discovery still ran on each push; verification/readback
+and CDN traffic are recorded separately rather than claimed absent.
+
+
 ## Command options
 
 ```sh
