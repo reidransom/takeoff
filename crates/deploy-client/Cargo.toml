@@ -3,6 +3,10 @@ name = "deploy-client"
 version.workspace = true
 edition.workspace = true
 
+[[bin]]
+name = "takeoff"
+path = "src/main.rs"
+
 [dependencies]
 deploy-core = { path = "../deploy-core" }
 clap = { version = "4", features = ["derive"] }

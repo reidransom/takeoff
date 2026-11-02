@@ -2,13 +2,17 @@
 
 Takeoff scans and hashes a directory, uploads missing content, and deploys it through Dash. A normal Dash push authenticates, commits the release, and reports `published` only after its returned manifest matches the planned inventory. Explicit local transfer-service pushes stage a candidate without publishing.
 
+`cargo build --workspace` produces `target/debug/takeoff` (client) and
+`target/debug/takeoffd` (private transfer service). Cargo package names remain
+`deploy-client` and `deploy-server` for package-specific build/test commands.
+
 ## Push a directory to Dash
 
 Use your Dash root URL, an existing website identifier, and a Dash API token authorized for that website:
 
 ```sh
 export DASH_API_TOKEN='your-api-token'
-./target/debug/deploy-client push ./site \
+./target/debug/takeoff push ./site \
   --url https://dash.example.com \
   --site my-site
 ```
@@ -59,9 +63,9 @@ do not echo configuration contents. Configuration files inside the source
 directory are still ordinary input; keep project configuration outside output.
 
 ```sh
-./target/debug/deploy-client push
-./target/debug/deploy-client push --dry-run
-./target/debug/deploy-client push ./other-output --target preview --dry-run
+./target/debug/takeoff push
+./target/debug/takeoff push --dry-run
+./target/debug/takeoff push ./other-output --target preview --dry-run
 ```
 
 `push --dry-run` scans, hashes, classifies, and validates exactly like push,
@@ -81,14 +85,14 @@ An explicit URL ending in `/v0` selects the private local transfer API instead o
 
 ```sh
 cargo build --workspace
-./target/debug/deploy-server --listen 127.0.0.1:8788 \
+./target/debug/takeoffd --listen 127.0.0.1:8788 \
   --root .scratch/local-transfer --cdn-root .scratch/local-cdn
 ```
 
 Run the client from the Takeoff checkout with an existing source directory. Local pushes do not require `DASH_API_TOKEN` and do not send it, even when it is set:
 
 ```sh
-./target/debug/deploy-client push ./site \
+./target/debug/takeoff push ./site \
   --url http://127.0.0.1:8788/v0 \
   --site my-site
 ```
@@ -133,7 +137,7 @@ For a manual staging session, use the local transfer-service command above
 with fresh roots, then:
 
 ```sh
-./target/debug/deploy-client push ./takeoff-test \
+./target/debug/takeoff push ./takeoff-test \
   --url http://127.0.0.1:8788/v0 --site takeoff-fixture \
   --cdn-prefix assets/cdn/
 # Repeat exactly to reuse content; expect staged and zero blobs/parts uploaded.
@@ -277,15 +281,15 @@ is equivalent to the following **inside that runner's disposable directory**:
 # site = "<run-owned existing external site>"
 # directory = "<isolated generated source, not this config directory>"
 # cdn_prefixes = ["assets/cdn/"]
-deploy-client push
-deploy-client push                         # unchanged A; zero uploads
+takeoff push
+takeoff push                         # unchanged A; zero uploads
 # Generate B in that same source, with inventory outside it:
-deploy-client push --dry-run               # A remains selected
-deploy-client push                         # publish B using fresh discovery
+takeoff push --dry-run               # A remains selected
+takeoff push                         # publish B using fresh discovery
 # Generate rename revision, then:
-deploy-client push
-deploy-client releases                    # inspect retained A ID/current generation
-deploy-client rollback --release "$A_ID" --expected-generation "$GENERATION"
+takeoff push
+takeoff releases                    # inspect retained A ID/current generation
+takeoff rollback --release "$A_ID" --expected-generation "$GENERATION"
 ```
 
 These are explanatory client subcommands, not instructions to invent a live
@@ -335,7 +339,7 @@ CDN behavior and deployed topology remain separate, unverified acceptance.
 ## Command options
 
 ```sh
-./target/debug/deploy-client push DIRECTORY \
+./target/debug/takeoff push DIRECTORY \
   --url https://dash.example.com \
   --site my-site \
   --target live \
@@ -363,12 +367,12 @@ resolution with push, but need no source directory. They print JSON to stdout.
 IDs and recovery commands go to stderr before commit/rollback effects:
 
 ```sh
-./target/debug/deploy-client releases --url https://dash.example.com --site my-site
-./target/debug/deploy-client status --deployment "$DEPLOYMENT_ID"
-./target/debug/deploy-client commit --deployment "$DEPLOYMENT_ID"
-./target/debug/deploy-client rollback --release 123 --expected-generation 7
-./target/debug/deploy-client status --operation "$ROLLBACK_OPERATION_ID"
-./target/debug/deploy-client rollback --release 123 --expected-generation 7 \
+./target/debug/takeoff releases --url https://dash.example.com --site my-site
+./target/debug/takeoff status --deployment "$DEPLOYMENT_ID"
+./target/debug/takeoff commit --deployment "$DEPLOYMENT_ID"
+./target/debug/takeoff rollback --release 123 --expected-generation 7
+./target/debug/takeoff status --operation "$ROLLBACK_OPERATION_ID"
+./target/debug/takeoff rollback --release 123 --expected-generation 7 \
   --operation-id "$ROLLBACK_OPERATION_ID"
 ```
 
@@ -497,7 +501,7 @@ honor syncs. Local SIGKILL/restart tests do not prove physical power-loss safety
 
 ### Private Linux deployment boundary
 
-`deploy-server` requires disjoint `--root` / `--cdn-root` directories and
+`takeoffd` requires disjoint `--root` / `--cdn-root` directories and
 exactly one listener: `--listen 127.0.0.1:8788` for explicit local `/v0`
 staging, or `--socket /run/takeoff/transfer.sock` for Dash deployments.
 TCP remains loopback-only. Unix HTTP creates a `0660` socket in an
@@ -534,7 +538,7 @@ approval; those rollout gates remain open.
 
 ### Private transfer resource limits
 
-`deploy-server` accepts normal deployment configuration flags (all positive):
+`takeoffd` accepts normal deployment configuration flags (all positive):
 
 | Flag | Default | Scope |
 | --- | ---: | --- |

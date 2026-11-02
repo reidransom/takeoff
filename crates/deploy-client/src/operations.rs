@@ -129,7 +129,7 @@ fn status_route(kind: &str, id: &str) -> String {
 }
 fn hint(endpoint: &Endpoint<'_>, kind: &str, id: &str) -> String {
     format!(
-        "deploy-client status --{kind} {id} {}",
+        "takeoff status --{kind} {id} {}",
         endpoint.command_options()
     )
 }
@@ -312,7 +312,7 @@ pub fn rollback(
     let token = std::env::var("DASH_API_TOKEN").ok();
     let endpoint = endpoint(url, site, token.as_deref())?;
     let client = client()?;
-    eprintln!("retry: deploy-client rollback {} --target {} --release {} --expected-generation {} --operation-id {}", endpoint.command_options(), request.target, request.release_id, request.expected_generation, request.operation_id);
+    eprintln!("retry: takeoff rollback {} --target {} --release {} --expected-generation {} --operation-id {}", endpoint.command_options(), request.target, request.release_id, request.expected_generation, request.operation_id);
     let outcome = mutate(
         &client,
         &endpoint,

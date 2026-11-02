@@ -85,12 +85,12 @@ def check_preflight(client):
 
 class PreflightTests(unittest.TestCase):
     def test_actual_cli_rejects_invalid_copies_without_network(self):
-        check_preflight(fixture.REPO / "target/debug/deploy-client")
+        check_preflight(fixture.REPO / "target/debug/takeoff")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--client", type=Path, default=fixture.REPO / "target/debug/deploy-client")
+    parser.add_argument("--client", type=Path, default=fixture.REPO / "target/debug/takeoff")
     parser.add_argument("--evidence", type=Path, required=True)
     args = parser.parse_args()
     evidence = fixture.safe_path(args.evidence)

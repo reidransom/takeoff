@@ -68,7 +68,7 @@ def main():
         ".venv/bin/python", "conftest.py", "testdb/conftest.py",
         "testdb/test_external_sync_client.py", "testdb/sync_http.py",
         "testfs/sync_s3_fixture.py", "justfile",
-    )] + [REPO / "target/debug" / name for name in ("deploy-client", "deploy-server")]
+    )] + [REPO / "target/debug" / name for name in ("takeoff", "takeoffd")]
     for path in required:
         if not path.is_file():
             parser.error(f"missing prerequisite: {path}; install Dash dependencies/build Takeoff first")
@@ -86,8 +86,8 @@ def main():
     url = f"postgresql://dashu:password@127.0.0.1:5432/{name}"
     env.update(DW_CONFIG_CLS="app.config.TestConfig", TEST_DBSTRING=url,
                GOOSE_DBSTRING=url, PGPASSWORD="password", PYTHONDONTWRITEBYTECODE="1",
-               TAKEOFF_CLIENT_BINARY=str(REPO / "target/debug/deploy-client"),
-               TAKEOFF_SERVER_BINARY=str(REPO / "target/debug/deploy-server"),
+               TAKEOFF_CLIENT_BINARY=str(REPO / "target/debug/takeoff"),
+               TAKEOFF_SERVER_BINARY=str(REPO / "target/debug/takeoffd"),
                PYTHONPATH=str(dash), NO_PROXY="127.0.0.1,localhost", UV_OFFLINE="1",
                UV_NO_SYNC="1", UV_FROZEN="1")
     commands = []

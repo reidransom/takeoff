@@ -17,6 +17,7 @@ use std::{
     sync::Arc,
 };
 #[derive(Parser)]
+#[command(name = "takeoffd")]
 #[command(group(clap::ArgGroup::new("listener").required(true).args(["listen", "socket"])))]
 struct Cli {
     #[arg(long)]
@@ -288,10 +289,10 @@ mod tests {
     #[test]
     fn listener_configuration_requires_one_explicit_transport() {
         let roots = ["--root", "/transfer", "--cdn-root", "/cdn"];
-        assert!(Cli::try_parse_from(["deploy-server"].into_iter().chain(roots)).is_err());
+        assert!(Cli::try_parse_from(["takeoffd"].into_iter().chain(roots)).is_err());
         assert!(Cli::try_parse_from(
             [
-                "deploy-server",
+                "takeoffd",
                 "--listen",
                 "127.0.0.1:1",
                 "--socket",
@@ -302,7 +303,7 @@ mod tests {
         )
         .is_err());
         assert!(Cli::try_parse_from(
-            ["deploy-server", "--socket", "/run/private.sock"]
+            ["takeoffd", "--socket", "/run/private.sock"]
                 .into_iter()
                 .chain(roots)
         )

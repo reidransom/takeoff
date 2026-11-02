@@ -192,8 +192,8 @@ def run(source, evidence, client, server):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, default=fixture.REPO / "takeoff-test")
-    parser.add_argument("--client", type=Path, default=fixture.REPO / "target/debug/deploy-client")
-    parser.add_argument("--server", type=Path, default=fixture.REPO / "target/debug/deploy-server")
+    parser.add_argument("--client", type=Path, default=fixture.REPO / "target/debug/takeoff")
+    parser.add_argument("--server", type=Path, default=fixture.REPO / "target/debug/takeoffd")
     parser.add_argument("--evidence", type=Path, required=True)
     args = parser.parse_args()
     run(args.source.absolute(), args.evidence, args.client.absolute(), args.server.absolute())

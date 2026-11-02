@@ -3,6 +3,7 @@ use clap::{Args, Parser, Subcommand};
 use deploy_client::{dry_run_directory, operations, push_directory};
 
 #[derive(Parser)]
+#[command(name = "takeoff")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -84,7 +85,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     summary.multipart_parts
                 );
                 if summary.published {
-                    eprintln!("Recorded publication success; inspect `deploy-client releases` with the same URL/site/target options for current selection.");
+                    eprintln!("Recorded publication success; inspect `takeoff releases` with the same URL/site/target options for current selection.");
                 }
             }
         }

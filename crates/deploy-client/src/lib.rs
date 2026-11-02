@@ -436,7 +436,7 @@ fn push_with_token(
     let plan: PlanResponse = response.json().map_err(|e| PushError::new(directory, e))?;
     if endpoint.production() {
         eprintln!(
-            "deployment identifier: {}; inspect: deploy-client status --deployment {} {}",
+            "deployment identifier: {}; inspect: takeoff status --deployment {} {}",
             plan.plan_id,
             plan.plan_id,
             endpoint.command_options()
