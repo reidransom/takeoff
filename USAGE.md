@@ -95,6 +95,84 @@ Run the client from the Takeoff checkout with an existing source directory. Loca
 
 A successful local push prints `staged`, not `published`. It creates a separate complete candidate under the local service's transfer root. It does not activate a website. A local service URL without `/v0` is not supported: it selects the Dash protocol, not an old-root compatibility path.
 
+### Deterministic website fixture
+
+`takeoff-test/` is a deployable, framework-free fixture, not application code.
+Its small revision-A pages/assets are committed; generate its binary downloads
+before deploying. Generation and expected inventories stay **outside** the
+public tree. Python 3.11+ standard library is sufficient:
+
+```sh
+python3 tools/website_fixture/generate.py --revision A \
+  --inventory .scratch/takeoff-test/inventories/A.json
+python3 -m unittest discover -s tools/website_fixture -p 'test_*.py' -v
+cargo build --workspace
+python3 tools/website_fixture/smoke.py \
+  --evidence .scratch/takeoff-test/staging-evidence.json
+```
+
+The smoke starts the actual Rust service on loopback with fresh temporary
+transfer/CDN roots, runs the actual client twice, inspects exact envelopes and
+returned canonical CDN URLs, and previews ordinary pages/downloads over local
+HTTP. It checks full payload lengths/SHA-256, distinct internal/public
+`release.json`, alias keys, two multipart parts, and zero repeat upload plans
+with unchanged CAS/CDN inodes/mtimes. It cleans up processes/storage; evidence
+remains at the supplied local path. This is **staging**, not Dash publication.
+No browser is opened: visual appearance remains unverified.
+
+Observed local revision-A baseline: **24 source files / 50,344,065 bytes**;
+19 site paths / 16,786,560 bytes, with 18 unique site blobs / 16,786,522
+uploaded bytes. Five CDN source associations resolve to four keys: three
+single PUTs and one multipart object with parts of 16,777,216 and 1 byte.
+The repeat reported zero blobs/parts uploaded and its real plan contained
+zero missing blobs and zero CDN uploads; durable content inodes/mtimes stayed
+unchanged. All 19 ordinary HTTP paths plus `/` returned expected bytes,
+including nested pages, the percent-encoded UTF-8 name and the boundary file.
+
+For a manual staging session, use the local transfer-service command above
+with fresh roots, then:
+
+```sh
+./target/debug/deploy-client push ./takeoff-test \
+  --url http://127.0.0.1:8788/v0 --site takeoff-fixture \
+  --cdn-prefix assets/cdn/
+# Repeat exactly to reuse content; expect staged and zero blobs/parts uploaded.
+```
+
+Use **only** `assets/cdn/` as this fixture's CDN prefix. The site boundary
+download is exactly 16,777,216 bytes; CDN exact-limit and multipart files are
+16,777,216 and 16,777,217 bytes. Never push the full tree without its prefix:
+the multipart file exceeds the site-file limit. CDN source paths are displayed
+with sizes/digests, not linked as nonexistent site downloads; essential
+navigation, styling, and encoded downloads remain site-local without JavaScript.
+
+To prepare revision changes (not during a scan/upload):
+
+```sh
+python3 tools/website_fixture/generate.py --revision B \
+  --inventory .scratch/takeoff-test/inventories/B.json
+python3 tools/website_fixture/generate.py --revision rename \
+  --inventory .scratch/takeoff-test/inventories/rename.json
+# Restore the ready-to-deploy initial source:
+python3 tools/website_fixture/generate.py --revision A \
+  --inventory .scratch/takeoff-test/inventories/A.json
+```
+
+B updates the index, ordinary JSON and small/multipart CDN content, adds
+`new.html`, and removes `obsolete.html`; the download table tracks new hashes.
+`rename` derives from B and renames a site duplicate without changing its bytes.
+Each external inventory records every source path, size, SHA-256 and route.
+Same bytes/basename at two CDN source paths share a key; a different basename
+requires a distinct key.
+
+The generator refuses modified/unowned existing trees and symlinks in the
+destination or its ancestors. A pristine checkout with all committed small
+files but no binaries can be completed; otherwise only an exact generated
+A/B/rename tree can be replaced. To preserve manual edits, copy them elsewhere
+and use a **new, nonexistent** `--destination` instead of forcing regeneration.
+Do not put ownership markers, deployment configuration, credentials, tools,
+inventories or logs inside `takeoff-test/`: every source file becomes public.
+
 ## Command options
 
 ```sh

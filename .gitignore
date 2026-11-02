@@ -16,3 +16,6 @@ _plans/
 
 /test-workspace/
 .scratch/
+
+# Deterministic website payloads are generated, not committed.
+/takeoff-test/assets/**/*.bin
