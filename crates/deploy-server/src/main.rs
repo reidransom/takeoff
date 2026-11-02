@@ -10,11 +10,20 @@ use axum::{
     Router,
 };
 use clap::Parser;
-use std::{net::SocketAddr, path::PathBuf, sync::Arc};
+use std::{
+    net::SocketAddr,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 #[derive(Parser)]
+#[command(group(clap::ArgGroup::new("listener").required(true).args(["listen", "socket"])))]
 struct Cli {
     #[arg(long)]
-    listen: SocketAddr,
+    listen: Option<SocketAddr>,
+    /// Private Unix HTTP socket, created in an operator-provisioned directory.
+    #[arg(long)]
+    socket: Option<PathBuf>,
     #[arg(
         long,
         help = "Private CAS and candidate storage root (use a fresh root for cutover)"
@@ -33,7 +42,10 @@ async fn main() {
     }
 }
 async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
-    if !cli.listen.ip().is_loopback() {
+    if cli
+        .listen
+        .is_some_and(|address| !address.ip().is_loopback())
+    {
         return Err("listen address must be loopback".into());
     }
     let root = storage::directory(&cli.root)?;
@@ -43,27 +55,95 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     if root_path.starts_with(&cdn_path) || cdn_path.starts_with(&root_path) {
         return Err("root and cdn-root must be disjoint directories".into());
     }
-    let listener = tokio::net::TcpListener::bind(cli.listen).await?;
+    if let Some(path) = &cli.socket {
+        if !path.is_absolute() {
+            return Err("socket path must be absolute".into());
+        }
+        let parent = path
+            .parent()
+            .ok_or("socket requires a parent directory")?
+            .canonicalize()?;
+        if parent.starts_with(&root_path) || parent.starts_with(&cdn_path) {
+            return Err("socket directory must be outside storage roots".into());
+        }
+    }
     let max_manifest_bytes = cli.limits.max_manifest_bytes;
-    let state = Arc::new(plans::State::with_limits(
-        root,
-        cdn,
-        format!("http://{}", listener.local_addr()?),
-        cli.limits,
-    )?);
-    let app = app(state.clone(), max_manifest_bytes);
-    eprintln!("listening on {}", listener.local_addr()?);
-    tokio::select! {
-        result = async {
-            axum::serve(listener, app)
-                .with_graceful_shutdown(async {
-                    let _ = tokio::signal::ctrl_c().await;
-                })
-                .await
-        } => result?,
-        _ = state.expire_plans() => {},
+    match (cli.listen, cli.socket) {
+        (Some(address), None) => {
+            let listener = tokio::net::TcpListener::bind(address).await?;
+            let state = Arc::new(plans::State::with_limits(
+                root,
+                cdn,
+                format!("http://{}", listener.local_addr()?),
+                cli.limits,
+            )?);
+            eprintln!("listening on {}", listener.local_addr()?);
+            tokio::select! {
+                result = axum::serve(listener, app(state.clone(), max_manifest_bytes))
+                    .with_graceful_shutdown(shutdown()) => result?,
+                _ = state.expire_plans() => {},
+            }
+        }
+        (None, Some(path)) => {
+            let state = Arc::new(plans::State::with_limits(
+                root,
+                cdn,
+                "http://localhost".into(),
+                cli.limits,
+            )?);
+            let listener = unix_listener(&path)?;
+            eprintln!("listening on {}", path.display());
+            tokio::select! {
+                result = axum::serve(listener, app(state.clone(), max_manifest_bytes))
+                    .with_graceful_shutdown(shutdown()) => result?,
+                _ = state.expire_plans() => {},
+            }
+        }
+        _ => return Err("exactly one of --listen or --socket is required".into()),
     }
     Ok(())
+}
+async fn shutdown() {
+    let _ = tokio::signal::ctrl_c().await;
+}
+fn unix_listener(path: &Path) -> std::io::Result<tokio::net::UnixListener> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    if !path.is_absolute() {
+        return Err(std::io::Error::other("socket path must be absolute"));
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| std::io::Error::other("socket requires a parent directory"))?;
+    let metadata = std::fs::symlink_metadata(parent)?;
+    if !metadata.is_dir()
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.mode() & 0o007 != 0
+    {
+        return Err(std::io::Error::other(
+            "socket directory must be owned and private",
+        ));
+    }
+    // State already holds the exclusive transfer-root lock. Never remove a
+    // foreign, live, or non-socket entry while recovering a stale own socket.
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if !metadata.file_type().is_socket() || metadata.uid() != unsafe { libc::geteuid() } {
+                return Err(std::io::Error::other("unsafe existing socket path"));
+            }
+            match std::os::unix::net::UnixStream::connect(path) {
+                Ok(_) => return Err(std::io::Error::other("socket is already in use")),
+                Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
+                    std::fs::remove_file(path)?;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let listener = tokio::net::UnixListener::bind(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))?;
+    Ok(listener)
 }
 fn app(state: Arc<plans::State>, max_manifest_bytes: usize) -> Router {
     Router::new()
@@ -95,7 +175,8 @@ mod tests {
             (d.path().join("reverse/root"), d.path().join("reverse")),
         ] {
             let error = run(Cli {
-                listen: "127.0.0.1:0".parse().unwrap(),
+                listen: Some("127.0.0.1:0".parse().unwrap()),
+                socket: None,
                 root,
                 cdn_root: cdn,
                 limits: plans::Limits::default(),
@@ -112,7 +193,8 @@ mod tests {
         std::fs::write(root.join("release.json"), b"old metadata").unwrap();
         assert_eq!(
             run(Cli {
-                listen: "127.0.0.1:0".parse().unwrap(),
+                listen: Some("127.0.0.1:0".parse().unwrap()),
+                socket: None,
                 root: root.clone(),
                 cdn_root: d.path().join("cdn"),
                 limits: plans::Limits::default(),
@@ -126,6 +208,105 @@ mod tests {
             std::fs::read(root.join("release.json")).unwrap(),
             b"old metadata"
         );
+    }
+    #[tokio::test]
+    async fn rejects_socket_inside_storage_before_starting() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let error = run(Cli {
+            listen: None,
+            socket: Some(root.join("private.sock")),
+            root: root.clone(),
+            cdn_root: d.path().join("cdn"),
+            limits: plans::Limits::default(),
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "socket directory must be outside storage roots"
+        );
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+    }
+    #[tokio::test]
+    async fn unix_socket_serves_private_http_and_recovers_only_stale_owned_socket() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let d = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = d.path().join("private.sock");
+        std::fs::write(&path, b"sentinel").unwrap();
+        assert!(unix_listener(&path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"sentinel");
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(d.path().join("missing"), &path).unwrap();
+        assert!(unix_listener(&path).is_err());
+        std::fs::remove_file(&path).unwrap();
+        assert!(unix_listener(Path::new("relative.sock")).is_err());
+        let listener = unix_listener(&path).unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o660
+        );
+        assert!(unix_listener(&path).is_err());
+        drop(listener);
+        let exposed = d.path().join("exposed");
+        std::fs::create_dir(&exposed).unwrap();
+        std::fs::set_permissions(&exposed, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(unix_listener(&exposed.join("private.sock")).is_err());
+        assert!(!exposed.join("private.sock").exists());
+        let listener = unix_listener(&path).unwrap();
+        let state = Arc::new(
+            plans::State::new(
+                storage::directory(&d.path().join("root")).unwrap(),
+                storage::directory(&d.path().join("cdn")).unwrap(),
+                "http://localhost".into(),
+            )
+            .unwrap(),
+        );
+        let server =
+            tokio::spawn(async move { axum::serve(listener, app(state, 4096)).await.unwrap() });
+        let mut stream = tokio::net::UnixStream::connect(&path).await.unwrap();
+        let body = br#"{"site":"local","target":"live","files":[]}"#;
+        stream.write_all(format!(
+            "POST /v0/inspect HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len(),
+        ).as_bytes()).await.unwrap();
+        stream.write_all(body).await.unwrap();
+        let mut response = String::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            stream.read_to_string(&mut response),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(response.starts_with("HTTP/1.1 200"));
+        assert!(response.ends_with(r#"{"missing_blobs":[]}"#));
+        server.abort();
+    }
+    #[test]
+    fn listener_configuration_requires_one_explicit_transport() {
+        let roots = ["--root", "/transfer", "--cdn-root", "/cdn"];
+        assert!(Cli::try_parse_from(["deploy-server"].into_iter().chain(roots)).is_err());
+        assert!(Cli::try_parse_from(
+            [
+                "deploy-server",
+                "--listen",
+                "127.0.0.1:1",
+                "--socket",
+                "/run/private.sock"
+            ]
+            .into_iter()
+            .chain(roots)
+        )
+        .is_err());
+        assert!(Cli::try_parse_from(
+            ["deploy-server", "--socket", "/run/private.sock"]
+                .into_iter()
+                .chain(roots)
+        )
+        .is_ok());
     }
     #[tokio::test]
     async fn json_body_limit_rejects_before_plan_admission_at_exact_boundary() {

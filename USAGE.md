@@ -246,6 +246,41 @@ Rename visibility alone is not a power-loss guarantee. Roots must already be
 durably provisioned by the operator, and the underlying filesystem/storage must
 honor syncs. Local SIGKILL/restart tests do not prove physical power-loss safety.
 
+### Private Linux deployment boundary
+
+`deploy-server` requires disjoint `--root` / `--cdn-root` directories and
+exactly one listener: `--listen 127.0.0.1:8788` for explicit local `/v0`
+staging, or `--socket /run/takeoff/transfer.sock` for Dash deployments.
+TCP remains loopback-only. Unix HTTP creates a `0660` socket in an
+operator-provisioned real directory owned by its runtime UID with no access
+for other users (deployment uses `2750`). It refuses foreign/non-socket/live
+entries and recovers a stale owned socket only after locking its transfer root. It opens
+no TCP listener. The Unix transport is internal to Dash, not another CLI URL.
+
+Dash's existing service definitions run Rust as a dedicated non-root UID with
+no network namespace connectivity and only three writable mounts: transfer,
+local-CDN cache, and private socket directory. Dash web/worker mount transfer
+and socket directories read-only and use `DW_EXTERNAL_SYNC_TRANSFER_SOCKET`;
+they retain admission, database and Caddy authority. Newly completed candidates
+grant the admission group directory `0750` / file `0640` access; incomplete
+temporary/CAS file inodes remain `0600`. No recursive startup permission repair
+is performed. Existing storage must pass the explicit writers-stopped migration.
+
+Caddy has a distinct non-root UID, read-only site mounts and group-readable
+sealed public files. Internal envelope `release.json` is owner-only `0400`;
+ordinary website `public/release.json` remains public content. Caddy's view of
+Dash staging is masked, preserving unrelated restricted-rsync ACLs without
+exposing private email bodies; those bodies never enter sealed public roots.
+Rust has no admitted-release, target-pointer or Caddy-admin mount.
+
+See Dash's existing `docs/storage-ownership.md` and `docs/external-releases.md`
+for initialization, static artifact/image commands and stopped-writer migration.
+The durable local Docker/CLI acceptance is
+`testdb/test_external_sync_topology.py`; it uses only explicit local images,
+disposable mounts/database, normal Unix/loopback endpoint configuration and the
+existing S3 fixture. Local acceptance is not deployed-topology or real-provider
+approval; those rollout gates remain open.
+
 ### Private transfer resource limits
 
 `deploy-server` accepts normal deployment configuration flags (all positive):

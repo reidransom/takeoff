@@ -95,7 +95,7 @@ pub fn subdirectory(root: &File, path: &str) -> io::Result<File> {
     let mut current = root.try_clone()?;
     for part in path.split('/') {
         let n = name(part)?;
-        if unsafe { libc::mkdirat(current.as_raw_fd(), n.as_ptr(), 0o700) } < 0 {
+        if unsafe { libc::mkdirat(current.as_raw_fd(), n.as_ptr(), 0o750) } < 0 {
             let e = io::Error::last_os_error();
             if e.kind() != io::ErrorKind::AlreadyExists {
                 return Err(e);
@@ -335,6 +335,27 @@ pub fn remove_blob(root: &File, digest: &str) -> io::Result<()> {
     }
     dir.sync_all()
 }
+/// Grant only the trusted admission group read access to this newly completed
+/// candidate. Temporary/CAS inodes remain private; never repair existing trees.
+fn share_and_sync_candidate(root: &File) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    entries(root, |n| {
+        match kind(root, n)? {
+            Some(libc::S_IFDIR) => {
+                share_and_sync_candidate(&open_at(root, n, libc::O_RDONLY | libc::O_DIRECTORY, 0)?)?
+            }
+            Some(libc::S_IFREG) => {
+                let file = open_at(root, n, libc::O_RDONLY, 0)?;
+                file.set_permissions(std::fs::Permissions::from_mode(0o640))?;
+                file.sync_all()?;
+            }
+            _ => return Err(io::Error::other("unsafe candidate sharing entry")),
+        }
+        Ok(())
+    })?;
+    root.set_permissions(std::fs::Permissions::from_mode(0o750))?;
+    root.sync_all()
+}
 /// Private attempt directory. Drop removes only this attempt, never a candidate.
 pub struct Candidate {
     pub root: File,
@@ -366,7 +387,7 @@ impl Candidate {
         let id = name(id)?;
         // Persist content inodes and nested directories before the envelope
         // becomes visible in staging; rename alone is not durability.
-        sync_tree(&self.root)?;
+        share_and_sync_candidate(&self.root)?;
         if tokio::time::Instant::now() >= deadline {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -623,6 +644,22 @@ mod tests {
             tokio::time::Instant::now() + std::time::Duration::from_secs(60),
         )
         .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        for (path, mode) in [
+            ("id", 0o750),
+            ("id/public", 0o750),
+            ("id/public/nested", 0o750),
+            ("id/public/nested/file", 0o640),
+        ] {
+            assert_eq!(
+                std::fs::metadata(d.path().join("staging").join(path))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                mode,
+            );
+        }
         let mut b = Candidate::new(&work).unwrap();
         write(&b, b"second");
         assert!(b
