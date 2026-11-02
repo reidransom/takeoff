@@ -105,8 +105,8 @@ public tree. Python 3.11+ standard library is sufficient:
 ```sh
 python3 tools/website_fixture/generate.py --revision A \
   --inventory .scratch/takeoff-test/inventories/A.json
-python3 -m unittest discover -s tools/website_fixture -p 'test_*.py' -v
 cargo build --workspace
+python3 -m unittest discover -s tools/website_fixture -p 'test_*.py' -v
 python3 tools/website_fixture/smoke.py \
   --evidence .scratch/takeoff-test/staging-evidence.json
 ```
@@ -230,6 +230,106 @@ page, reusing renamed duplicate content. Four publications advanced generation
 1 → 2 → 3 → 4; explicit retained-A rollback advanced it to 5 without upload or
 private-service calls. Discovery still ran on each push; verification/readback
 and CDN traffic are recorded separately rather than claimed absent.
+
+#### Negative boundaries and final local acceptance
+
+Run the preflight matrix on **disposable full copies**, never by adding invalid
+files to the ready root:
+
+```sh
+python3 tools/website_fixture/test_preflight.py \
+  --evidence .scratch/takeoff-test/preflight-evidence.json
+cargo test -p deploy-client
+python3 tools/website_fixture/publication.py --dash-root ../dash \
+  --caddy-directory /usr/local/bin \
+  --evidence .scratch/takeoff-test/final-publication-evidence.json \
+  --regressions --negative-regressions
+```
+
+The actual CLI is invoked against an observable loopback network boundary,
+once with Dash routing and once with explicit private `/v0` routing for each
+case: omitted CDN prefix, symlink root, nondirectory root, file symlink,
+directory symlink, FIFO and literal Unix backslash filename. Every invocation
+must exit nonzero before any connection/request, including the oversized
+16,777,217-byte file without its prefix; FIFOs must not hang. The pristine
+template is compared afterward, and every disposable copy is removed.
+The same behavioral matrix is included in the unittest command above.
+
+`--negative-regressions` reuses existing Dash tests, without changing Dash:
+owner/foreign/absent-token and disabled-target checks on session routes;
+finalized-source symlink/byte mutation; reused CDN deletion before commit and
+at admission (prior selection/pointer preserved); multipart byte corruption on
+admitted retry; rollback authorization/target scope and stale generation;
+real CLI publication racing rollback through Caddy; bad single/multipart
+uploads, wrong object size/checksum/metadata/type, and whole-object checksum
+readback. The exact node IDs and executed commands are recorded in evidence.
+The client suite supplies deterministic post-scan source mutation/growth
+checks; do not try to race-edit the website by hand during upload.
+
+The full local runner owns its temporary `deploy.toml`, generated source,
+inert owner token and fresh Dash site/target. Its real client/config sequence
+is equivalent to the following **inside that runner's disposable directory**:
+
+```sh
+# The runner generates A and supplies DASH_API_TOKEN plus this external config:
+# [deploy]
+# url = "<actual ephemeral loopback Dash origin>"
+# site = "<run-owned existing external site>"
+# directory = "<isolated generated source, not this config directory>"
+# cdn_prefixes = ["assets/cdn/"]
+deploy-client push
+deploy-client push                         # unchanged A; zero uploads
+# Generate B in that same source, with inventory outside it:
+deploy-client push --dry-run               # A remains selected
+deploy-client push                         # publish B using fresh discovery
+# Generate rename revision, then:
+deploy-client push
+deploy-client releases                    # inspect retained A ID/current generation
+deploy-client rollback --release "$A_ID" --expected-generation "$GENERATION"
+```
+
+These are explanatory client subcommands, not instructions to invent a live
+target or reuse an expired ephemeral origin. The runnable publication command
+above executes the complete sequence with the actual binary and inspected IDs,
+performs HTTP/checksum assertions, and requires no cloud credentials.
+For a separately authorized manual Dash environment, use the configuration and
+inspection commands in this guide with that environment's supplied URL, site
+and token; keep the config and token outside `takeoff-test/`. A local `/v0`
+service cannot publish, dry-run against Dash, inspect releases or roll back.
+
+Cleanup is automatic for both smoke runners and the preflight matrix, including
+failure paths: terminate owned processes, remove owned temporary storage, and
+drop only the unique run-owned DB. Evidence/inventories intentionally remain at
+the supplied paths, outside the public tree. For the separately started manual
+transfer server, stop it with Ctrl-C before removing **only its fresh roots**;
+never remove an existing user's transfer/CDN store. Restore the committed
+revision-A pages and generated payloads after manual revision experiments:
+
+```sh
+python3 tools/website_fixture/generate.py --revision A \
+  --inventory .scratch/takeoff-test/inventories/A.json
+```
+
+Only small revision-A assets, generator/tests/runners and this usage guide are
+committed. The six generated `.bin` paths are ignored; plans, inventories,
+configs, tokens and evidence are local and must never enter the public tree
+or a commit. Every file in the public source, including hidden files, deploys;
+there is no source ignore-file mechanism.
+
+Final local acceptance observed **6 fixture tests**, **40 client tests**
+(36 library + 4 CLI configuration), the real private staging/HTTP smoke,
+**1 website lifecycle test**, **65 existing publication regressions**, and
+**16 focused negative regressions** passing; focused Ruff passed as well.
+All **14 preflight invocations** exited 1 with zero network connections.
+The final lifecycle reproduced the byte counts and generations above; root
+A was regenerated as 24 files / 50,344,065 bytes. Existing botocore/pytest
+rewrite and multi-threaded-fork deprecation warnings remain visible, not
+suppressed. These results establish local functional behavior, not the
+separate visual/provider/deployed acceptance below.
+
+No browser windows or cloud/public/production requests are part of these
+commands. Visual appearance, real-provider permissions/compatibility, public
+CDN behavior and deployed topology remain separate, unverified acceptance.
 
 
 ## Command options

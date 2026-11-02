@@ -13,6 +13,21 @@ import uuid
 REPO = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
 
+# Reuse the dependency's deterministic faults, not website-specific fault controls.
+NEGATIVE_REGRESSIONS = [
+    "testdb/test_external_sync.py::test_every_session_route_requires_owner_and_enabled_target",
+    "testdb/test_external_sync.py::test_finalized_source_mutation_cannot_cross_admission_boundary",
+    "testdb/test_external_sync.py::test_stale_reuse_rejection_preserves_prior_selection_and_activation",
+    "testdb/test_external_sync.py::test_admitted_retry_rechecks_multipart_bytes_before_activation",
+    "testdb/test_external_sync.py::test_retained_release_rollback_reselection_and_historical_replay",
+    "testdb/test_external_sync.py::test_rollback_and_inspection_authority_and_scope",
+    "testdb/test_external_sync_client.py::test_actual_publication_waits_for_rollback_then_rejects_stale_generation",
+    "testfs/test_sync_spaces_http.py::test_real_single_put_bad_bytes_are_rejected_and_not_committable",
+    "testfs/test_sync_spaces_http.py::test_real_multipart_bad_part_rejected_and_abort_is_idempotent",
+    "testfs/test_sync_spaces_http.py::test_existing_corrupt_or_ambiguous_object_fails_closed",
+    "testfs/test_sync_spaces_http.py::test_whole_sha_readback_rejects_claimed_x_with_valid_y_part_checksums",
+]
+
 
 def worker(dash, temporary):
     sys.path[:0] = [str(dash), str(HERE)]
@@ -37,6 +52,8 @@ def main():
                         help="Prepend the native caddy directory (avoid inactive version-manager shims)")
     parser.add_argument("--regressions", action="store_true",
                         help="Also run existing Dash actual-client/admission/activation/contract regressions")
+    parser.add_argument("--negative-regressions", action="store_true",
+                        help="Also reuse Dash's source/CDN integrity, authorization and stale-generation cases")
     parser.add_argument("--worker", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
     dash = args.dash_root.resolve()
@@ -99,8 +116,13 @@ def main():
                      "testdb/test_external_sync_client.py::test_actual_client_config_and_read_only_dry_run",
                      "testdb/test_external_admission.py", "testdb/test_external_activation.py",
                      "testdb/test_external_release_contract.py"], cwd=dash)
+            if args.negative_regressions:
+                run([str(dash / ".venv/bin/python"), "-B", "-m", "pytest", "-v", "-s",
+                     "-p", "no:cacheprovider", "--basetemp", str(temporary / "n"),
+                     *NEGATIVE_REGRESSIONS], cwd=dash)
             result.update(database=name, commands=commands,
                           existing_regressions=args.regressions,
+                          negative_regressions=NEGATIVE_REGRESSIONS if args.negative_regressions else [],
                           limitations="No browser/visual, cloud/provider or deployed-topology acceptance")
         finally:
             run(["dropdb", "-h", "127.0.0.1", "-U", "dashu", name])
