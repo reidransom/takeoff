@@ -14,7 +14,7 @@ use std::{
     sync::Arc,
 };
 
-fn verify(root: &File, expected: &ReleaseManifest) -> Result<()> {
+pub(crate) fn verify(root: &File, expected: &ReleaseManifest) -> Result<()> {
     let public = storage::open_directory(root, "public").map_err(bad)?;
     let actual = storage::inventory(&public).map_err(bad)?;
     if actual
@@ -45,6 +45,7 @@ pub async fn finalize(
     State(state): State<Arc<plans::State>>,
     Path(id): Path<String>,
 ) -> Result<Json<ReleaseManifest>> {
+    let _collection = state.collection.read().await;
     let plan = state.get(&id).await?;
     // The exclusive guard is the finalizing state. An error drops it back to pending.
     let mut lifecycle = plan.lifecycle.write().await;

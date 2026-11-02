@@ -89,6 +89,7 @@ pub async fn site(
     Path((id, digest)): Path<(String, String)>,
     body: Body,
 ) -> Result<StatusCode> {
+    let _collection = state.collection.read().await;
     let plan = state.get(&id).await?;
     validate_digest(&digest).map_err(bad)?;
     let size = *plan.blobs.get(&digest).ok_or(StatusCode::BAD_REQUEST)?;

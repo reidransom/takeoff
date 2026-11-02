@@ -282,6 +282,59 @@ pub fn inventory(root: &File) -> io::Result<Vec<String>> {
     out.sort();
     Ok(out)
 }
+
+/// Enumerate pinned child directories, rejecting ambiguous candidate evidence.
+pub fn directories(root: &File) -> io::Result<Vec<String>> {
+    let mut out = Vec::new();
+    entries(root, |n| {
+        let _directory = open_at(root, n, libc::O_RDONLY | libc::O_DIRECTORY, 0)?;
+        out.push(n.to_str().map_err(io::Error::other)?.to_owned());
+        Ok(())
+    })?;
+    out.sort();
+    Ok(out)
+}
+
+/// Only the exact two-level SHA-256 namespace is service-owned CAS content.
+/// Unknown names are evidence, not deletion authority; links are never followed.
+pub fn cas_digests(root: &File) -> io::Result<Vec<(String, u64)>> {
+    let mut out = Vec::new();
+    entries(root, |prefix| {
+        let bytes = prefix.to_bytes();
+        if bytes.len() != 2
+            || !bytes
+                .iter()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+        {
+            return Ok(());
+        }
+        let directory = open_at(root, prefix, libc::O_RDONLY | libc::O_DIRECTORY, 0)?;
+        entries(&directory, |leaf| {
+            let digest = leaf.to_str().map_err(io::Error::other)?;
+            if deploy_core::validate_digest(digest).is_err()
+                || !digest.as_bytes().starts_with(bytes)
+            {
+                return Ok(());
+            }
+            let file = read(&directory, digest)?;
+            out.push((digest.to_owned(), file.metadata()?.len()));
+            Ok(())
+        })
+    })?;
+    out.sort();
+    Ok(out)
+}
+
+/// Caller holds the collection write lock and has verified this digest's bytes.
+pub fn remove_blob(root: &File, digest: &str) -> io::Result<()> {
+    let path = blob_path(digest)?;
+    let (dir, leaf) = parent(root, &path, false)?;
+    regular(&dir, &leaf)?;
+    if unsafe { libc::unlinkat(dir.as_raw_fd(), leaf.as_ptr(), 0) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    dir.sync_all()
+}
 /// Private attempt directory. Drop removes only this attempt, never a candidate.
 pub struct Candidate {
     pub root: File,

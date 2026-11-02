@@ -326,6 +326,36 @@ they can outlast application expiry under the operator-managed one-day multipart
 lifecycle policy. Local lifecycle emulation does not establish live Spaces policy
 configuration or its compatibility with other producers.
 
+### Retained releases and private CAS collection
+
+Dash's existing five-minute cleanup also retains the newest **five releases per
+target**, plus older selections, prepared rollback pins, unresolved activation
+candidates/prior roots, and immutable roots referenced by the actual loaded
+Caddy configuration. Unavailable or unrecognized edge state prevents collection.
+Inspect retained IDs before rollback; recorded historical success does not pin
+its old release forever.
+
+Collection holds preparation, ordered site-publication and shared edge locks
+through mark/delete and the CAS snapshot. A durable exact-release deletion
+journal survives interruption; unknown numeric envelopes remain evidence.
+Collected uploads cannot be admitted again, while committed operation outcomes
+remain queryable. Only exact known obsolete candidates/staging/releases are
+removed; shared blobs remain rooted by retained releases and live pending sessions.
+
+Trusted Dash calls `POST /v0/gc` with `{"blobs":["<sha256>", ...]}` and receives
+`{"deleted_blobs":[...]}`. Rust merges those roots with open private plans and
+validated visible candidates, excluding preparation, blob installation and
+finalization while it marks/deletes descriptor-relative owned CAS files and syncs
+their parents. Invalid candidate evidence fails closed; exact-ID cleanup must
+resolve it before collection. After a restart no private capability is recreated.
+Read-only inspection is only a snapshot and creates no GC root.
+
+This endpoint has the same **private, trusted-only** boundary as `/v0/plan`;
+it neither decides publication nor deletes CDN objects. Existing control-body
+limits also bound a GC request: an oversized root snapshot is rejected without
+CAS deletion, not split into independently unsafe partial root sets. The collector
+does not change provider multipart lifecycle or production bucket policy.
+
 ### Dash publication restarts
 
 Dash durably installs its own staged/admitted envelopes before activation.

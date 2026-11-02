@@ -1,3 +1,4 @@
+mod collection;
 mod finalize;
 mod multipart;
 mod plans;
@@ -68,6 +69,7 @@ fn app(state: Arc<plans::State>, max_manifest_bytes: usize) -> Router {
     Router::new()
         .route("/v0/inspect", post(plans::inspect))
         .route("/v0/plan", post(plans::plan_http))
+        .route("/v0/gc", post(collection::collect))
         .route("/v0/plans/{id}", get(plans::status).delete(plans::delete))
         .route("/v0/plans/{id}/blobs/{sha256}", put(uploads::site))
         .route(

@@ -115,6 +115,9 @@ pub struct State {
     pub multipart_root: File,
     pub origin: String,
     pub registry: Mutex<Registry>,
+    /// Lock order: collection -> lifecycle -> multipart/writes. GC takes write
+    /// and never waits for lifecycle; every CAS reference transition takes read.
+    pub collection: RwLock<()>,
     pub writes: Mutex<()>,
     pub resources: Arc<Resources>,
     retained: StdMutex<HashMap<String, Reservation>>,
@@ -132,7 +135,7 @@ pub struct Plan {
     pub singles: HashMap<String, FileEntry>,
     pub multiparts: HashMap<String, Arc<Multipart>>,
     pub blobs: std::collections::BTreeMap<String, u64>,
-    /// Lock order: lifecycle -> multipart gate -> accepted part -> shared writes.
+    /// After collection: lifecycle -> multipart gate -> accepted part -> shared writes.
     /// Writers hold a read guard through installation; finalization holds write.
     pub lifecycle: RwLock<Option<ReleaseManifest>>,
     pub expires: tokio::time::Instant,
@@ -246,6 +249,7 @@ impl State {
             multipart_root,
             origin,
             registry: Mutex::new(Registry::default()),
+            collection: RwLock::new(()),
             writes: Mutex::new(()),
             resources,
             retained: StdMutex::new(retained),
@@ -319,6 +323,7 @@ impl State {
         if let Some(plan) = &plan {
             plan.closed.send_replace(true);
         }
+        let _collection = self.collection.read().await;
         let _cleanup = self.cleanup.lock().await;
         let _lifecycle = match &plan {
             Some(plan) => Some(plan.lifecycle.write().await),
@@ -388,6 +393,7 @@ pub async fn inspect(
     axum::extract::State(state): axum::extract::State<Arc<State>>,
     Json(mut request): Json<PlanRequest>,
 ) -> Result<Json<InspectResponse>> {
+    let _collection = state.collection.read().await;
     request.files = canonical_inventory(&request).map_err(bad)?;
     if request
         .files
@@ -440,6 +446,7 @@ async fn create_plan(
     mut request: PlanRequest,
     expires: tokio::time::Instant,
 ) -> Result<Json<PlanResponse>> {
+    let _collection = state.collection.read().await;
     if tokio::time::Instant::now() >= expires {
         return Err(StatusCode::GONE);
     }
