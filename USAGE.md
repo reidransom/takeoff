@@ -77,7 +77,15 @@ without invoking their mutating `/plan`.
 
 ### Local transfer service
 
-An explicit URL ending in `/v0` selects the private local transfer API instead of Dash. Local pushes do not require `DASH_API_TOKEN` and do not send it, even when it is set:
+An explicit URL ending in `/v0` selects the private local transfer API instead of Dash. Build the Linux binaries and start a loopback-only service in another terminal with fresh, disjoint roots:
+
+```sh
+cargo build --workspace
+./target/debug/deploy-server --listen 127.0.0.1:8788 \
+  --root .scratch/local-transfer --cdn-root .scratch/local-cdn
+```
+
+Run the client from the Takeoff checkout with an existing source directory. Local pushes do not require `DASH_API_TOKEN` and do not send it, even when it is set:
 
 ```sh
 ./target/debug/deploy-client push ./site \
@@ -118,15 +126,19 @@ resolution with push, but need no source directory. They print JSON to stdout.
 IDs and recovery commands go to stderr before commit/rollback effects:
 
 ```sh
-deploy-client releases --url https://dash.example.com --site my-site
-deploy-client status --deployment <deployment-uuid>
-deploy-client commit --deployment <same-deployment-uuid>
-deploy-client rollback --release 123 --expected-generation 7
-deploy-client status --operation <rollback-uuid>
-deploy-client rollback --release 123 --expected-generation 7 --operation-id <same-rollback-uuid>
+./target/debug/deploy-client releases --url https://dash.example.com --site my-site
+./target/debug/deploy-client status --deployment "$DEPLOYMENT_ID"
+./target/debug/deploy-client commit --deployment "$DEPLOYMENT_ID"
+./target/debug/deploy-client rollback --release 123 --expected-generation 7
+./target/debug/deploy-client status --operation "$ROLLBACK_OPERATION_ID"
+./target/debug/deploy-client rollback --release 123 --expected-generation 7 \
+  --operation-id "$ROLLBACK_OPERATION_ID"
 ```
 
 Except for the first example, these examples assume configured URL/site/target.
+Set `DEPLOYMENT_ID` and `ROLLBACK_OPERATION_ID` to the UUIDs emitted by that
+specific operation; release `123` and generation `7` are illustrative values
+to replace with inspected values, not defaults.
 `releases` reports retained IDs, presence/selection flags and the current
 selection/generation snapshot. Rollback requires an explicit retained release
 and the expected generation from inspection. The client generates a UUID unless
@@ -273,8 +285,10 @@ Dash staging is masked, preserving unrelated restricted-rsync ACLs without
 exposing private email bodies; those bodies never enter sealed public roots.
 Rust has no admitted-release, target-pointer or Caddy-admin mount.
 
-See Dash's existing `docs/storage-ownership.md` and `docs/external-releases.md`
+See Dash's existing [storage ownership guide](../dash/docs/storage-ownership.md)
+and [external release operations](../dash/docs/external-releases.md)
 for initialization, static artifact/image commands and stopped-writer migration.
+These sibling-checkout links assume Dash is checked out at `../dash`.
 The durable local Docker/CLI acceptance is
 `testdb/test_external_sync_topology.py`; it uses only explicit local images,
 disposable mounts/database, normal Unix/loopback endpoint configuration and the
@@ -446,6 +460,41 @@ Dash's read-only planning uses `POST /v0/inspect` internally with the same site/
 in the current process, `410` when still registered but closed/expired, otherwise
 `404`. Candidate files are never treated as authority to recreate a lost plan,
 token, accepted part, or completed operation.
+
+## Reproduce local acceptance without cloud access
+
+From the Takeoff checkout, after implementation is complete:
+
+```sh
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo build --workspace
+./target/debug/deploy-client --help
+./target/debug/deploy-client push --help
+./target/debug/deploy-client releases --help
+./target/debug/deploy-client status --help
+./target/debug/deploy-client commit --help
+./target/debug/deploy-client rollback --help
+./target/debug/deploy-server --help
+```
+
+Use the [Dash local acceptance recipe](../dash/docs/external-releases.md#final-reproducible-local-acceptance)
+for the explicit unit/filesystem/database suites and the durable real-process
+publish → unchanged repeat → rollback → restart/recovery smoke. It provisions
+only an owned `dashdb_test_*` database and uses existing fixtures, actual binaries,
+loopback services and explicit inert storage credentials. Linux x86-64, GDB with
+Python support and local PostgreSQL/Caddy are required for the crash matrix.
+The separate topology case additionally requires preexisting local Docker images;
+it never pulls them. No temporary verification script, production hostname,
+public debug endpoint, runtime gate or cloud credential is required.
+
+The [phase-1 evidence](.scratch/takeoff-phase-1/tasks.md#task-12-observed-implementation-and-evidence--2026-11-01)
+records exact commands/results, fixture sizes and categorized requests, crash
+outcomes and permissions. Local fault tests observe process restart and honest
+sync ordering, not a physical power cut, a cross-system atomic transaction, or
+real Spaces/public-CDN/deployed-topology acceptance. The
+[remaining rollout gates](.scratch/takeoff-phase-1/plan.md#remaining-rollout-gates)
+stay open; phase 2 is separate.
 
 ## Help
 
