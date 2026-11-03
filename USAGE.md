@@ -301,6 +301,7 @@ inspection commands in this guide with that environment's supplied URL, site
 and token; keep the config and token outside `takeoff-test/`. A local `/v0`
 service cannot publish, dry-run against Dash, inspect releases or roll back.
 
+
 Cleanup is automatic for both smoke runners and the preflight matrix, including
 failure paths: terminate owned processes, remove owned temporary storage, and
 drop only the unique run-owned DB. Evidence/inventories intentionally remain at
@@ -334,6 +335,93 @@ separate visual/provider/deployed acceptance below.
 No browser windows or cloud/public/production requests are part of these
 commands. Visual appearance, real-provider permissions/compatibility, public
 CDN behavior and deployed topology remain separate, unverified acceptance.
+
+### Attached native development publication
+
+`dev_instance.py` attaches to an **already-running** authorized native Dash
+Overmind instance. It never starts/stops services, creates/drops a database,
+imports destructive test fixtures, purges provider objects, or changes the
+committed website tree. First provision the private fixture using Dash's
+`scripts/setup_takeoff_e2e.py` and its documented descriptor/inspector contract.
+Use that fixture's exact Dash root origin (not `/v0`), checkout and current
+`takeoff` executable:
+
+```sh
+/home/reid/src/dash/.venv/bin/python tools/website_fixture/dev_instance.py \
+  --dash-root /home/reid/src/dash \
+  --dash-origin https://r2ware.127.0.0.1.nip.io:8444 \
+  --descriptor /home/reid/src/dash/scratch/takeoff/e2e/fixture.json \
+  --client /home/reid/src/takeoff/target/debug/takeoff \
+  --run-dir /home/reid/src/takeoff/.scratch/attached-dev/run-unique \
+  --evidence /home/reid/src/takeoff/.scratch/attached-dev/evidence-unique.json
+```
+
+Both output paths must be fresh and absolute; choose a new pair for each run.
+Python requires `requests` (the Dash virtualenv already supplies it). The
+descriptor and token file must be owned mode `0600`, without symlinked path
+components. The token is read privately from the descriptor's token file or
+`DASH_API_TOKEN`, passed only in the CLI environment, and never placed in public
+source/config/evidence. Requests use the system CA bundle with normal hostname
+verification; the current CLI uses Rustls native system roots (including the
+installed local development CA). There is no TLS bypass. Inspector and readiness
+checks run through `overmind run` from the explicit Dash checkout.
+
+The scenario is A → repeat A → dry-run B → B → same-content rename → retained-A
+rollback. Each successful push must say `published`. The runner obtains current
+generations, admitted release/deployment IDs, canonical source associations and
+missing-work plans from the versioned, fixture-scoped read-only inspector.
+It compares exact manifests, sealed-envelope snapshots and full public
+site/CDN lengths, SHA-256 and MIME, including encoded/nested/empty/boundary files,
+aliases, removed-path 404s and public/internal `release.json` separation.
+Before rollback it fsyncs the generation-bound operation UUID into evidence.
+Only the existing CLI implements bounded ambiguous-outcome recovery; the runner
+does not retry pushes or invent another retry policy.
+
+Warm shared CAS/provider reruns are supported without deleting content.
+Repeat A must plan zero site/CDN payload and the CLI must complete with zero
+blob/part uploads; B and rename may upload only genuinely missing content.
+Evidence labels stored-plan byte sums **planned, not measured wire bytes**,
+correlates CLI completion counts, and separates this run's single/multipart
+coverage from earlier committed plans for the same owned fixture. A cold run
+must establish single PUT and the 16 MiB + 1-byte two-part upload; a fully warm
+run does not force artificial uploads. The existing isolated accounting suites
+remain the proof of internal wire/request invariants, not this attached run.
+
+The fixture target is single-writer during a run. Before/after generation,
+deployment and immutable-history observations fail on a competing selection;
+HTTP readback is bracketed by matching inspections. This detects races, not a
+global lock or an atomic multi-request HTTP snapshot. JSON retains scrubbed
+commands, inventories, inspections, per-path status/digest/MIME observations and
+the failed phase if a prerequisite or operation fails. It contains no signed
+upload URLs/headers or provider credentials. Keep failure evidence and the shared
+runtime intact; an ambiguous outcome is not proof of failure. Use the recorded
+deployment/rollback ID with `status`/same-identity recovery before more mutations.
+
+On a failed upload, the runner takes a final read-only fixture inspection and,
+when exactly one new deployment is correlated, diagnoses only its canonical
+owned keys with authenticated checksum-enabled HEAD/GET and public CDN GET.
+These diagnostics never retry uploads, complete/abort multipart work, activate a
+release, or accept metadata-only integrity. An SDK that recognizes checksum
+parameters does not prove that the provider stores/returns native checksums.
+
+The first authorized native attempt reached real Spaces single PUT and
+16 MiB + 1-byte multipart bytes, but **full native acceptance is blocked**:
+the configured Spaces endpoint returned existing objects without native
+`ChecksumSHA256` on authenticated `ChecksumMode=ENABLED` HEAD **and GET**.
+Three completed objects had exact full SHA-256/length and MIME through both
+authenticated GET and canonical CDN GET; the fourth key was absent when the
+client stopped. Dash correctly rejected multipart completion with HTTP 502
+under its existing `storage_checksum_unsupported` requirement. No release was
+selected and the owned deployment remains unresolved. Correct metadata and
+public bytes are diagnostic evidence, not a checksum-verification substitute
+or a passing publication lifecycle. The prerequisite is a supported provider
+native-checksum response for these checksum-bound objects; no bucket-policy,
+backend, namespace or integrity-policy change is performed by this runner.
+Spaces' [documented API headers](https://docs.digitalocean.com/reference/api/spaces/#headobject)
+advertise `x-amz-checksum-mode`; that documentation does not override the
+observed missing native checksum. Restore the prerequisite and inspect the
+recorded deployment before selecting fresh run/evidence paths.
+
 
 
 ## Command options

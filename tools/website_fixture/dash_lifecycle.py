@@ -4,9 +4,6 @@ import json
 import os
 from pathlib import Path
 import subprocess
-from urllib.parse import quote
-
-import requests
 
 from app import caddy
 from app.api.models import ApiToken
@@ -20,6 +17,7 @@ from testdb.sync_http import sync_runtime
 from testdb.test_external_sync_client import dash_http, local_edge
 from testfs.sync_s3_fixture import request_trace
 from generate import CDN_PREFIX, generate
+from assertions import check_http
 
 
 def tree(root):
@@ -38,48 +36,6 @@ def selected(site):
     target = ExternalTarget.get(site=site, name="live")
     return {"release_id": target.selected_release_id, "generation": target.generation,
             "activation": target.last_activation_request}
-
-
-def check_http(edge, expected, assets):
-    origin, headers = edge
-    checked = []
-    for path, entry in expected.items():
-        response = requests.get(origin + quote(path), headers=headers, timeout=15)
-        if entry["route"] == "cdn":
-            assert response.status_code == 404, path
-            continue
-        assert response.status_code == 200, (path, response.status_code)
-        assert len(response.content) == entry["size"], path
-        assert hashlib.sha256(response.content).hexdigest() == entry["sha256"], path
-        mime = response.headers.get("Content-Type", "")
-        expected_mime = {".html": "text/html", ".css": "text/css", ".js": "javascript",
-                         ".svg": "image/svg+xml", ".json": "application/json"}.get(Path(path).suffix)
-        if expected_mime:
-            assert expected_mime in mime, (path, mime)
-        checked.append({"path": path, "bytes": len(response.content), "content_type": mime})
-    root = requests.get(origin, headers=headers, timeout=15)
-    assert root.status_code == 200
-    assert hashlib.sha256(root.content).hexdigest() == expected["index.html"]["sha256"]
-    for path in ("obsolete.html", "new.html", "assets/site/duplicate-b.txt", "assets/site/duplicate-renamed.txt"):
-        if path not in expected:
-            assert requests.get(origin + path, headers=headers, timeout=5).status_code == 404
-    for path in ("public/index.html", "deploy.toml", "_emails/secret.txt", "staging/release.json"):
-        assert requests.get(origin + path, headers=headers, timeout=5).status_code == 404
-    assert json.loads(requests.get(origin + "release.json", headers=headers, timeout=5).content) == {
-        "kind": "ordinary-public-content", "name": "Takeoff fixture"}
-    assert {asset["path"] for asset in assets} == {p for p, v in expected.items() if v["route"] == "cdn"}
-    by_path = {asset["path"]: asset for asset in assets}
-    assert by_path["assets/cdn/small.bin"]["key"] == by_path["assets/cdn/aliases/small.bin"]["key"]
-    assert by_path["assets/cdn/small.bin"]["key"] != by_path["assets/cdn/renamed-small.bin"]["key"]
-    assert len({asset["key"] for asset in assets}) == 4
-    for asset in assets:
-        # The returned URL is authoritative; never reconstruct an environment/key URL.
-        response = requests.get(asset["url"], timeout=15)
-        assert response.status_code == 200
-        entry = expected[asset["path"]]
-        assert len(response.content) == entry["size"]
-        assert hashlib.sha256(response.content).hexdigest() == entry["sha256"]
-    return checked
 
 
 def test_website_publication_lifecycle(committed_database, user, monkeypatch, tmp_path):
