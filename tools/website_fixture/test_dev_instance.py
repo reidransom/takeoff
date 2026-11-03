@@ -1,10 +1,11 @@
 """Focused, cloud-free checks for the attached runner's evidence contracts."""
 import copy
+import json
 from pathlib import Path
 import tempfile
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from assertions import check_http
 from dev_instance import AttachedRun, assert_history, assert_publication, private_text, public_inventory, scrub
@@ -115,6 +116,47 @@ class AttachedContracts(unittest.TestCase):
             self.assertEqual(argv[:4], ["overmind", "run", "python", "-c"])
             self.assertIn("provider_observations", argv[4])
             self.assertNotIn("push", argv[4])
+
+    def test_preflight_checks_authority_without_generating_or_publishing(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            client = root / "takeoff"
+            client.write_text("current executable")
+            client.chmod(0o700)
+            token = root / "token"
+            token.write_text("private-token")
+            token.chmod(0o600)
+            descriptor_path = root / "fixture.json"
+            origin = "https://dash.invalid"
+            inspector = [str(root / ".venv/bin/python"), str(root / "scripts/setup_takeoff_e2e.py"),
+                         "inspect", "--instance", "owned", "--database", "dashdb_owned",
+                         "--descriptor", str(descriptor_path)]
+            descriptor_path.write_text(json.dumps({
+                "schema": "dash.takeoff-e2e.fixture", "schema_version": 1,
+                "identity": {"dash_root": str(root), "dash_origin": origin,
+                             "instance": "owned", "database": {"name": "dashdb_owned"}},
+                "dash_origin": origin, "site_origin": "https://owned.invalid",
+                "storage_environment": "dev", "target": "live", "site": "owned",
+                "site_id": 1, "owner_id": 2, "target_id": 3, "token_file": str(token),
+                "provider": {"prefix": "owned/dev/assets-rev/", "cdn_origin": "https://cdn.r2ware.dev",
+                             "bucket": "r2ware-public-html"},
+                "inspector": {"argv": inspector},
+            }))
+            descriptor_path.chmod(0o600)
+            run = AttachedRun(SimpleNamespace(dash_root=root, dash_origin=origin, client=client,
+                                             descriptor=descriptor_path, preflight_only=True))
+            run.save = Mock()
+            run.command = Mock(return_value='{"runtime": {}, "provider": {}}')
+            run.inspect = Mock(return_value={"selection": {"release_id": None, "generation": 0}})
+            run.cli = Mock(return_value='{"release_id": null, "generation": 0}')
+            with patch("dev_instance.generate", side_effect=AssertionError("must not generate")):
+                run.execute()
+            run.cli.assert_called_once_with("releases")
+            run.inspect.assert_called_once_with()
+            run.command.assert_called_once()
+            self.assertFalse((root / "source").exists())
+            self.assertFalse(run.evidence["publication_attempted"])
+            self.assertEqual(run.evidence["status"], "preflight-passed")
 
     def test_shared_http_checks_aliases_mime_privacy_and_digest(self):
         descriptor, expected, _, after = self.observation()

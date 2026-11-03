@@ -343,6 +343,31 @@ Overmind instance. It never starts/stops services, creates/drops a database,
 imports destructive test fixtures, purges provider objects, or changes the
 committed website tree. First provision the private fixture using Dash's
 `scripts/setup_takeoff_e2e.py` and its documented descriptor/inspector contract.
+From Takeoff run `cargo build --workspace`; from Dash start `just serve`, then
+explicitly provision using `overmind run uv run -- python scripts/setup_takeoff_e2e.py
+setup --instance dash --database dashdb` (with the system CA bundle in
+`REQUESTS_CA_BUNDLE`/`AWS_CA_BUNDLE`). Use the actual instance/database when
+different; never run setup against a persistent test/production database.
+The Dash entrypoint is:
+
+```sh
+cd /home/reid/src/dash
+descriptor=/home/reid/src/dash/scratch/takeoff/e2e/fixture.json
+just takeoff-e2e "$descriptor" --help
+just takeoff-e2e "$descriptor" --preflight-only
+# Only after provider-native checksum support below is established:
+just takeoff-e2e "$descriptor"
+just takeoff-e2e "$descriptor"  # second complete run, safely reusing warm content
+```
+
+The recipe consumes the explicit descriptor and creates fresh private
+`scratch/takeoff/e2e/run-*/{work,evidence.json}` paths for every invocation.
+It never implicitly sets up resources, migrates/resets a DB or publishes during
+ordinary `just serve`. Read-only `--preflight-only` checks readiness and
+authenticated selection; it does not prove provider checksum/write support
+or create a deployment. `TAKEOFF_CLIENT_BINARY` overrides its default sibling
+`target/debug/takeoff` with an absolute current executable.
+
 Use that fixture's exact Dash root origin (not `/v0`), checkout and current
 `takeoff` executable:
 
@@ -412,7 +437,8 @@ Three completed objects had exact full SHA-256/length and MIME through both
 authenticated GET and canonical CDN GET; the fourth key was absent when the
 client stopped. Dash correctly rejected multipart completion with HTTP 502
 under its existing `storage_checksum_unsupported` requirement. No release was
-selected and the owned deployment remains unresolved. Correct metadata and
+selected; the deployment was still planned at failure (restart status below).
+Correct metadata and
 public bytes are diagnostic evidence, not a checksum-verification substitute
 or a passing publication lifecycle. The prerequisite is a supported provider
 native-checksum response for these checksum-bound objects; no bucket-policy,
@@ -421,6 +447,67 @@ Spaces' [documented API headers](https://docs.digitalocean.com/reference/api/spa
 advertise `x-amz-checksum-mode`; that documentation does not override the
 observed missing native checksum. Restore the prerequisite and inspect the
 recorded deployment before selecting fresh run/evidence paths.
+
+The recorded failed deployment is `dfc4ca82-7440-4d68-bc81-e35b21c51b42`;
+Task04's scrubbed native/summary/provider-diagnostic/provider-readback evidence
+is under `.scratch/attached-dev/`. Repeat A, dry-run B, B, rename, rollback,
+publication acknowledgement and the second full native run are still blocked,
+not passes inferred from local regressions. The exact provider prerequisite is
+native `ChecksumSHA256`/`x-amz-checksum-sha256` for checksum-enabled authenticated
+HEAD on the configured checksum-bound objects, plus multipart whole-file GET
+verification. Provider/user action is required; do not upload again merely to
+reconfirm the known failure.
+
+For recovery, read the descriptor-scoped inspector first, then use `takeoff
+status --deployment <recorded-id>` with that site's exact origin/target and
+private `DASH_API_TOKEN`. A lost commit response must be recovered with the same
+deployment ID; rollback uses `status --operation <recorded-uuid>` and the same
+release/expected-generation/operation identity, not a newly invented UUID.
+Only attempt commit when its prerequisites and persisted state permit it.
+The exact local commands are in [Dash's recovery runbook](../dash/docs/external-releases.md#attached-native-acceptance-and-recovery).
+
+`just down` / `just serve` stops/restarts the authorized Overmind group without
+deleting `scratch/takeoff/{transfer,cdn,e2e}` or admitted site state. Private
+receiver plans are process-local: status can persist `transfer_lost` (HTTP 409)
+after restart, even though verified CAS bytes survive. This is not resumable
+upload-session recovery. Inspect the old session, preserve cloud/failure evidence,
+resolve native-checksum support, and only then create a fresh deployment that
+can reuse durable content. Never reset the persistent DB or purge the provider
+prefix to make a cold run pass.
+
+Task05 exercised this real native lifecycle without another push: all 18 CAS
+files and the three private ownership/descriptor/token files survived with
+identical bytes/modes/inodes. The recorded deployment then became
+`transfer_lost` on client status, still generation 0/no selected release.
+Native Caddy startup was corrected to use its configuration directory so exact
+loaded-vs-API-adapted equality holds immediately, before any reload. Receiver
+inspect and trusted Dash HTTPS both returned 200; the final five-process
+`DashNativeTask05Final` group remains running and system Caddy was untouched.
+
+Cloud-free publication/regression remains a separate exact command from Takeoff:
+
+```sh
+python3 tools/website_fixture/publication.py --dash-root /home/reid/src/dash \
+  --evidence .scratch/dash-dev-takeoffd/task05-publication.json \
+  --regressions --negative-regressions
+```
+
+It creates/migrates/drops its own unique disposable DB and explicitly selects
+current native binaries. It cannot establish Spaces signatures/checksums, public
+CDN publication or deployed topology. Container entrypoint/artifact names are
+outside this native migration; Cargo package names remain unchanged.
+
+Task05 closure passed 96 Rust tests plus strict Clippy/workspace build, 9
+attached-runner + 5 generator tests, 1 cloud-free website lifecycle + 65 existing
+publication regressions + 16 negatives, and 178 scoped Dash native/Unix/Caddy/
+bootstrap/restart cases. The exposed startup fix added 1 passing real-Caddy
+regression. Both uniquely owned regression DBs were migrated/dropped; the
+persistent DB was not migrated/reset. Exact commands/results and recipe/native
+observations are retained in
+`.scratch/dash-dev-takeoffd/task05-{summary,scoped,recipe,native,publication}.json`.
+This is implemented regression/documentation closure, not full native
+provider-backed acceptance.
+
 
 
 
@@ -798,13 +885,13 @@ From the Takeoff checkout, after implementation is complete:
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo build --workspace
-./target/debug/deploy-client --help
-./target/debug/deploy-client push --help
-./target/debug/deploy-client releases --help
-./target/debug/deploy-client status --help
-./target/debug/deploy-client commit --help
-./target/debug/deploy-client rollback --help
-./target/debug/deploy-server --help
+./target/debug/takeoff --help
+./target/debug/takeoff push --help
+./target/debug/takeoff releases --help
+./target/debug/takeoff status --help
+./target/debug/takeoff commit --help
+./target/debug/takeoff rollback --help
+./target/debug/takeoffd --help
 ```
 
 Use the [Dash local acceptance recipe](../dash/docs/external-releases.md#final-reproducible-local-acceptance)
@@ -828,6 +915,6 @@ stay open; phase 2 is separate.
 ## Help
 
 ```sh
-./target/debug/deploy-client --help
-./target/debug/deploy-client push --help
+./target/debug/takeoff --help
+./target/debug/takeoff push --help
 ```

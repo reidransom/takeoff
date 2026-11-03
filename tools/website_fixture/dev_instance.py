@@ -345,6 +345,12 @@ class AttachedRun:
         current = self.inspect()
         listing = json.loads(self.cli("releases"))
         require(all(listing[k] == current["selection"][k] for k in ("release_id", "generation")), "authenticated release selection mismatch")
+        if args.preflight_only:
+            self.evidence.update(status="preflight-passed", phase="preflight",
+                                 selection=current["selection"], publication_attempted=False,
+                                 limitations="Read-only readiness only; provider checksum/write compatibility and native lifecycle remain unproven")
+            self.save()
+            return
         known_site, known_cdn = set(), set()
         initial_a = None
         dry_comparison = None
@@ -434,6 +440,8 @@ def main():
     parser.add_argument("--client", required=True, type=Path, help="absolute current takeoff executable")
     parser.add_argument("--run-dir", required=True, type=Path, help="fresh absolute private run directory; never reused")
     parser.add_argument("--evidence", required=True, type=Path, help="new absolute JSON path outside generated source")
+    parser.add_argument("--preflight-only", action="store_true",
+                        help="check descriptor, runtime/provider readiness and authenticated selection without generating or publishing")
     args = parser.parse_args()
     try:
         require(args.run_dir.is_absolute() and args.evidence.is_absolute(), "run/evidence paths must be absolute")
@@ -443,7 +451,7 @@ def main():
         source = args.run_dir / "source"
         require(args.evidence != source and source not in args.evidence.parents, "evidence must be outside public source")
         repo = Path(__file__).resolve().parents[2]
-        require(args.run_dir != repo and not (repo / "takeoff-test" in args.run_dir.parents), "never mutate committed fixture tree")
+        require(args.run_dir != repo and repo / "takeoff-test" not in args.run_dir.parents, "never mutate committed fixture tree")
         args.run_dir.mkdir(parents=True, mode=0o700)
         args.evidence.parent.mkdir(parents=True, exist_ok=True)
         os.umask(0o077)
@@ -461,7 +469,7 @@ def main():
             return 1
     except (OSError, ValueError) as error:
         parser.exit(1, f"attached-dev: {error}\n")
-    print(f"attached-dev passed: {args.evidence}")
+    print(f"attached-dev {run.evidence['status']}: {args.evidence}")
     return 0
 
 
