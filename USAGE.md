@@ -208,15 +208,17 @@ private Rust, PostgreSQL, loopback S3 and native Caddy, and checks initial A,
 unchanged A, read-only dry-run B, B, rename, and explicit retained-A rollback
 using the inspected current generation. It compares exact staged/sealed
 inventories and bytes, every ordinary HTTP path plus `/`, encoded/nested/empty
-and boundary downloads, MIME types, authoritative CDN URLs/checksums, alias
-associations, absent CDN source paths, immutable historical envelopes, and
-selection/pointer/generation. Private metadata is checked separately from
-ordinary public `release.json`.
+and boundary downloads, MIME types, authoritative CDN URLs and diagnostic
+SHA-256 readbacks, alias associations, absent CDN source paths, immutable
+historical envelopes, and selection/pointer/generation. Private metadata is
+checked separately from ordinary public `release.json`.
 
 Evidence categorizes discovery LIST/targeted HEAD separately from upload
-PUT/parts, SDK retries, verification/readback and CDN probes, with exact
-site/CDN upload bytes. Repeat and rollback reuse content without upload;
-renaming reuses the duplicate's CAS blob but updates `downloads.html`.
+PUT/parts, SDK retries, verification HEAD and diagnostic CDN probes, with exact
+site/CDN upload bytes. Normal server publication/reuse must issue zero
+whole-object verification GETs; full public readbacks belong to this explicit
+E2E runner. Repeat and rollback reuse content without upload; renaming reuses
+the duplicate's CAS blob but updates `downloads.html`.
 Multipart changes send complete parts, not binary deltas. `--regressions`
 also runs Dash's existing actual-client repeat/configuration-dry-run tests and
 admission, activation and release-contract modules; omit it for the focused
@@ -232,8 +234,10 @@ B uploaded four site blobs / 4,839 bytes and 16,779,265 CDN bytes (two single
 PUTs, two whole multipart parts). Rename uploaded only the 2,818-byte download
 page, reusing renamed duplicate content. Four publications advanced generation
 1 → 2 → 3 → 4; explicit retained-A rollback advanced it to 5 without upload or
-private-service calls. Discovery still ran on each push; verification/readback
-and CDN traffic are recorded separately rather than claimed absent.
+private-service calls. Discovery still ran on each push; the historical
+verification/readback and CDN traffic are recorded separately. The current
+runner additionally asserts zero server-side whole-object verification GETs
+while preserving the explicit public CDN diagnostic readbacks.
 
 #### Negative boundaries and final local acceptance
 
@@ -262,11 +266,12 @@ The same behavioral matrix is included in the unittest command above.
 `--negative-regressions` reuses existing Dash tests, without changing Dash:
 owner/foreign/absent-token and disabled-target checks on session routes;
 finalized-source symlink/byte mutation; reused CDN deletion before commit and
-at admission (prior selection/pointer preserved); multipart byte corruption on
-admitted retry; rollback authorization/target scope and stale generation;
+at admission (prior selection/pointer preserved); multipart metadata identity
+checks on admitted retry; rollback authorization/target scope and stale generation;
 real CLI publication racing rollback through Caddy; bad single/multipart
-uploads, wrong object size/checksum/metadata/type, and whole-object checksum
-readback. The exact node IDs and executed commands are recorded in evidence.
+upload checksum rejection, wrong object size/metadata/type, and metadata-only
+publication/reuse without native checksum responses or body verification.
+The exact node IDs and executed commands are recorded in evidence.
 The client suite supplies deterministic post-scan source mutation/growth
 checks; do not try to race-edit the website by hand during upload.
 
@@ -295,7 +300,7 @@ takeoff rollback --release "$A_ID" --expected-generation "$GENERATION"
 These are explanatory client subcommands, not instructions to invent a live
 target or reuse an expired ephemeral origin. The runnable publication command
 above executes the complete sequence with the actual binary and inspected IDs,
-performs HTTP/checksum assertions, and requires no cloud credentials.
+performs diagnostic HTTP/full-body checksum assertions, and requires no cloud credentials.
 For a separately authorized manual Dash environment, use the configuration and
 inspection commands in this guide with that environment's supplied URL, site
 and token; keep the config and token outside `takeoff-test/`. A local `/v0`
@@ -355,7 +360,6 @@ cd /home/reid/src/dash
 descriptor=/home/reid/src/dash/scratch/takeoff/e2e/fixture.json
 just takeoff-e2e "$descriptor" --help
 just takeoff-e2e "$descriptor" --preflight-only
-# Only after provider-native checksum support below is established:
 just takeoff-e2e "$descriptor"
 just takeoff-e2e "$descriptor"  # second complete run, safely reusing warm content
 ```
@@ -364,7 +368,7 @@ The recipe consumes the explicit descriptor and creates fresh private
 `scratch/takeoff/e2e/run-*/{work,evidence.json}` paths for every invocation.
 It never implicitly sets up resources, migrates/resets a DB or publishes during
 ordinary `just serve`. Read-only `--preflight-only` checks readiness and
-authenticated selection; it does not prove provider checksum/write support
+authenticated selection; it does not prove provider upload compatibility
 or create a deployment. `TAKEOFF_CLIENT_BINARY` overrides its default sibling
 `target/debug/takeoff` with an absolute current executable.
 
@@ -395,9 +399,14 @@ The scenario is A → repeat A → dry-run B → B → same-content rename → r
 rollback. Each successful push must say `published`. The runner obtains current
 generations, admitted release/deployment IDs, canonical source associations and
 missing-work plans from the versioned, fixture-scoped read-only inspector.
-It compares exact manifests, sealed-envelope snapshots and full public
-site/CDN lengths, SHA-256 and MIME, including encoded/nested/empty/boundary files,
-aliases, removed-path 404s and public/internal `release.json` separation.
+The manifest's `upload_id` is the client candidate identity, matched to the sealed
+release's `candidate_id`; inspector deployment/release `upload_id` fields
+identify the server upload row and are correlated separately.
+It compares exact manifests and sealed-envelope snapshots. Explicit diagnostic
+E2E readbacks check full public site/CDN lengths, SHA-256 and MIME, including
+encoded/nested/empty/boundary files, aliases, removed-path 404s and
+public/internal `release.json` separation. These body reads are runner checks,
+not a normal server publication/reuse requirement.
 Before rollback it fsyncs the generation-bound operation UUID into evidence.
 Only the existing CLI implements bounded ambiguous-outcome recovery; the runner
 does not retry pushes or invent another retry policy.
@@ -425,38 +434,41 @@ deployment/rollback ID with `status`/same-identity recovery before more mutation
 On a failed upload, the runner takes a final read-only fixture inspection and,
 when exactly one new deployment is correlated, diagnoses only its canonical
 owned keys with authenticated checksum-enabled HEAD/GET and public CDN GET.
-These diagnostics never retry uploads, complete/abort multipart work, activate a
-release, or accept metadata-only integrity. An SDK that recognizes checksum
-parameters does not prove that the provider stores/returns native checksums.
+These diagnostics never retry uploads, complete/abort multipart work, or activate
+a release. They record native checksum responses when present and independently
+hash bodies for diagnostic E2E evidence; missing native checksum headers do not
+establish a publication blocker.
+
+Normal Dash completion, admission and reuse treat SHA-256 as content identity
+for deduplication, comparing provider size, MIME and SHA-256 metadata against the
+authorized producer's content-addressed inventory. They do not require a
+provider-native checksum HEAD response or a whole-object verification GET.
+Rollback retains its existing public CDN HEAD availability probes: retained
+manifests have asset URLs, not provider size/SHA-256 metadata, so rollback adds
+no metadata comparisons or schema. Existing upload checksum headers/protocol
+remain in use where supported; this does not change the bucket policy, provider
+backend or namespace. Full-body digest checks remain confined to explicitly
+invoked diagnostics and E2E readbacks.
 
 The first authorized native attempt reached real Spaces single PUT and
-16 MiB + 1-byte multipart bytes, but **full native acceptance is blocked**:
-the configured Spaces endpoint returned existing objects without native
-`ChecksumSHA256` on authenticated `ChecksumMode=ENABLED` HEAD **and GET**.
-Three completed objects had exact full SHA-256/length and MIME through both
-authenticated GET and canonical CDN GET; the fourth key was absent when the
-client stopped. Dash correctly rejected multipart completion with HTTP 502
-under its existing `storage_checksum_unsupported` requirement. No release was
-selected; the deployment was still planned at failure (restart status below).
-Correct metadata and
-public bytes are diagnostic evidence, not a checksum-verification substitute
-or a passing publication lifecycle. The prerequisite is a supported provider
-native-checksum response for these checksum-bound objects; no bucket-policy,
-backend, namespace or integrity-policy change is performed by this runner.
-Spaces' [documented API headers](https://docs.digitalocean.com/reference/api/spaces/#headobject)
-advertise `x-amz-checksum-mode`; that documentation does not override the
-observed missing native checksum. Restore the prerequisite and inspect the
-recorded deployment before selecting fresh run/evidence paths.
+16 MiB + 1-byte multipart bytes, then failed under the former
+`storage_checksum_unsupported` requirement: the endpoint omitted native
+`ChecksumSHA256` on authenticated checksum-enabled HEAD and GET. Three completed
+objects had exact full SHA-256/length and MIME through authenticated GET and
+canonical CDN GET; the fourth key was absent when the client stopped. This
+historical failure is not a current provider prerequisite under the metadata
+identity contract, nor is it a passing native publication lifecycle.
 
 The recorded failed deployment is `dfc4ca82-7440-4d68-bc81-e35b21c51b42`;
 Task04's scrubbed native/summary/provider-diagnostic/provider-readback evidence
-is under `.scratch/attached-dev/`. Repeat A, dry-run B, B, rename, rollback,
-publication acknowledgement and the second full native run are still blocked,
-not passes inferred from local regressions. The exact provider prerequisite is
-native `ChecksumSHA256`/`x-amz-checksum-sha256` for checksum-enabled authenticated
-HEAD on the configured checksum-bound objects, plus multipart whole-file GET
-verification. Provider/user action is required; do not upload again merely to
-reconfirm the known failure.
+is under `.scratch/attached-dev/`. Under the current metadata-identity contract,
+two actual Spaces-backed native runs passed A, repeat A, dry-run B, B, rename
+and retained-A rollback, including exact site/CDN consumer readbacks. The first
+completed run advanced generations 2–6; the second warm run advanced 7–11 and
+planned zero site/CDN uploads for every push. Evidence:
+`.scratch/attached-dev/evidence-metadata-native-{02,03}.json`.
+The cloud-free lifecycle plus 65 regressions and 30 negative cases also passed,
+with zero normal whole-object verification GETs.
 
 For recovery, read the descriptor-scoped inspector first, then use `takeoff
 status --deployment <recorded-id>` with that site's exact origin/target and
@@ -470,9 +482,9 @@ The exact local commands are in [Dash's recovery runbook](../dash/docs/external-
 deleting `scratch/takeoff/{transfer,cdn,e2e}` or admitted site state. Private
 receiver plans are process-local: status can persist `transfer_lost` (HTTP 409)
 after restart, even though verified CAS bytes survive. This is not resumable
-upload-session recovery. Inspect the old session, preserve cloud/failure evidence,
-resolve native-checksum support, and only then create a fresh deployment that
-can reuse durable content. Never reset the persistent DB or purge the provider
+upload-session recovery. Inspect the old session and preserve cloud/failure
+evidence before creating a fresh deployment that can reuse durable content.
+Never reset the persistent DB or purge the provider
 prefix to make a cold run pass.
 
 Task05 exercised this real native lifecycle without another push: all 18 CAS
@@ -493,7 +505,7 @@ python3 tools/website_fixture/publication.py --dash-root /home/reid/src/dash \
 ```
 
 It creates/migrates/drops its own unique disposable DB and explicitly selects
-current native binaries. It cannot establish Spaces signatures/checksums, public
+current native binaries. It cannot establish real Spaces upload compatibility, public
 CDN publication or deployed topology. Container entrypoint/artifact names are
 outside this native migration; Cargo package names remain unchanged.
 
@@ -589,7 +601,7 @@ the site is unchanged. No token, capability or recovery record is written to dis
 - CDN assets up to 16 MiB use a single upload. Larger assets use 16 MiB multipart parts, with a smaller final part when needed. Transient failed parts can be retried without resending accepted parts.
 - The streaming scan computes whole-file SHA-256 values and, for multipart assets, per-part SHA-256 values. Dash supplies checksum-locked storage upload headers; modified upload bytes are rejected by storage.
 - Identical site-file bytes are uploaded once even when several source paths contain them. Each path remains in the inventory.
-- Existing verified CDN assets can also be reused. Identical bytes under different filenames can require separate uploads.
+- Existing CDN assets matching the content-addressed key, size, SHA-256 metadata and MIME can also be reused without downloading their bodies. This trusts authorized producers' content identity, not independent integrity verification. Identical bytes under different filenames can require separate uploads.
 
 The success summary reports:
 

@@ -80,7 +80,8 @@ def assert_publication(descriptor, expected, before, after):
     inventory = deployment["inventory"]
     manifest = inventory["manifest"]
     require(manifest["version"] == 1 and manifest["site"] == descriptor["site"]
-            and manifest["target"] == "live" and manifest["upload_id"] == deployment["upload_id"],
+            and manifest["target"] == "live"
+            and isinstance(manifest["upload_id"], str) and bool(manifest["upload_id"]),
             "canonical manifest identity mismatch")
     require(files_by_path(manifest["files"]) == public_inventory(expected), "exact site manifest mismatch")
     blobs = inventory["cdn_blobs"]
@@ -102,8 +103,11 @@ def assert_publication(descriptor, expected, before, after):
     require(outcome == {"state": "committed", "release_id": selection["release_id"], "manifest": manifest},
             "committed outcome differs from exact canonical manifest")
     release = next(row for row in after["releases"] if row["release_id"] == selection["release_id"])
-    require(release["manifest"] == manifest and release["deployment_id"] == deployment["deployment_id"],
-            "sealed manifest does not match deployment")
+    require(release["manifest"] == manifest
+            and release["candidate_id"] == manifest["upload_id"]
+            and release["upload_id"] == deployment["upload_id"]
+            and release["deployment_id"] == deployment["deployment_id"],
+            "sealed manifest or client/server upload identity does not match deployment")
     snapshot = release["snapshot"]
     require(set(snapshot) == {"release.json"} | {"public/" + p for p in public_inventory(expected)},
             "private/config bytes leaked into sealed envelope")
@@ -138,7 +142,8 @@ def provider_observations(descriptor_path, deployment_id):
     """Read-only diagnosis of ONE inspector-correlated owned deployment.
 
     Called under Dash's interpreter/environment after failure, never as a
-    fallback admission path. Native checksum absence remains a hard failure.
+    fallback admission path. Full body digests are diagnostic E2E evidence;
+    normal publication trusts content-addressed keys, size and SHA-256 metadata.
     """
     from contextlib import closing
 
@@ -155,8 +160,7 @@ def provider_observations(descriptor_path, deployment_id):
     require(identity == descriptor["identity"], "provider diagnosis instance mismatch")
     record = json.loads(private_file(Path(descriptor_path).with_name("ownership.json")))
     require(record["ownership_id"] == descriptor["ownership_id"], "provider diagnosis ownership mismatch")
-    result = {"deployment_id": deployment_id, "read_only": True, "objects": [],
-              "native_checksum_prerequisite_missing": False}
+    result = {"deployment_id": deployment_id, "read_only": True, "objects": []}
     with app.app_context(), db.connection_context(), db.atomic():
         db.execute_sql("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
         owner, site, target = owned(record)
@@ -187,7 +191,6 @@ def provider_observations(descriptor_path, deployment_id):
                                         "native_checksum_sha256": head.get("ChecksumSHA256"),
                                         "native_checksum_header": head["ResponseMetadata"]["HTTPHeaders"].get("x-amz-checksum-sha256"),
                                         "metadata_sha256": head.get("Metadata", {}).get("sha256")}
-                    result["native_checksum_prerequisite_missing"] |= not bool(head.get("ChecksumSHA256"))
                     response = client.get_object(Bucket=c.S3_BUCKET, Key=key, ChecksumMode="ENABLED",
                                                  IfMatch=head["ETag"])
                     digest, size = hashlib.sha256(), 0
@@ -300,11 +303,6 @@ class AttachedRun:
         diagnostics = json.loads(self.command(["overmind", "run", self.inspector[0], "-c", code],
                                              cwd=self.args.dash_root))
         self.evidence["failure_provider_observations"] = diagnostics
-        if diagnostics["native_checksum_prerequisite_missing"]:
-            self.evidence["error"]["provider_prerequisite"] = (
-                "Spaces returned existing objects without native ChecksumSHA256 for authenticated "
-                "ChecksumMode=ENABLED HEAD; fail-closed storage_checksum_unsupported. "
-                "Correct metadata or full GET digest is not a substitute for the required native checksum.")
 
     def execute(self):
         args = self.args
@@ -348,7 +346,7 @@ class AttachedRun:
         if args.preflight_only:
             self.evidence.update(status="preflight-passed", phase="preflight",
                                  selection=current["selection"], publication_attempted=False,
-                                 limitations="Read-only readiness only; provider checksum/write compatibility and native lifecycle remain unproven")
+                                 limitations="Read-only readiness only; provider upload compatibility and native lifecycle remain unproven")
             self.save()
             return
         known_site, known_cdn = set(), set()

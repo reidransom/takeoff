@@ -120,11 +120,13 @@ def test_website_publication_lifecycle(committed_database, user, monkeypatch, tm
                 assert [(r["method"], r["path"]) for r in private_calls[calls:]] == [("POST", "inspect")]
                 records = provider.requests[before:]
                 assert all(r["method"] in {"GET", "HEAD"} for r in records)
+                trace = request_trace(records, discovery=records)
+                assert trace["whole_file_GET"] == 0
                 # A remains live while B exists only in the disposable source tree.
                 check_http(edge, a_expected, a_assets)
                 evidence["scenarios"].append({"scenario": "dry-run-B", "comparison": comparison,
                     "selection": selection, "rows": row_counts,
-                    "trace": request_trace(records, discovery=records), "private_calls": private_calls[calls:]})
+                    "trace": trace, "private_calls": private_calls[calls:]})
             before = len(provider.requests)
             calls = len(private_calls)
             discovery.clear()
@@ -171,6 +173,8 @@ def test_website_publication_lifecycle(committed_database, user, monkeypatch, tm
             assert (trace["single_PUT"], trace["multipart_create"], trace["multipart_part"],
                     trace["multipart_complete"]) == (singles, multipart, multipart * 2, multipart)
             assert trace["sdk_retry_attempts"] == trace["multipart_abort"] == 0
+            assert trace["whole_file_GET"] == 0
+            assert trace["cdn_GET"] == sum(item["route"] == "cdn" for item in http)
             assert trace["LIST"] == 1
             assert trace["targeted_HEAD"] == len(new_cdn)
             upload_records = [r for r in records if r["method"] == "PUT"]
@@ -218,6 +222,8 @@ def test_website_publication_lifecycle(committed_database, user, monkeypatch, tm
         trace = request_trace(provider.requests[before:])
         assert trace["single_PUT"] == trace["multipart_part"] == trace["multipart_create"] == 0
         assert trace["LIST"] == trace["targeted_HEAD"] == 0
+        assert trace["whole_file_GET"] == 0
+        assert trace["cdn_GET"] == sum(item["route"] == "cdn" for item in http)
         evidence["scenarios"].append({"scenario": "rollback-A", "selection": after,
             "outcome": rolled, "http": http, "trace": trace, "private_calls": [], "rows": rows()})
         assert not provider.multipart

@@ -50,12 +50,12 @@ class AttachedContracts(unittest.TestCase):
                   for p, v in expected.items() if v["route"] == "cdn"]
         for asset in assets:
             asset["url"] = "https://cdn.r2ware.dev/" + asset["key"]
-        manifest = {"version": 1, "site": "owned", "target": "live", "upload_id": "upload",
+        manifest = {"version": 1, "site": "owned", "target": "live", "upload_id": "client-candidate",
                     "files": [{"path": p, **v} for p, v in public_inventory(expected).items()],
                     "assets": sorted({a["url"] for a in assets})}
         snapshot = {"public/" + p: {**v, "mode": 0o444} for p, v in public_inventory(expected).items()}
         snapshot["release.json"] = {"size": 4, "sha256": "internal", "mode": 0o444}
-        deployment = {"deployment_id": "deployment", "upload_id": "upload", "state": "committed",
+        deployment = {"deployment_id": "deployment", "upload_id": "server-upload", "state": "committed",
                       "expected_generation": 14, "prior_release_id": 5, "admitted_release_id": 19,
                       "inventory": {"manifest": manifest, "assets": assets, "cdn_blobs": assets},
                       "outcome": {"state": "committed", "release_id": 19, "manifest": manifest},
@@ -64,6 +64,7 @@ class AttachedContracts(unittest.TestCase):
         before = {"selection": {"generation": 14, "release_id": 5}, "deployments": [], "releases": []}
         after = {"selection": {"generation": 15, "release_id": 19, "deployment_id": "deployment"},
                  "deployments": [deployment], "releases": [{"release_id": 19, "manifest": manifest,
+                                                            "upload_id": "server-upload", "candidate_id": "client-candidate",
                                                             "deployment_id": "deployment", "snapshot": snapshot}]}
         return descriptor, expected, before, after
 
@@ -72,6 +73,21 @@ class AttachedContracts(unittest.TestCase):
         self.assertEqual(assert_publication(*args)["planned_work"]["site_bytes"], 0)
         args[3]["selection"]["generation"] += 1
         with self.assertRaisesRegex(ValueError, "generation race"):
+            assert_publication(*args)
+
+    def test_client_candidate_and_server_upload_identities_are_correlated_separately(self):
+        args = self.observation()
+        deployment = assert_publication(*args)
+        self.assertNotEqual(deployment["upload_id"], deployment["inventory"]["manifest"]["upload_id"])
+        for field in ("candidate_id", "upload_id", "deployment_id"):
+            with self.subTest(field=field):
+                args = self.observation()
+                args[3]["releases"][0][field] = "foreign"
+                with self.assertRaisesRegex(ValueError, "client/server upload identity"):
+                    assert_publication(*args)
+        args = self.observation()
+        args[3]["deployments"][0]["inventory"]["manifest"]["upload_id"] = ""
+        with self.assertRaisesRegex(ValueError, "canonical manifest identity"):
             assert_publication(*args)
 
     def test_exact_manifest_and_namespace_enforced(self):
@@ -109,9 +125,17 @@ class AttachedContracts(unittest.TestCase):
             run.pending_before = {"deployments": []}
             run.evidence["error"] = {"message": "failed"}
             run.inspect = Mock(return_value={"deployments": [{"deployment_id": "owned"}]})
-            run.command = Mock(return_value='{"native_checksum_prerequisite_missing": true}')
+            diagnostics = {"read_only": True, "objects": [{
+                "head": {"native_checksum_sha256": None, "metadata_sha256": "expected"},
+                "authenticated_get": {"matches_expected": False},
+                "public_cdn_get": {"matches_expected": False},
+            }]}
+            run.command = Mock(return_value=json.dumps(diagnostics))
             run.failure_diagnostics()
-            self.assertIn("ChecksumSHA256", run.evidence["error"]["provider_prerequisite"])
+            self.assertEqual(run.evidence["failure_provider_observations"], diagnostics)
+            self.assertEqual(run.evidence["error"], {"message": "failed"})
+            run.inspect.assert_called_once_with()
+            run.command.assert_called_once()
             argv = run.command.call_args.args[0]
             self.assertEqual(argv[:4], ["overmind", "run", "python", "-c"])
             self.assertIn("provider_observations", argv[4])

@@ -18,14 +18,16 @@ NEGATIVE_REGRESSIONS = [
     "testdb/test_external_sync.py::test_every_session_route_requires_owner_and_enabled_target",
     "testdb/test_external_sync.py::test_finalized_source_mutation_cannot_cross_admission_boundary",
     "testdb/test_external_sync.py::test_stale_reuse_rejection_preserves_prior_selection_and_activation",
-    "testdb/test_external_sync.py::test_admitted_retry_rechecks_multipart_bytes_before_activation",
+    "testdb/test_external_sync.py::test_admitted_retry_rechecks_multipart_metadata_without_object_get",
+    "testdb/test_external_sync.py::test_multipart_rollback_rechecks_cdn_availability_without_object_get",
     "testdb/test_external_sync.py::test_retained_release_rollback_reselection_and_historical_replay",
     "testdb/test_external_sync.py::test_rollback_and_inspection_authority_and_scope",
     "testdb/test_external_sync_client.py::test_actual_publication_waits_for_rollback_then_rejects_stale_generation",
     "testfs/test_sync_spaces_http.py::test_real_single_put_bad_bytes_are_rejected_and_not_committable",
     "testfs/test_sync_spaces_http.py::test_real_multipart_bad_part_rejected_and_abort_is_idempotent",
     "testfs/test_sync_spaces_http.py::test_existing_corrupt_or_ambiguous_object_fails_closed",
-    "testfs/test_sync_spaces_http.py::test_whole_sha_readback_rejects_claimed_x_with_valid_y_part_checksums",
+    "testfs/test_sync_spaces_http.py::test_metadata_identity_trusts_authorized_producer_without_body_verification",
+    "testfs/test_sync_spaces_http.py::test_metadata_only_publish_and_reuse_without_native_checksum_or_get",
 ]
 
 
