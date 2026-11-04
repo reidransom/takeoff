@@ -6,6 +6,321 @@ Takeoff scans and hashes a directory, uploads missing content, and deploys it th
 `target/debug/takeoffd` (private transfer service). Cargo package names remain
 `deploy-client` and `deploy-server` for package-specific build/test commands.
 
+## Independent Docker images
+
+Build from this Takeoff checkout using Docker with BuildKit/buildx and a working
+Docker daemon. No Dash checkout, prebuilt host binaries, host Rust installation,
+or production runner is needed. The context allowlists only `Cargo.toml`,
+`Cargo.lock`, `crates/`, `Dockerfile`, and `.dockerignore`; host `target/`, Git,
+scratch files, website output, and credentials are not build inputs.
+
+```sh
+docker build --target test --tag takeoff-test:local .
+docker build --target takeoff --tag takeoff:local .
+docker build --target takeoffd --tag takeoffd:local .
+```
+
+The independently buildable `test` target runs locked workspace tests and strict
+workspace/all-target Clippy with an explicit native target, so static target
+flags do not apply to host procedural macros. It also contains Python 3 for
+the Unix-socket image smoke helper; Python is not included in either runtime
+image. Docker may reuse a successful test layer for unchanged inputs. To execute
+the checks again while retaining the compiler/download caches:
+
+```sh
+docker buildx build --load --no-cache-filter test \
+  --target test --tag takeoff-test:local .
+```
+
+Both runtime targets share one locked release compilation of `takeoff` and
+`takeoffd`. The builder is pinned to Rust 1.90.0 on Debian Bookworm by its
+multi-platform image digest. It obtains the native target from `rustc -vV`
+and builds with `--target` and `RUSTFLAGS="-C target-feature=+crt-static"` for
+static glibc Linux executables, retaining the existing `renameat2` interface
+without application changes. Release symbols are stripped, and `readelf`
+rejects an ELF interpreter or dynamic-library dependency before either binary
+enters a runtime image. Cargo registry, Git, and architecture-specific static
+glibc target caches are build-only mounts. The `scratch` runtime images contain
+no shell, package manager, source tree, or compiler. The default platform is
+the builder's platform; select a supported Linux platform explicitly with
+`--platform` when needed, with a suitable native builder or emulation.
+
+### Client image
+
+`takeoff:local` runs `/takeoff` as UID/GID `65532:65532` with working directory
+`/work`. Bind the project read-only and override the identity when its files
+require your host UID/GID:
+
+```sh
+export DASH_API_TOKEN='your-api-token'
+docker run --rm --user "$(id -u):$(id -g)" \
+  --mount "type=bind,src=$PWD,dst=/work,readonly" \
+  --env DASH_API_TOKEN \
+  takeoff:local --site existing-site --dry-run
+```
+
+Remove `--dry-run` to publish. The mount includes `project.toml` and `./_site`,
+but these runtime project files never enter the image build. Pass `--site`
+explicitly unless configuration supplies it: inside this container the default
+working-directory basename is `work`, not the host project's basename.
+Docker bind paths refer to the **daemon host**, not necessarily the CLI host.
+With a remote daemon, arrange project files there or use a populated Docker
+volume instead. Tokens are runtime environment values, never build arguments.
+
+The client uses Rustls with native system roots, including the image's
+`/etc/ssl/certs/ca-certificates.crt`. A host-installed development CA is **not**
+automatically trusted inside the container. For private HTTPS origins, prepare
+a readable PEM CA bundle containing the required public and private roots,
+mount it, and select it with `SSL_CERT_FILE`:
+
+```sh
+docker run --rm --user "$(id -u):$(id -g)" \
+  --mount "type=bind,src=$PWD,dst=/work,readonly" \
+  --mount "type=bind,src=$PWD/ca-bundle.pem,dst=/certs/ca-bundle.pem,readonly" \
+  --env SSL_CERT_FILE=/certs/ca-bundle.pem --env DASH_API_TOKEN \
+  takeoff:local --url https://dash.example.test --site existing-site --dry-run
+```
+
+The override bundle must retain any public roots needed for CDN/provider HTTPS
+requests. There is no TLS-verification bypass and no in-image
+`update-ca-certificates` command.
+
+### Private daemon image
+
+`takeoffd:local` runs `/takeoffd` as UID `1001`, GID `1000`, with these default
+arguments:
+
+```text
+--socket /run/takeoff/transfer.sock --root /transfer --cdn-root /cdn
+```
+
+`/transfer` and `/cdn` are distinct writable directories owned by `1001:1000`
+with mode `0750`; `/run/takeoff` is owned by the same identity with mode `0700`.
+The image declares no anonymous volumes, exposes no port, and starts no TCP
+listener. Use explicit, distinct named volumes for persistent transfer/CDN
+state and the private Unix socket:
+
+```sh
+docker volume create takeoff-transfer
+docker volume create takeoff-cdn
+docker volume create takeoff-run
+docker run --detach --name takeoffd --network none \
+  --mount type=volume,src=takeoff-transfer,dst=/transfer \
+  --mount type=volume,src=takeoff-cdn,dst=/cdn \
+  --mount type=volume,src=takeoff-run,dst=/run/takeoff \
+  takeoffd:local
+docker logs takeoffd
+docker stop takeoffd
+docker rm takeoffd
+```
+
+Fresh empty named volumes inherit the image directories' ownership and modes.
+Existing named volumes and bind mounts retain their existing permissions:
+provision their real, disjoint directories for UID `1001`, GID `1000` before
+starting; the image does not repair ownership on startup. Do not mount transfer
+or CDN storage inside one another or inside the socket directory. The volumes
+survive container removal; retain them as needed rather than deleting storage
+to recover from a restart.
+
+`docker stop` sends `SIGINT` because the daemon currently handles Ctrl-C for
+graceful shutdown. Its Unix socket is `0660`, but the default `0700` parent
+requires the same UID to traverse it; sharing GID `1000` alone does not grant
+access. A reviewed deployment can explicitly provision a private group-readable
+parent as described under “Private Linux deployment boundary”; no Dash service
+or deployment configuration is changed by these images. The client does not
+accept a Unix socket as a public push URL. This isolated daemon is a private
+transfer component, not a standalone Dash publication service.
+
+For a later consumer image, copy the required same-architecture Linux binary
+directly from the image, for example
+`COPY --from=takeoff:local /takeoff /usr/local/bin/takeoff`. A client consumer
+must also supply native CA roots; do not assume copying the executable carries
+the source image's certificate bundle or runtime identity.
+
+### Forgejo image automation
+
+`.forgejo/workflows/docker.yml` tests, builds, and runs the real-image smoke on
+version-tag pushes and manual dispatch selecting an existing version tag.
+Neither workflow runs builds for PRs, `main` pushes, or manual branch dispatches.
+Local image tags are `takeoff-test:sha-<full-commit>`,
+`takeoff:sha-<full-commit>`, and `takeoffd:sha-<full-commit>`. To run that same
+smoke against local builds:
+
+```sh
+python3 tools/docker_smoke.py \
+  --test-image takeoff-test:local \
+  --client-image takeoff:local --daemon-image takeoffd:local
+```
+
+Smoke uses named volumes and `docker cp`, not checkout bind mounts or published
+ports. It cleans up its own containers and volumes, retaining images.
+
+Provision an isolated Docker-capable runner labelled by repository variable
+`DOCKER_RUNNER` (default `docker`), with Docker CLI/daemon access, Python 3,
+Bash, and Node compatible with the pinned checkout action (Node 20). A remote
+daemon via `DOCKER_HOST` is supported. Docker authority is privileged: do not
+use a production runner or grant this runner Dash/deployment access.
+
+Container-registry publication is optional and **manual only**: dispatch with
+`publish=true` (default `false`) selecting a version tag beginning with `v` and a digit.
+Version tags are at most 128 characters and may otherwise contain only ASCII
+letters, digits, underscores, dots, and hyphens; strict SemVer is not required.
+The defaults are `CONTAINER_REGISTRY=docker.r2box.app` and
+`CONTAINER_NAMESPACE=reid`. Optional Forgejo repository variables override the
+registry authority (`host[:port]`, no scheme/path) and lowercase namespace.
+The current registry does not require authentication: leave
+`REGISTRY_USERNAME` and `REGISTRY_PASSWORD` unset for anonymous publication.
+For an authenticated registry, set both as repository secrets with push
+authority; setting only one is an error. The automatic Forgejo token is not
+used for registry login. Publication uses a temporary Docker config rather than
+the runner's cached registry credentials.
+
+Publishing adds `sha-<full-commit>` plus the version tag under
+`docker.r2box.app/reid/takeoff` and `docker.r2box.app/reid/takeoffd` by default.
+Only the explicitly authorized publication step receives optional registry
+credentials. Container publication remains separate from the standalone
+Forgejo binary releases below. Neither path deploys, modifies Dash, or uses a
+production runtime.
+
+Local Linux/amd64 verification built all three targets, passed 116 containerized
+Rust tests and strict Clippy, and exercised the actual runtime images through
+Unix HTTP, graceful SIGINT shutdown, and two transfers with exact stored bytes
+and zero repeated blob uploads. Publication smoke also pushed and pulled both
+images with version/commit tags through isolated anonymous and authenticated
+registries, verifying exact image IDs and temporary credential cleanup.
+Forgejo dispatch and external registry pushing require the runner/settings
+above and were not exercised locally.
+
+### Standalone Linux/amd64 downloads
+
+Open the **Releases** page of the Forgejo repository hosting this checkout and
+select the desired version tag. Download these three assets for that same tag
+(replace `v1.2.3` below with the selected tag):
+
+- `takeoff-v1.2.3-linux-amd64.tar.gz`
+- `takeoffd-v1.2.3-linux-amd64.tar.gz`
+- `SHA256SUMS`
+
+These are the same static glibc executables built from source for the Docker
+runtime images, not host `target/` output. The fixed release baseline is
+**Linux/amd64**, built with the pinned Rust 1.90.0 Debian Bookworm builder.
+There are no macOS, Windows, ARM, or other platform packages. Each archive
+contains just its root executable (`takeoff` or `takeoffd`), mode `0755`;
+certificate bundles and service configuration are not included.
+
+On Linux/amd64, verify both downloaded archives before extracting or installing:
+
+```sh
+sha256sum --check SHA256SUMS
+tar -xzf takeoff-v1.2.3-linux-amd64.tar.gz
+tar -xzf takeoffd-v1.2.3-linux-amd64.tar.gz
+install -Dm0755 takeoff "$HOME/.local/bin/takeoff"
+"$HOME/.local/bin/takeoff" --help
+```
+
+Ensure `~/.local/bin` is on `PATH`. The client still requires host native CA
+roots to authenticate HTTPS, and an existing Dash site/API token to publish.
+Install `takeoffd` only as part of an explicitly provisioned private service;
+the archive does not create directories, users, sockets, or a system service.
+The private Linux deployment boundary and daemon options elsewhere in this
+guide still apply. SHA-256 checks detect download corruption; obtain both
+archives and checksums from the trusted repository release.
+
+### Forgejo binary release administration
+
+The independent `.forgejo/workflows/release.yml` workflow runs only for
+version-tag pushes or a manual dispatch **selecting an existing version tag**,
+not PRs or `main`. It performs its own tests and smoke checks before packaging
+and publishing; it does not depend on the Docker workflow. Container-registry
+publication uses a separate tagged manual dispatch of
+`.forgejo/workflows/docker.yml`. The version tag policy is the same `v` plus a
+digit, ASCII letters/digits/underscore/dot/dash, at most 128 characters.
+
+Every release job checks out the exact event commit using the pinned checkout
+action without persisted credentials. It builds `test`, `takeoff`, and
+`takeoffd` with `--platform linux/amd64`, runs the actual-image smoke, then
+packages binaries copied from those tested runtime images. Its local image
+tags use `release-sha-<full-commit>-linux-amd64` to avoid collisions with
+concurrent container builds. No registry login or registry secrets
+are needed. Use a native Linux/amd64 isolated runner with the Docker/Python/
+Bash/Node requirements above; cross-architecture emulation is not a separately
+supported release baseline.
+
+Enable Forgejo Actions and the repository Releases unit/API, register the
+isolated runner (`DOCKER_RUNNER`, default `docker`), and allow its automatic
+repository-scoped workflow token to write repository contents/releases. The
+release job requests `permissions: contents: write`; its upload step explicitly
+passes the automatic `secrets.GITHUB_TOKEN` as `FORGEJO_TOKEN`.
+No long-lived publication secret is required. API URL, repository, tag, and full
+commit are passed as quoted environment values, not interpolated shell source.
+The selected Git tag must already exist and resolve to that exact commit.
+
+For local packaging, first build all three targets with `--platform linux/amd64`
+and run the real-image smoke shown above. Then use a **fresh** output directory:
+
+```sh
+python3 tools/package_binaries.py --version v1.2.3 \
+  --client-image takeoff:local --daemon-image takeoffd:local \
+  --output-dir binary-release-assets
+```
+
+Packaging inspects image platforms and deterministically emits only the two
+archives and `SHA256SUMS`; it owns and cleans up only its temporary extraction
+containers. It never needs Dash, host build artifacts, or a running runtime
+container. `tools/` and the output directory are excluded from Docker inputs.
+
+For an administrator-initiated upload, explicitly select the actual Forgejo
+origin/API URL, `owner/repo`, existing version tag, full checked-out commit,
+and package directory. Supply a repository-authorized token securely through
+`FORGEJO_TOKEN` (never a CLI argument), then invoke:
+
+```sh
+python3 tools/publish_release.py --api-url "$API_URL" --repository "$REPOSITORY" \
+  --tag "$RELEASE_TAG" --commit "$COMMIT_SHA" --assets-dir binary-release-assets
+```
+
+`API_URL` must be HTTPS and end in `/api/v1` (including any instance path prefix);
+plain HTTP is accepted only for loopback API tests. The publisher validates the
+exact filenames, archive layout, and SHA-256 checksums **before** creating a
+release. It verifies the existing Git tag's commit and requires an existing
+release's tag/target commit to match exactly. A new release is created as a
+draft and published with `PATCH draft=false` only after every uploaded asset
+has been downloaded and verified against the local bytes.
+
+An interrupted upload leaves the new release draft. Rerun the same command
+with the same immutable packages: identical existing assets are downloaded
+and hashed, missing draft assets are uploaded, and conflicting bytes fail
+without deletion or replacement. Unrelated release assets and existing titles/
+notes are preserved. An already published, complete identical release is a
+read-only rerun; an incomplete published release is refused rather than changed.
+Run one publisher per tag at a time. There are no automatic upload retries,
+asset deletions, tag creations, or tag moves.
+
+Authenticated API redirects are refused. Downloads may follow only same-origin
+redirects; an external/object-store download redirect is refused without sending
+the token to that destination. The Forgejo instance must serve attachment
+readback on its own authenticated origin. Response bodies and redirect URLs
+are not printed because they can contain credentials or storage capabilities.
+The API contract follows the instance's
+[`swagger.v1.json`](https://forgejo.org/docs/latest/user/api/usage/) release/tag/
+attachment endpoints and Forgejo's
+[automatic token model](https://forgejo.org/docs/latest/user/actions/security/).
+
+Controlled local API tests (no real release/tag or external requests) are:
+
+```sh
+python3 -m unittest discover -s tools -p 'test_*release.py'
+python3 -m unittest discover -s tools -p 'test_package_binaries.py'
+```
+
+They exercise actual multipart payload storage/readback, draft finalization,
+partial-upload recovery, published reruns, conflicting assets, tag/commit
+boundaries, and credential-safe redirects. Running these local tests does not
+establish that the repository's Forgejo runner or remote publication is
+configured; an actual dispatch/publication remains a separate administrator
+operation.
+
+
 ## Push a directory to Dash
 
 Takeoff connects to `https://r2ware.dev` by default. From your project working

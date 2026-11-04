@@ -1,0 +1,71 @@
+name: Standalone binary releases
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+# Use the same isolated Docker-capable runner as the container workflow.
+# All tests and image smoke checks run here before packaging or publication.
+permissions:
+  contents: read
+
+env:
+  COMMIT_SHA: ${{ github.sha }}
+  # Keep platform-specific refs separate from concurrent container builds.
+  IMAGE_TAG: release-sha-${{ github.sha }}-linux-amd64
+
+jobs:
+  release:
+    # Manual dispatch must select an existing version tag, never main or a PR.
+    if: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: ${{ vars.DOCKER_RUNNER || 'docker' }}
+    permissions:
+      contents: write
+    steps:
+      - name: Validate standalone release ref
+        shell: bash
+        env:
+          SOURCE_REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          [[ "$COMMIT_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo 'Expected a full commit SHA'; exit 1; }
+          [[ "$SOURCE_REF" == refs/tags/* ]] || { echo 'An existing version tag must be selected'; exit 1; }
+          release_tag="${SOURCE_REF#refs/tags/}"
+          [[ "$release_tag" =~ ^v[0-9][A-Za-z0-9_.-]*$ && ${#release_tag} -le 128 ]] || {
+            echo 'Expected a version tag: v plus a digit, ASCII Docker tag characters, at most 128 characters'
+            exit 1
+          }
+          printf 'RELEASE_TAG=%s\n' "$release_tag" >> "$GITHUB_ENV"
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Build and smoke exact Linux amd64 release images
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker build --platform linux/amd64 --target test --tag "takeoff-test:$IMAGE_TAG" .
+          for image in takeoff takeoffd; do
+            ref="$image:$IMAGE_TAG"
+            docker build --platform linux/amd64 --target "$image" --tag "$ref" .
+            docker image inspect --format 'ID={{.Id}} Platform={{.Os}}/{{.Architecture}}' "$ref"
+          done
+          python3 tools/docker_smoke.py --client-image "takeoff:$IMAGE_TAG" --daemon-image "takeoffd:$IMAGE_TAG" --test-image "takeoff-test:$IMAGE_TAG"
+      - name: Package tested runtime executables
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tools/package_binaries.py --version "$RELEASE_TAG" \
+            --client-image "takeoff:$IMAGE_TAG" --daemon-image "takeoffd:$IMAGE_TAG" \
+            --output-dir binary-release-assets
+      - name: Upload and finalize Forgejo binary release
+        shell: bash
+        env:
+          FORGEJO_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          API_URL: ${{ github.api_url }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          python3 tools/publish_release.py --api-url "$API_URL" --repository "$REPOSITORY" \
+            --tag "$RELEASE_TAG" --commit "$COMMIT_SHA" --assets-dir binary-release-assets

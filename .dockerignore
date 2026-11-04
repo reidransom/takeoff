@@ -1,0 +1,18 @@
+# Only Cargo inputs and the Docker build definition enter the context.
+**
+!Dockerfile
+!.dockerignore
+!Cargo.toml
+!Cargo.lock
+!crates/
+!crates/**
+
+# Never admit generated files or credentials nested in an allowed source tree.
+**/target
+**/.git
+**/.scratch
+**/.env
+**/.env.*
+**/*.pem
+**/*.key
+**/secrets

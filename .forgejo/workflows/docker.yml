@@ -1,0 +1,149 @@
+name: Docker images
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish images to the configured registry (version tag only)
+        type: boolean
+        required: false
+        default: false
+
+# Use a dedicated, isolated runner with Docker CLI/daemon, Python 3, Bash and
+# Node compatible with checkout v4. Respect its DOCKER_HOST; never mount a
+# production Docker socket or use the Dash production runner. This deploys nothing.
+permissions:
+  contents: read
+
+env:
+  COMMIT_SHA: ${{ github.sha }}
+
+jobs:
+  check:
+    if: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: ${{ vars.DOCKER_RUNNER || 'docker' }}
+    # Builds have no registry secrets; only version-tag refs are eligible.
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Build locked workspace tests and runtime images
+        shell: bash
+        env:
+          SOURCE_REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          [[ "$COMMIT_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo 'Expected a full commit SHA'; exit 1; }
+          [[ "$SOURCE_REF" == refs/tags/* ]] || { echo 'An existing version tag must be selected'; exit 1; }
+          release_tag="${SOURCE_REF#refs/tags/}"
+          [[ "$release_tag" =~ ^v[0-9][A-Za-z0-9_.-]*$ && ${#release_tag} -le 128 ]] || {
+            echo 'Expected a version tag: v plus a digit, ASCII Docker tag characters, at most 128 characters'
+            exit 1
+          }
+          docker version
+          python3 --version
+          docker build --target test --tag "takeoff-test:sha-$COMMIT_SHA" .
+          for image in takeoff takeoffd; do
+            ref="$image:sha-$COMMIT_SHA"
+            docker build --target "$image" --tag "$ref" .
+            printf 'Built %s\n' "$ref"
+            docker image inspect --format 'ID={{.Id}} RepoDigests={{json .RepoDigests}}' "$ref"
+          done
+      - name: Smoke actual client and daemon images
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tools/docker_smoke.py --client-image "takeoff:sha-$COMMIT_SHA" --daemon-image "takeoffd:sha-$COMMIT_SHA" --test-image "takeoff-test:sha-$COMMIT_SHA"
+
+  publish:
+    needs: check
+    # Registry publication additionally requires explicit manual authorization.
+    if: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.publish == 'true' && startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: ${{ vars.DOCKER_RUNNER || 'docker' }}
+    steps:
+      - name: Validate publication configuration and ref
+        shell: bash
+        env:
+          SOURCE_REF: ${{ github.ref }}
+          REGISTRY: ${{ vars.CONTAINER_REGISTRY || 'docker.r2box.app' }}
+          NAMESPACE: ${{ vars.CONTAINER_NAMESPACE || 'reid' }}
+        run: |
+          set -euo pipefail
+          fail() { printf 'Publication refused: %s\n' "$*" >&2; exit 1; }
+          [[ "$COMMIT_SHA" =~ ^[0-9a-f]{40}$ ]] || fail 'expected a full commit SHA'
+          [[ "$SOURCE_REF" == refs/tags/* ]] || fail 'manual publication requires an existing version tag'
+          release_tag="${SOURCE_REF#refs/tags/}"
+          [[ "$release_tag" =~ ^v[0-9][A-Za-z0-9_.-]*$ && ${#release_tag} -le 128 ]] || fail 'version tag must start with v and a digit, contain only Docker tag characters (letters, digits, underscore, dot, dash), and be at most 128 characters'
+          [[ -n "$REGISTRY" ]] || fail 'expected a registry host[:port], without scheme or path'
+          label='[a-z0-9]([a-z0-9-]*[a-z0-9])?'
+          [[ "$REGISTRY" =~ ^($label\.)*$label(:[0-9]{1,5})?$ ]] || fail 'CONTAINER_REGISTRY must be a lowercase DNS host[:port], without scheme or path'
+          if [[ "$REGISTRY" == *:* ]]; then
+            port="${REGISTRY##*:}"
+            (( 10#$port >= 1 && 10#$port <= 65535 )) || fail 'registry port must be between 1 and 65535'
+          fi
+          component='[a-z0-9]+(([._]|__|-+)[a-z0-9]+)*'
+          [[ "$NAMESPACE" =~ ^$component(/$component)*$ ]] || fail 'CONTAINER_NAMESPACE (default reid) must be a lowercase Docker namespace path'
+          (( ${#REGISTRY} + ${#NAMESPACE} + 10 <= 255 )) || fail 'registry/namespace is too long for Docker repository names'
+          printf 'REGISTRY=%s\nNAMESPACE=%s\nRELEASE_TAG=%s\n' "$REGISTRY" "$NAMESPACE" "$release_tag" >> "$GITHUB_ENV"
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      # Jobs may land on different daemons. Rebuild and smoke the exact images
+      # being pushed rather than assuming check's local image cache is shared.
+      - name: Build and smoke publication images
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker build --target test --tag "takeoff-test:sha-$COMMIT_SHA" .
+          for image in takeoff takeoffd; do
+            ref="$image:sha-$COMMIT_SHA"
+            docker build --target "$image" --tag "$ref" .
+            printf 'Built %s\n' "$ref"
+            docker image inspect --format 'ID={{.Id}} RepoDigests={{json .RepoDigests}}' "$ref"
+          done
+          python3 tools/docker_smoke.py --client-image "takeoff:sha-$COMMIT_SHA" --daemon-image "takeoffd:sha-$COMMIT_SHA" --test-image "takeoff-test:sha-$COMMIT_SHA"
+      - name: Publish explicitly requested runtime images
+        shell: bash
+        env:
+          REGISTRY_USERNAME: ${{ secrets.REGISTRY_USERNAME }}
+          REGISTRY_PASSWORD: ${{ secrets.REGISTRY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${REGISTRY_USERNAME:-}" || -n "${REGISTRY_PASSWORD:-}" ]]; then
+            [[ -n "${REGISTRY_USERNAME:-}" && -n "${REGISTRY_PASSWORD:-}" ]] || {
+              echo 'Set both REGISTRY_USERNAME and REGISTRY_PASSWORD, or leave both unset for anonymous publication.' >&2
+              exit 1
+            }
+          fi
+          # Do not write credentials to the runner's persistent Docker config.
+          previous_config="${DOCKER_CONFIG:-$HOME/.docker}"
+          export DOCKER_CONFIG
+          DOCKER_CONFIG="$(mktemp -d)"
+          trap 'rm -rf -- "$DOCKER_CONFIG"' EXIT
+          # Preserve an explicitly configured remote Docker context, without its
+          # credential config. DOCKER_HOST and TLS environment stay untouched.
+          if [[ -d "$previous_config/contexts" ]]; then
+            cp -R -- "$previous_config/contexts" "$DOCKER_CONFIG/contexts"
+          fi
+          if [[ -z "${DOCKER_HOST:-}" && -z "${DOCKER_CONTEXT:-}" ]]; then
+            context="$(DOCKER_CONFIG="$previous_config" docker context show)"
+            export DOCKER_CONTEXT="$context"
+          fi
+          if [[ -n "${REGISTRY_PASSWORD:-}" ]]; then
+            printf '%s' "$REGISTRY_PASSWORD" | docker login "$REGISTRY" --username "$REGISTRY_USERNAME" --password-stdin
+          fi
+          unset REGISTRY_PASSWORD
+          for image in takeoff takeoffd; do
+            repository="$REGISTRY/$NAMESPACE/$image"
+            for tag in "sha-$COMMIT_SHA" "$RELEASE_TAG"; do
+              ref="$repository:$tag"
+              docker tag "$image:sha-$COMMIT_SHA" "$ref"
+              printf 'Publishing %s\n' "$ref"
+              docker push "$ref"
+              docker image inspect --format 'ID={{.Id}} RepoDigests={{json .RepoDigests}}' "$ref"
+            done
+          done
