@@ -97,10 +97,8 @@ pub async fn finalize(
         .iter()
         .try_fold(counter.0, |sum, file| sum.checked_add(file.size))
         .ok_or(StatusCode::PAYLOAD_TOO_LARGE)?;
-    let reservation = state.candidate(bytes)?;
-    let mut candidate = storage::Candidate::new(&state.work).map_err(io)?;
-    candidate.reservation = Some(reservation);
-    let public = storage::subdirectory(&candidate.root, "public").map_err(io)?;
+    let candidate = state.candidate(bytes)?;
+    let public = storage::subdirectory(candidate.root(), "public").map_err(io)?;
     let mut buffer = [0u8; 64 * 1024];
     for file in &expected.files {
         plan.open()?;
@@ -129,20 +127,15 @@ pub async fn finalize(
         temp.install(&public, &file.path).map_err(io)?;
     }
     plan.open()?;
-    let mut metadata = storage::Temporary::new(&candidate.root).map_err(io)?;
+    let mut metadata = storage::Temporary::new(candidate.root()).map_err(io)?;
     serde_json::to_writer(&mut metadata.file, &expected).map_err(io)?;
     metadata.file.write_all(b"\n").map_err(io)?;
     metadata
-        .install(&candidate.root, "release.json")
+        .install(candidate.root(), "release.json")
         .map_err(io)?;
-    verify(&candidate.root, &expected)?;
+    verify(candidate.root(), &expected)?;
     plan.open()?;
-    let published = candidate.publish(&state.candidates, &id, plan.expires);
-    // A rename followed by a failed sync still leaves physical evidence. Keep
-    // its charge until explicit cleanup, even when this request reports failure.
-    if candidate.published() {
-        state.retain(&id, candidate.reservation.take().unwrap());
-    }
+    let published = candidate.publish(&id, plan.expires);
     plan.open()?;
     published.map_err(io)?;
     *lifecycle = Some(expected.clone());

@@ -125,6 +125,40 @@ pub struct State {
     /// Declared last so registry cleanup finishes before root ownership unlocks.
     _root: File,
 }
+
+/// Owns the physical-byte charge until work is removed or retained as evidence.
+pub struct ChargedCandidate<'a> {
+    candidate: storage::Candidate,
+    reservation: Option<Reservation>,
+    state: &'a State,
+}
+impl ChargedCandidate<'_> {
+    pub fn root(&self) -> &File {
+        &self.candidate.root
+    }
+    pub fn publish(mut self, id: &str, deadline: tokio::time::Instant) -> std::io::Result<()> {
+        let result = self.candidate.publish(&self.state.candidates, id, deadline);
+        // Rename visibility outlives failure of either directory sync.
+        if self.candidate.published() {
+            self.state
+                .retained
+                .lock()
+                .unwrap()
+                .insert(id.to_owned(), self.reservation.take().unwrap());
+        }
+        result
+    }
+}
+impl Drop for ChargedCandidate<'_> {
+    fn drop(&mut self) {
+        if let Err(error) = self.candidate.cleanup() {
+            eprintln!("candidate cleanup: {error}");
+            if let Some(reservation) = self.reservation.take() {
+                reservation.preserve();
+            }
+        }
+    }
+}
 #[derive(Default)]
 pub struct Registry {
     pub plans: HashMap<String, Arc<Plan>>,
@@ -271,14 +305,14 @@ impl State {
     pub fn upload(&self, bytes: u64) -> Result<Reservation> {
         self.resources.reserve(bytes, 0, 1)
     }
-    pub fn candidate(&self, bytes: u64) -> Result<Reservation> {
-        self.resources.reserve(bytes, 0, 0)
-    }
-    pub fn retain(&self, id: &str, reservation: Reservation) {
-        self.retained
-            .lock()
-            .unwrap()
-            .insert(id.to_owned(), reservation);
+    pub fn candidate(&self, bytes: u64) -> Result<ChargedCandidate<'_>> {
+        let reservation = self.resources.reserve(bytes, 0, 0)?;
+        let candidate = storage::Candidate::new(&self.work).map_err(io)?;
+        Ok(ChargedCandidate {
+            candidate,
+            reservation: Some(reservation),
+            state: self,
+        })
     }
     /// One service-owned worker bounds expiry bookkeeping independently of how
     /// many plans were created and explicitly closed during their TTL.
@@ -1593,6 +1627,112 @@ mod tests {
         assert_eq!(usage(&s), (0, 0, 0));
         assert!(storage::inventory(&s.candidates).unwrap().is_empty());
     }
+    #[tokio::test]
+    async fn post_rename_sync_failure_retains_charge_until_exact_cleanup() {
+        use axum::{
+            body::Body,
+            extract::{Path, State as Extract},
+        };
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let d = tempfile::tempdir().unwrap();
+        let request = site_request();
+        let manifest = manifest_for("00000000-0000-0000-0000-000000000000", &request, &[]);
+        let bound = 3 + serde_json::to_vec(&manifest).unwrap().len() as u64 + 1;
+        let mut s = limited(d.path(), bound, 2, 1);
+        let p = plan(Extract(s.clone()), Json(request)).await.unwrap().0;
+        crate::uploads::site(
+            Extract(s.clone()),
+            Path((p.plan_id.clone(), p.missing_blobs[0].sha256.clone())),
+            Body::from("abc"),
+        )
+        .await
+        .unwrap();
+
+        // O_PATH supports openat/renameat2 directory lookup but rejects fsync.
+        // This deterministically fails after the real rename, without a global hook.
+        let path_only = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH)
+            .open(d.path().join("site/staging"))
+            .unwrap();
+        let normal = std::mem::replace(&mut Arc::get_mut(&mut s).unwrap().candidates, path_only);
+        assert_eq!(
+            crate::finalize::finalize(Extract(s.clone()), Path(p.plan_id.clone()))
+                .await
+                .err(),
+            Some(StatusCode::INTERNAL_SERVER_ERROR)
+        );
+        assert_eq!(usage(&s), (bound, 1, 0));
+        assert!(s.candidate(1).is_err());
+        assert!(s
+            .get(&p.plan_id)
+            .await
+            .unwrap()
+            .lifecycle
+            .read()
+            .await
+            .is_none());
+        let visible = storage::open_directory(&s.candidates, &p.plan_id).unwrap();
+        crate::finalize::verify(
+            &visible,
+            &manifest_for(&p.plan_id, &s.get(&p.plan_id).await.unwrap().request, &[]),
+        )
+        .unwrap();
+        Arc::get_mut(&mut s).unwrap().candidates = normal;
+
+        // An unrelated exact cleanup must not release this candidate's charge.
+        delete(
+            Extract(s.clone()),
+            Path("00000000-0000-0000-0000-000000000001".into()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(usage(&s), (bound, 1, 0));
+        delete(Extract(s.clone()), Path(p.plan_id.clone()))
+            .await
+            .unwrap();
+        assert_eq!(usage(&s), (0, 0, 0));
+        assert!(storage::open_directory(&s.candidates, &p.plan_id).is_err());
+    }
+
+    #[test]
+    fn unpublished_candidate_cleanup_releases_or_preserves_charge() {
+        use std::io::Write;
+        for fail_cleanup in [false, true] {
+            let d = tempfile::tempdir().unwrap();
+            let s = limited(d.path(), 3, 1, 1);
+            let candidate = s.candidate(3).unwrap();
+            let mut file = storage::Temporary::new(candidate.root()).unwrap();
+            file.file.write_all(b"abc").unwrap();
+            file.install(candidate.root(), "content").unwrap();
+            assert_eq!(usage(&s), (3, 0, 0));
+            if fail_cleanup {
+                // Move this attempt out of its recorded parent before drop:
+                // contents are cleared, but its exact unlink must fail.
+                let attempt = std::fs::read_dir(d.path().join("site/work"))
+                    .unwrap()
+                    .map(|e| e.unwrap().path())
+                    .find(|p| {
+                        p.file_name()
+                            .unwrap()
+                            .to_str()
+                            .unwrap()
+                            .starts_with("candidate-")
+                    })
+                    .unwrap();
+                std::fs::rename(attempt, d.path().join("moved-attempt")).unwrap();
+            }
+            drop(candidate);
+            assert_eq!(usage(&s), (if fail_cleanup { 3 } else { 0 }, 0, 0));
+            if fail_cleanup {
+                assert!(s.candidate(1).is_err());
+            } else {
+                assert!(s.candidate(3).is_ok());
+            }
+        }
+    }
+
     #[tokio::test]
     async fn private_deadline_header_is_capped_and_expired_admission_has_no_effects() {
         use axum::{extract::State as Extract, http::HeaderMap};

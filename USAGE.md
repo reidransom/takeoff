@@ -1115,7 +1115,8 @@ The byte model counts actual new file payloads, not logical CAS references:
 - Finalization reserves the sum of copied site-file sizes plus exact serialized
   internal metadata and its newline before creating candidate work. Copies of
   an aliased CAS blob really allocate separate files and are counted separately.
-  Publication transfers this reservation to the visible candidate, even if a
+  A charged candidate owner transfers this reservation to retained state when
+  publication makes the candidate visible, even if a
   post-rename sync reports failure. Failed candidate cleanup keeps its charge
   unavailable until restart rather than advertising potentially occupied bytes.
 - Startup scans every retained visible candidate's regular-file lengths,

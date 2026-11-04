@@ -362,7 +362,7 @@ pub struct Candidate {
     parent: File,
     name: CString,
     installed: bool,
-    pub reservation: Option<crate::plans::Reservation>,
+    cleanup_attempted: bool,
 }
 impl Candidate {
     pub fn new(work: &File) -> io::Result<Self> {
@@ -375,7 +375,7 @@ impl Candidate {
             parent: work.try_clone()?,
             name: n,
             installed: false,
-            reservation: None,
+            cleanup_attempted: false,
         })
     }
     pub fn publish(
@@ -413,6 +413,25 @@ impl Candidate {
     }
     pub fn published(&self) -> bool {
         self.installed
+    }
+    /// Attempt exact work cleanup once, reporting failure to an owning caller.
+    pub fn cleanup(&mut self) -> io::Result<()> {
+        if self.installed || self.cleanup_attempted {
+            return Ok(());
+        }
+        self.cleanup_attempted = true;
+        clear_directory(&self.root)?;
+        if unsafe {
+            libc::unlinkat(
+                self.parent.as_raw_fd(),
+                self.name.as_ptr(),
+                libc::AT_REMOVEDIR,
+            )
+        } < 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     }
 }
 fn clear_directory(root: &File) -> io::Result<()> {
@@ -482,27 +501,8 @@ pub fn candidate_bytes(candidates: &File) -> io::Result<Vec<(String, u64)>> {
 }
 impl Drop for Candidate {
     fn drop(&mut self) {
-        if !self.installed {
-            let cleanup = clear_directory(&self.root).and_then(|()| {
-                if unsafe {
-                    libc::unlinkat(
-                        self.parent.as_raw_fd(),
-                        self.name.as_ptr(),
-                        libc::AT_REMOVEDIR,
-                    )
-                } < 0
-                {
-                    Err(io::Error::last_os_error())
-                } else {
-                    Ok(())
-                }
-            });
-            if let Err(e) = cleanup {
-                eprintln!("candidate cleanup: {e}");
-                if let Some(reservation) = self.reservation.take() {
-                    reservation.preserve();
-                }
-            }
+        if let Err(e) = self.cleanup() {
+            eprintln!("candidate cleanup: {e}");
         }
     }
 }
