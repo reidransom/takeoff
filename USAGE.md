@@ -1238,6 +1238,10 @@ Normal pushes use the Dash root's `/api/v2/websites/{site}/sync` API:
 3. `PUT /deployments/{id}/blobs/{sha256}` streams missing site content. `POST /deployments/{id}/multipart/complete` sends the existing plan ID, storage upload ID, key, whole-file SHA-256, and ordered part numbers/ETags.
 4. `POST /deployments/{id}/commit` returns `{manifest, release_id, state: "committed"}`. The six-field returned manifest retains the client upload ID; the positive integer release ID is Dash's independent admitted-release identifier. The client checks the manifest against the source inventory and planned canonical asset URLs.
 
+Before any upload, the client's plan-acceptance boundary checks upload descriptors,
+the complete resolved CDN inventory (including reused objects), and missing site
+blobs against the scanned sources. A rejected plan starts no transfer.
+
 The local `/v0` API retains its site/target/file-role plan request, plan-scoped blobs, filesystem-backed CDN stand-in, multipart completion, and staging finalization semantics. A single private service can hold independent site and target plans; blob writes remain bound to each plan's inventory.
 
 Dash's read-only planning uses `POST /v0/inspect` internally with the same site/target inventory but only `SiteFile` entries. It returns `{missing_blobs: [{sha256, size}]}` after validating the inventory and verifying cached content. Inspection creates no saved plan, staging root, multipart work, or CDN objects; corrupt cached bytes are errors, not reusable content or silent misses.

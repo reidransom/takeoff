@@ -324,27 +324,6 @@ fn validate_manifest(actual: &ReleaseManifest, expected: &ReleaseManifest) -> bo
     actual.assets.sort();
     actual == *expected
 }
-fn missing_sources<'a>(
-    request: &'a PlanRequest,
-    plan: &PlanResponse,
-) -> Result<Vec<&'a FileEntry>, &'static str> {
-    let mut seen = std::collections::BTreeSet::new();
-    plan.missing_blobs
-        .iter()
-        .map(|blob| {
-            if !seen.insert(&blob.sha256) {
-                return Err("duplicate missing blob");
-            }
-            request
-                .files
-                .iter()
-                .find(|f| {
-                    f.role == AssetRole::SiteFile && f.sha256 == blob.sha256 && f.size == blob.size
-                })
-                .ok_or("foreign or inconsistent missing blob")
-        })
-        .collect()
-}
 /// Compare the source with Dash's selected release without creating upload authority.
 #[derive(Debug, serde::Deserialize, serde::Serialize, PartialEq, Eq)]
 pub struct DryRunSummary {
@@ -442,35 +421,8 @@ fn push_with_token(
             endpoint.command_options()
         );
     }
-    production::validate_plan(&request, &checksums, &plan, endpoint.production())
+    let sources = production::validate_plan(&request, &checksums, &plan, endpoint.production())
         .map_err(|e| PushError::new(directory, e))?;
-    // Resolve every CDN source, including objects omitted from upload work.
-    let expected_paths: std::collections::BTreeSet<_> = request
-        .files
-        .iter()
-        .filter(|f| f.role == AssetRole::CdnAsset)
-        .map(|f| f.path.as_str())
-        .collect();
-    if plan.assets.len() != expected_paths.len()
-        || plan
-            .assets
-            .iter()
-            .map(|a| a.path.as_str())
-            .collect::<std::collections::BTreeSet<_>>()
-            != expected_paths
-        || plan.assets.iter().any(|a| {
-            !request
-                .files
-                .iter()
-                .any(|f| f.path == a.path && f.size == a.size && f.sha256 == a.sha256)
-        })
-    {
-        return Err(PushError::new(
-            directory,
-            "incomplete or inconsistent asset resolution",
-        ));
-    }
-    let sources = missing_sources(&request, &plan).map_err(|e| PushError::new(directory, e))?;
     for entry in sources {
         put(
             &client,

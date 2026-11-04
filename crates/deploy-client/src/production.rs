@@ -258,12 +258,12 @@ fn storage_url(url: &str) -> Result<(), &'static str> {
     }
     Ok(())
 }
-pub(super) fn validate_plan(
-    request: &PlanRequest,
+pub(super) fn validate_plan<'a>(
+    request: &'a PlanRequest,
     checksums: &BTreeMap<String, Vec<String>>,
     plan: &PlanResponse,
     production: bool,
-) -> Result<(), &'static str> {
+) -> Result<Vec<&'a FileEntry>, &'static str> {
     validate_site(&plan.plan_id).map_err(|_| "invalid deployment plan identifier")?;
     let mut uploaded = BTreeSet::new();
     for upload in &plan.cdn_uploads {
@@ -330,7 +330,51 @@ pub(super) fn validate_plan(
             }
         }
     }
-    Ok(())
+    // Resolve every CDN source, including objects omitted from upload work.
+    let expected_paths: BTreeSet<_> = request
+        .files
+        .iter()
+        .filter(|f| f.role == AssetRole::CdnAsset)
+        .map(|f| f.path.as_str())
+        .collect();
+    if plan.assets.len() != expected_paths.len()
+        || plan
+            .assets
+            .iter()
+            .map(|a| a.path.as_str())
+            .collect::<BTreeSet<_>>()
+            != expected_paths
+        || plan.assets.iter().any(|a| {
+            !request
+                .files
+                .iter()
+                .any(|f| f.path == a.path && f.size == a.size && f.sha256 == a.sha256)
+        })
+    {
+        return Err("incomplete or inconsistent asset resolution");
+    }
+    missing_sources(request, plan)
+}
+fn missing_sources<'a>(
+    request: &'a PlanRequest,
+    plan: &PlanResponse,
+) -> Result<Vec<&'a FileEntry>, &'static str> {
+    let mut seen = std::collections::BTreeSet::new();
+    plan.missing_blobs
+        .iter()
+        .map(|blob| {
+            if !seen.insert(&blob.sha256) {
+                return Err("duplicate missing blob");
+            }
+            request
+                .files
+                .iter()
+                .find(|f| {
+                    f.role == AssetRole::SiteFile && f.sha256 == blob.sha256 && f.size == blob.size
+                })
+                .ok_or("foreign or inconsistent missing blob")
+        })
+        .collect()
 }
 #[derive(Deserialize)]
 pub(super) struct CommitResponse {
@@ -343,4 +387,108 @@ pub(super) fn validate_commit(committed: &CommitResponse) -> Result<(), &'static
         return Err("deployment was not committed to a release");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod acceptance_tests {
+    use super::*;
+
+    fn inventory() -> (PlanRequest, PlanResponse) {
+        let file = FileEntry {
+            path: "assets/a".into(),
+            size: 3,
+            sha256: "a".repeat(64),
+            role: AssetRole::CdnAsset,
+        };
+        let asset = ResolvedAsset {
+            path: file.path.clone(),
+            size: file.size,
+            sha256: file.sha256.clone(),
+            key: "key".into(),
+            url: "https://cdn.example/a".into(),
+        };
+        (
+            PlanRequest {
+                site: "site".into(),
+                target: "live".into(),
+                files: vec![file],
+            },
+            PlanResponse {
+                plan_id: "plan".into(),
+                missing_blobs: vec![],
+                assets: vec![asset],
+                cdn_uploads: vec![],
+            },
+        )
+    }
+
+    #[test]
+    fn reused_assets_require_exact_inventory() {
+        let (request, plan) = inventory();
+        assert!(validate_plan(&request, &BTreeMap::new(), &plan, true)
+            .unwrap()
+            .is_empty());
+        for fault in 0..5 {
+            let mut invalid = plan.clone();
+            match fault {
+                0 => invalid.assets.clear(),
+                1 => invalid.assets.push(invalid.assets[0].clone()),
+                2 => invalid.assets[0].path = "foreign".into(),
+                3 => invalid.assets[0].size += 1,
+                _ => invalid.assets[0].sha256 = "b".repeat(64),
+            }
+            assert_eq!(
+                validate_plan(&request, &BTreeMap::new(), &invalid, true).unwrap_err(),
+                "incomplete or inconsistent asset resolution"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_blobs_resolve_first_site_alias_and_reject_bad_descriptors() {
+        let (mut request, mut plan) = inventory();
+        let site = FileEntry {
+            path: "index.html".into(),
+            role: AssetRole::SiteFile,
+            ..request.files[0].clone()
+        };
+        request.files.push(site.clone());
+        request.files.push(FileEntry {
+            path: "alias.html".into(),
+            ..site.clone()
+        });
+        plan.missing_blobs.push(Blob {
+            sha256: site.sha256.clone(),
+            size: site.size,
+        });
+        let sources = validate_plan(&request, &BTreeMap::new(), &plan, true).unwrap();
+        assert_eq!(sources, vec![&request.files[1]]);
+        for fault in 0..3 {
+            let mut invalid = plan.clone();
+            let expected = match fault {
+                0 => {
+                    invalid.missing_blobs[0].sha256 = "b".repeat(64);
+                    "foreign or inconsistent missing blob"
+                }
+                1 => {
+                    invalid.missing_blobs[0].size += 1;
+                    "foreign or inconsistent missing blob"
+                }
+                _ => {
+                    invalid.missing_blobs.push(invalid.missing_blobs[0].clone());
+                    "duplicate missing blob"
+                }
+            };
+            assert_eq!(
+                validate_plan(&request, &BTreeMap::new(), &invalid, true).unwrap_err(),
+                expected
+            );
+        }
+        // CDN content alone does not authorize a site-blob transfer.
+        request.files.retain(|f| f.role == AssetRole::CdnAsset);
+        assert_eq!(
+            validate_plan(&request, &BTreeMap::new(), &plan, true).unwrap_err(),
+            "foreign or inconsistent missing blob"
+        );
+    }
 }
