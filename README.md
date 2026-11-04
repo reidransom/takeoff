@@ -5,6 +5,26 @@ in Dash. It does not build your project or create the website. Install the
 `takeoff` command, enable the website's target, and generate your public output
 before deploying.
 
+## Install
+
+On **Linux/amd64**, install the client from
+[Forgejo releases](https://src.r2ware.dev/reid/takeoff/releases).
+Requires Bash, curl, Python 3, and trusted system CA certificates:
+
+```bash
+curl -fsSL https://src.r2ware.dev/reid/takeoff/raw/branch/main/install.sh | bash
+```
+
+The installer selects the latest stable release, verifies the client archive
+against the release's `SHA256SUMS`, and installs `takeoff` into `~/.local/bin`
+without sudo. Ensure that directory is on `PATH`, then run `takeoff --help`.
+It does not install the `takeoffd` daemon.
+
+The repository must have a
+published release with binary assets; tags alone are not installable.
+You can download and inspect `install.sh` before running it instead of piping
+it directly to Bash.
+
 ## Deploy
 
 Create `~/.config/dash/credentials.toml` with an API key belonging to the website

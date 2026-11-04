@@ -193,6 +193,40 @@ above and were not exercised locally.
 
 ### Standalone Linux/amd64 downloads
 
+The client can be installed with the repository's `install.sh`:
+
+```sh
+curl -fsSL https://src.r2ware.dev/reid/takeoff/raw/branch/main/install.sh | bash
+```
+
+Requirements: Linux/amd64, Bash, curl, Python 3, and trusted CA certificates.
+The installer resolves the latest stable Forgejo release, downloads only the
+client archive and `SHA256SUMS` over verified HTTPS, checks its SHA-256 digest,
+and atomically installs the executable to `~/.local/bin/takeoff`. It does not
+use sudo or install the daemon. Failed downloads, checksum mismatches, or
+invalid archives leave an existing client unchanged.
+
+Pin a release and optionally select another destination:
+
+```sh
+curl -fsSL https://src.r2ware.dev/reid/takeoff/raw/branch/main/install.sh \
+  | bash -s -- --version v1.2.3 --install-dir "$HOME/.local/bin"
+```
+
+Use a published tag in place of `v1.2.3`. Ensure the selected directory is on
+`PATH`, then run `takeoff --help`. Checksums detect corruption, not a compromised
+release publisher; trust the repository and inspect the script before execution
+if desired. The raw script URL becomes available when `install.sh` is published
+on `main`; a complete release with binary assets is also required.
+
+Installer regression checks use isolated release fixtures:
+
+```sh
+python3 -m unittest discover -s tools -p test_install.py -v
+```
+
+For manual installation instead:
+
 Open the **Releases** page of the Forgejo repository hosting this checkout and
 select the desired version tag. Download these three assets for that same tag
 (replace `v1.2.3` below with the selected tag):
