@@ -3,6 +3,7 @@ use deploy_client::PushOptions;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
+#[cfg(test)]
 const DEFAULT_DASH_URL: &str = "https://r2ware.dev";
 
 #[derive(Args, Default)]
@@ -11,9 +12,13 @@ pub(super) struct PushArgs {
     #[arg(value_name = "DIRECTORY")]
     pub positional_directory: Option<PathBuf>,
     /// Source directory; alternative to positional DIRECTORY (default ./_site)
-    #[arg(long, value_name = "DIRECTORY", conflicts_with = "positional_directory")]
+    #[arg(
+        long,
+        value_name = "DIRECTORY",
+        conflicts_with = "positional_directory"
+    )]
     pub directory: Option<PathBuf>,
-    /// Dash root URL (default https://r2ware.dev), or an explicit private /v0 staging URL
+    /// Dash root or API URL (default: Dash credentials file, then https://r2ware.dev)
     #[arg(long)]
     pub url: Option<String>,
     /// Existing Dash website slug (default: current working-directory basename)
@@ -80,7 +85,7 @@ where
 
 #[derive(Args, Default)]
 pub(super) struct ConnectionArgs {
-    /// Dash root URL (default https://r2ware.dev)
+    /// Dash root or API URL (default: Dash credentials file, then https://r2ware.dev)
     #[arg(long)]
     pub url: Option<String>,
     /// Existing Dash website slug (default: current working-directory basename)
@@ -112,10 +117,10 @@ impl ConnectionArgs {
         deploy_core::validate_site(&site)
             .map_err(|_| "invalid site slug; use --site with a valid website slug")?;
         Ok(Connection {
-            url: self
-                .url
-                .or(config.url)
-                .unwrap_or_else(|| DEFAULT_DASH_URL.into()),
+            url: match self.url.or(config.url) {
+                Some(url) => url,
+                None => deploy_client::credentials::default_url().map_err(str::to_owned)?,
+            },
             site,
             target: self
                 .target
@@ -126,8 +131,9 @@ impl ConnectionArgs {
 }
 fn load_project(cwd: &Path) -> Result<Project, String> {
     match std::fs::read_to_string(cwd.join("project.toml")) {
-        Ok(text) => toml::from_str(&text)
-            .map_err(|_| "invalid project.toml: expected supported [tool.takeoff] fields".to_owned()),
+        Ok(text) => toml::from_str(&text).map_err(|_| {
+            "invalid project.toml: expected supported [tool.takeoff] fields".to_owned()
+        }),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Project::default()),
         Err(_) => Err("cannot read project.toml".into()),
     }
@@ -252,7 +258,10 @@ mod tests {
             "not valid TOML = [",
         ] {
             std::fs::write(cwd.join("deploy.toml"), legacy).unwrap();
-            assert_eq!(args(&[]).resolve(&cwd).unwrap().options.site, "project-name");
+            assert_eq!(
+                args(&[]).resolve(&cwd).unwrap().options.site,
+                "project-name"
+            );
             assert_eq!(
                 ConnectionArgs::default().resolve(&cwd).unwrap().url,
                 DEFAULT_DASH_URL
@@ -305,7 +314,9 @@ mod tests {
             );
             assert_eq!(
                 resolved.options.cdn_prefixes,
-                configured.cdn_prefixes.unwrap_or_else(|| vec!["assets/".into()])
+                configured
+                    .cdn_prefixes
+                    .unwrap_or_else(|| vec!["assets/".into()])
             );
             let connection = ConnectionArgs::default().resolve(&cwd).unwrap();
             assert_eq!(connection.url, resolved.url);
@@ -317,9 +328,21 @@ mod tests {
     fn url_precedence_is_explicit_then_project_then_builtin() {
         for (configured, explicit, expected) in [
             (None, None, "https://r2ware.dev"),
-            (Some("https://project.example"), None, "https://project.example"),
-            (Some("https://project.example"), Some("https://cli.example"), "https://cli.example"),
-            (None, Some("http://127.0.0.1:8788/v0"), "http://127.0.0.1:8788/v0"),
+            (
+                Some("https://project.example"),
+                None,
+                "https://project.example",
+            ),
+            (
+                Some("https://project.example"),
+                Some("https://cli.example"),
+                "https://cli.example",
+            ),
+            (
+                None,
+                Some("http://127.0.0.1:8788/v0"),
+                "http://127.0.0.1:8788/v0",
+            ),
             (Some(""), None, ""),
             (Some("https://project.example"), Some(""), ""),
         ] {
@@ -328,7 +351,8 @@ mod tests {
                 std::fs::write(
                     dir.path().join("project.toml"),
                     format!("[tool.takeoff]\nurl = {url:?}\n"),
-                ).unwrap();
+                )
+                .unwrap();
             }
             let mut push = args(&[".", "--site", "example"]);
             push.url = explicit.map(str::to_owned);
@@ -420,8 +444,15 @@ cdn_prefixes = ["assets/", "media/"]
         let (_root, cwd) = project();
         let output = cwd.join("different-site");
         std::fs::create_dir(&output).unwrap();
-        std::fs::write(output.join("project.toml"), "[tool.takeoff]\nsite = 'output'\n").unwrap();
-        for values in [vec!["different-site"], vec!["--directory", "different-site"]] {
+        std::fs::write(
+            output.join("project.toml"),
+            "[tool.takeoff]\nsite = 'output'\n",
+        )
+        .unwrap();
+        for values in [
+            vec!["different-site"],
+            vec!["--directory", "different-site"],
+        ] {
             let resolved = args(&values).resolve(&cwd).unwrap();
             assert_eq!(resolved.directory, output);
             assert_eq!(resolved.options.site, "project-name");
@@ -431,7 +462,11 @@ cdn_prefixes = ["assets/", "media/"]
     #[test]
     fn directory_flag_and_positional_override_config() {
         let (_root, cwd) = project();
-        std::fs::write(cwd.join("project.toml"), "[tool.takeoff]\ndirectory = 'configured'\n").unwrap();
+        std::fs::write(
+            cwd.join("project.toml"),
+            "[tool.takeoff]\ndirectory = 'configured'\n",
+        )
+        .unwrap();
         for values in [vec!["explicit"], vec!["--directory", "explicit"]] {
             assert_eq!(
                 args(&values).resolve(&cwd).unwrap().directory,
@@ -443,7 +478,12 @@ cdn_prefixes = ["assets/", "media/"]
     #[test]
     fn cdn_empty_config_and_no_cdn_disable_defaults() {
         let (_root, cwd) = project();
-        assert!(args(&["--no-cdn"]).resolve(&cwd).unwrap().options.cdn_prefixes.is_empty());
+        assert!(args(&["--no-cdn"])
+            .resolve(&cwd)
+            .unwrap()
+            .options
+            .cdn_prefixes
+            .is_empty());
         for prefixes in ["[]", "['configured/']"] {
             std::fs::write(
                 cwd.join("project.toml"),
@@ -452,7 +492,12 @@ cdn_prefixes = ["assets/", "media/"]
             .unwrap();
             let configured = args(&[]).resolve(&cwd).unwrap();
             assert_eq!(configured.options.cdn_prefixes.is_empty(), prefixes == "[]");
-            assert!(args(&["--no-cdn"]).resolve(&cwd).unwrap().options.cdn_prefixes.is_empty());
+            assert!(args(&["--no-cdn"])
+                .resolve(&cwd)
+                .unwrap()
+                .options
+                .cdn_prefixes
+                .is_empty());
             assert_eq!(
                 args(&["--cdn-prefix", "one/", "--cdn-prefix", "two/"])
                     .resolve(&cwd)
@@ -473,7 +518,11 @@ cdn_prefixes = ["assets/", "media/"]
             assert!(args(&[]).resolve(&cwd).err().unwrap().contains("--site"));
             assert!(ConnectionArgs::default().resolve(&cwd).is_err());
             assert_eq!(
-                args(&["--site", "valid-site"]).resolve(&cwd).unwrap().options.site,
+                args(&["--site", "valid-site"])
+                    .resolve(&cwd)
+                    .unwrap()
+                    .options
+                    .site,
                 "valid-site"
             );
         }
@@ -485,12 +534,18 @@ cdn_prefixes = ["assets/", "media/"]
         use std::os::unix::ffi::OsStringExt;
 
         let root = tempfile::tempdir().unwrap();
-        let cwd = root.path().join(std::ffi::OsString::from_vec(vec![b'a', 0xff]));
+        let cwd = root
+            .path()
+            .join(std::ffi::OsString::from_vec(vec![b'a', 0xff]));
         std::fs::create_dir(&cwd).unwrap();
         assert!(args(&[]).resolve(&cwd).is_err());
         assert!(ConnectionArgs::default().resolve(&cwd).is_err());
         assert_eq!(
-            args(&["--site", "explicit"]).resolve(&cwd).unwrap().options.site,
+            args(&["--site", "explicit"])
+                .resolve(&cwd)
+                .unwrap()
+                .options
+                .site,
             "explicit"
         );
     }
@@ -498,12 +553,21 @@ cdn_prefixes = ["assets/", "media/"]
     #[test]
     fn explicit_empty_values_do_not_fall_back() {
         let (_root, cwd) = project();
-        for text in ["[tool.takeoff]\nsite = ''\n", "[tool.takeoff]\ndirectory = ''\n"] {
+        for text in [
+            "[tool.takeoff]\nsite = ''\n",
+            "[tool.takeoff]\ndirectory = ''\n",
+        ] {
             std::fs::write(cwd.join("project.toml"), text).unwrap();
             assert!(args(&[]).resolve(&cwd).is_err());
-            assert!(args(&["--site", "valid", "--directory", "output"]).resolve(&cwd).is_ok());
+            assert!(args(&["--site", "valid", "--directory", "output"])
+                .resolve(&cwd)
+                .is_ok());
         }
-        std::fs::write(cwd.join("project.toml"), "[tool.takeoff]\nsite = 'configured'\n").unwrap();
+        std::fs::write(
+            cwd.join("project.toml"),
+            "[tool.takeoff]\nsite = 'configured'\n",
+        )
+        .unwrap();
         let connection = ConnectionArgs {
             site: Some(String::new()),
             ..ConnectionArgs::default()
@@ -523,14 +587,16 @@ cdn_prefixes = ["assets/", "media/"]
 
         let (_root, cwd) = project();
         let resolved = args(&[]).resolve(&cwd).unwrap();
-        let error = deploy_client::dry_run_directory(
-            &resolved.directory,
-            &resolved.url,
-            &resolved.options,
-        )
-        .unwrap_err();
+        let error =
+            deploy_client::dry_run_directory(&resolved.directory, &resolved.url, &resolved.options)
+                .unwrap_err();
         assert_eq!(
-            error.source().unwrap().downcast_ref::<std::io::Error>().unwrap().kind(),
+            error
+                .source()
+                .unwrap()
+                .downcast_ref::<std::io::Error>()
+                .unwrap()
+                .kind(),
             std::io::ErrorKind::NotFound
         );
     }

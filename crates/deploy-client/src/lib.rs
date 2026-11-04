@@ -1,3 +1,4 @@
+pub mod credentials;
 pub mod operations;
 mod production;
 mod workers;
@@ -337,7 +338,7 @@ pub fn dry_run_directory(
     base_url: &str,
     options: &PushOptions,
 ) -> Result<DryRunSummary, PushError> {
-    let token = std::env::var("DASH_API_TOKEN").ok();
+    let token = credentials::token(base_url).map_err(|e| PushError::new(directory.as_ref(), e))?;
     dry_run_with_token(directory.as_ref(), base_url, options, token.as_deref())
 }
 fn dry_run_with_token(
@@ -381,7 +382,7 @@ pub fn push_directory(
     base_url: &str,
     options: &PushOptions,
 ) -> Result<PushSummary, PushError> {
-    let token = std::env::var("DASH_API_TOKEN").ok();
+    let token = credentials::token(base_url).map_err(|e| PushError::new(directory.as_ref(), e))?;
     push_with_token(directory.as_ref(), base_url, options, token.as_deref())
 }
 fn push_with_token(

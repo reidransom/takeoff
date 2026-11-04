@@ -6,7 +6,7 @@ use deploy_client::{dry_run_directory, operations, push_directory};
 #[command(
     name = "takeoff",
     about = "Deploy a site (defaults: ./_site, current directory's site slug, live, assets/ CDN)",
-    after_help = "Settings: CLI flags override [tool.takeoff] in ./project.toml, then built-in defaults. With no subcommand, deploy using push."
+    after_help = "Settings: CLI flags override [tool.takeoff] in ./project.toml, then built-in defaults. Dash credentials: ~/.config/dash/credentials.toml (DASH_API_TOKEN overrides api_key). With no subcommand, deploy using push."
 )]
 struct Cli {
     #[command(flatten)]
@@ -194,7 +194,10 @@ mod tests {
 
     #[test]
     fn bare_root_dispatches_push() {
-        assert!(matches!(parse(&[]).unwrap().into_command(), Command::Push(_)));
+        assert!(matches!(
+            parse(&[]).unwrap().into_command(),
+            Command::Push(_)
+        ));
     }
 
     #[test]
@@ -213,7 +216,10 @@ mod tests {
         };
         assert_eq!(args.site.as_deref(), Some("example"));
         assert_eq!(args.target.as_deref(), Some("live"));
-        assert_eq!(args.directory.as_deref(), Some(std::path::Path::new("output")));
+        assert_eq!(
+            args.directory.as_deref(),
+            Some(std::path::Path::new("output"))
+        );
         assert_eq!(args.url.as_deref(), Some("https://dash.dev.example"));
         assert_eq!(args.cdn_prefix, ["media/"]);
         assert!(args.dry_run);
@@ -240,19 +246,27 @@ mod tests {
     fn inspection_and_mutation_subcommands_remain_supported() {
         let id = "00000000-0000-4000-8000-000000000001";
         assert!(matches!(
-            parse(&["releases", "--site", "example"]).unwrap().into_command(),
+            parse(&["releases", "--site", "example"])
+                .unwrap()
+                .into_command(),
             Command::Releases(_)
         ));
         assert!(matches!(
-            parse(&["status", "--deployment", id]).unwrap().into_command(),
+            parse(&["status", "--deployment", id])
+                .unwrap()
+                .into_command(),
             Command::Status(_)
         ));
         assert!(matches!(
-            parse(&["status", "--operation", id]).unwrap().into_command(),
+            parse(&["status", "--operation", id])
+                .unwrap()
+                .into_command(),
             Command::Status(_)
         ));
         assert!(matches!(
-            parse(&["commit", "--deployment", id]).unwrap().into_command(),
+            parse(&["commit", "--deployment", id])
+                .unwrap()
+                .into_command(),
             Command::Commit(_)
         ));
         assert!(matches!(
@@ -315,7 +329,6 @@ mod tests {
         }
     }
 
-
     #[test]
     fn root_push_and_releases_use_namespaced_config_and_cli_overrides() {
         let cwd = tempfile::tempdir().unwrap();
@@ -337,10 +350,14 @@ mod tests {
 
             let mut values = prefix;
             values.extend([
-                "--url", "https://explicit.example",
-                "--site", "explicit",
-                "--target", "live",
-                "--directory", "explicit-output",
+                "--url",
+                "https://explicit.example",
+                "--site",
+                "explicit",
+                "--target",
+                "live",
+                "--directory",
+                "explicit-output",
                 "--no-cdn",
             ]);
             let Command::Push(args) = parse(&values).unwrap().into_command() else {
@@ -354,9 +371,22 @@ mod tests {
             assert!(resolved.options.cdn_prefixes.is_empty());
         }
         for (values, url, site, target) in [
-            (vec!["releases"], "https://configured.example", "configured", "preview"),
             (
-                vec!["releases", "--url", "https://explicit.example", "--site", "explicit", "--target", "live"],
+                vec!["releases"],
+                "https://configured.example",
+                "configured",
+                "preview",
+            ),
+            (
+                vec![
+                    "releases",
+                    "--url",
+                    "https://explicit.example",
+                    "--site",
+                    "explicit",
+                    "--target",
+                    "live",
+                ],
                 "https://explicit.example",
                 "explicit",
                 "live",

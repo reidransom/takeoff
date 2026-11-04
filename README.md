@@ -7,25 +7,43 @@ before deploying.
 
 ## Deploy
 
-From your project directory, set a Dash API token belonging to the website owner
-or an authorized superuser, preview the changes, then publish:
+Create `~/.config/dash/credentials.toml` with an API key belonging to the website
+owner or an authorized superuser:
+
+```toml
+api_endpoint = "https://r2ware.dev/api/v2"
+api_key = "your-api-key"
+```
+
+Keep this file private (`chmod 600 ~/.config/dash/credentials.toml`) and outside
+your project's public output.
+
+For example, a project with generated output in `_site/` looks like:
+
+```text
+my-project/
+└── _site/
+    ├── index.html
+    └── assets/
+        └── app.css
+```
+
+Change into `my-project`, preview the changes, then publish:
 
 ```bash
-cd my-site
-read -rsp 'Dash API token: ' DASH_API_TOKEN; printf '\n'
-export DASH_API_TOKEN
+cd my-project
 
 takeoff --dry-run   # Preview added, changed and removed paths.
 takeoff             # Upload missing content and publish.
 takeoff releases    # Inspect retained releases and current selection.
 ```
 
-No configuration file is required. Takeoff defaults to:
+No project configuration file is required. Takeoff defaults to:
 
 | Setting | Default | Command-line override |
 | --- | --- | --- |
-| Dash URL | `https://r2ware.dev` | `--url https://dash.example` |
-| Website | Current working-directory basename (`my-site` above) | `--site existing-site` |
+| Dash URL | Credential `api_endpoint`, or `https://r2ware.dev` if unset | `--url https://dash.example` |
+| Website | Current working-directory basename (`my-project` above) | `--site existing-site` |
 | Target | `live` | `--target preview` |
 | Source directory | `./_site` | `--directory ./dist` (or positional `./dist`) |
 | CDN prefixes | `["assets/"]` | Repeat `--cdn-prefix` to replace the list; `--no-cdn` to disable it |

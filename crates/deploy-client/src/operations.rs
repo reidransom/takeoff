@@ -97,7 +97,7 @@ fn selection(client: &Client, endpoint: &Endpoint<'_>, target: &str) -> Result<V
 
 pub fn releases(url: &str, site: &str, target: &str) -> Result<Value, PushError> {
     validate_site(target).map_err(|_| PushError::new("Dash", "invalid target"))?;
-    let token = std::env::var("DASH_API_TOKEN").ok();
+    let token = crate::credentials::token(url).map_err(|e| PushError::new("Dash", e))?;
     let endpoint = endpoint(url, site, token.as_deref())?;
     selection(&client()?, &endpoint, target).map_err(|e| e.error())
 }
@@ -158,7 +158,7 @@ pub fn status(
     rollback: bool,
 ) -> Result<OperationResult, PushError> {
     identifier(id)?;
-    let token = std::env::var("DASH_API_TOKEN").ok();
+    let token = crate::credentials::token(url).map_err(|e| PushError::new("Dash", e))?;
     let endpoint = endpoint(url, site, token.as_deref())?;
     let client = client()?;
     let kind = if rollback { "operation" } else { "deployment" };
@@ -275,7 +275,7 @@ pub fn retry_commit(
     id: &str,
 ) -> Result<OperationResult, PushError> {
     identifier(id)?;
-    let token = std::env::var("DASH_API_TOKEN").ok();
+    let token = crate::credentials::token(url).map_err(|e| PushError::new("Dash", e))?;
     let endpoint = endpoint(url, site, token.as_deref())?;
     let client = client()?;
     let outcome = commit(&client, &endpoint, id)?;
@@ -309,7 +309,7 @@ pub fn rollback(
     {
         return Err(PushError::new("Dash", "invalid release/generation"));
     }
-    let token = std::env::var("DASH_API_TOKEN").ok();
+    let token = crate::credentials::token(url).map_err(|e| PushError::new("Dash", e))?;
     let endpoint = endpoint(url, site, token.as_deref())?;
     let client = client()?;
     eprintln!("retry: takeoff rollback {} --target {} --release {} --expected-generation {} --operation-id {}", endpoint.command_options(), request.target, request.release_id, request.expected_generation, request.operation_id);

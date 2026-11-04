@@ -323,13 +323,12 @@ operation.
 
 ## Push a directory to Dash
 
-Takeoff connects to `https://r2ware.dev` by default. From your project working
-directory, with built output in `./_site`, set a Dash API token authorized for
-the existing website and preview or publish:
+Takeoff reads Dash credentials from `~/.config/dash/credentials.toml`. From your
+project working directory, with built output in `./_site` and an API key
+authorized for the existing website, preview or publish:
 
 ```sh
 cd my-site
-export DASH_API_TOKEN='your-api-token'
 takeoff --dry-run
 takeoff
 ```
@@ -340,6 +339,34 @@ exactly: no Git lookup, parent search, or silent normalization. If it is not a
 valid site slug, pass `--site`. This command does not create a website or target.
 By default, files under `assets/` are CDN assets, not site-local paths; use
 `--no-cdn` if your pages expect all assets at their original site paths.
+
+### Dash credentials
+
+Use the same private credential file as Dash:
+
+```toml
+api_endpoint = "https://r2ware.dev/api/v2"
+api_key = "your-api-key"
+```
+
+Existing files with unquoted `api_endpoint = https://…` and `api_key = …`
+values are also supported. Keep this file private (for example, mode `600`);
+do not copy credentials into the project or source output.
+
+The endpoint precedence is **`--url` → `tool.takeoff.url` →
+credential `api_endpoint` → `https://r2ware.dev`**. Both a Dash root URL and
+its `/api/v2` endpoint are accepted; Takeoff appends the website sync route
+without duplicating `/api/v2`.
+
+Authentication uses **`DASH_API_TOKEN` → credential `api_key`**. Exporting
+`DASH_API_TOKEN` remains supported for CI and containers. Push, dry-run,
+releases, status, commit, and rollback use the same credential resolution.
+Explicit local `/v0` staging URLs do not read or send Dash credentials.
+
+A missing credential file is optional when overrides supply the required
+settings. Malformed or unreadable credentials fail without echoing their
+contents. Supplying both an explicit/project URL and `DASH_API_TOKEN` bypasses
+the credential file entirely.
 
 For explicit overrides, for example:
 
@@ -378,12 +405,12 @@ directory = "./dist"
 cdn_prefixes = ["assets/rev/", "media/"]
 ```
 
-For every configurable setting, precedence is **CLI → `project.toml` `[tool.takeoff]`
-→ built-in default**:
+For project settings, precedence is **CLI → `project.toml` `[tool.takeoff]`
+→ default**. The URL default first consults Dash credentials:
 
 | Setting | Default | CLI override |
 | --- | --- | --- |
-| `url` | `https://r2ware.dev` | `--url` |
+| `url` | Credential `api_endpoint`, then `https://r2ware.dev` | `--url` |
 | `site` | Current working-directory basename, used verbatim | `--site` |
 | `target` | `live` | `--target` |
 | `directory` | `./_site` | `--directory` or positional `DIRECTORY` |
@@ -406,10 +433,10 @@ The file may contain unrelated top-level keys and sibling `[tool.*]` sections.
 Missing `project.toml`, `tool`, or `tool.takeoff` means defaults; only the supported
 fields inside `[tool.takeoff]` are accepted. Unknown Takeoff fields, invalid relevant
 table types, malformed TOML, and invalid effective values fail before network
-requests. Credentials are not Takeoff configuration fields: keep `DASH_API_TOKEN`
-in the environment, never in this file. Parsing errors do not echo configuration
-contents. Configuration files inside the output directory are still ordinary
-input; keep project configuration outside output.
+requests. Credentials are not Takeoff configuration fields: keep the API key
+in `~/.config/dash/credentials.toml` or `DASH_API_TOKEN`, never in this file.
+Parsing errors do not echo configuration contents. Configuration files inside
+the output directory are still ordinary input; keep project configuration outside output.
 
 ```sh
 takeoff
@@ -895,7 +922,7 @@ provider-backed acceptance.
 | Argument or option | Meaning |
 | --- | --- |
 | `DIRECTORY` / `--directory` | Existing source directory, default `./_site`. Either explicit form overrides `tool.takeoff.directory`; supplying both is an error. |
-| `--url` | Dash root URL; defaults to `https://r2ware.dev` when neither supplied nor configured. An explicit URL ending in `/v0` selects local staging. |
+| `--url` | Dash root or `/api/v2` URL; overrides project and credential endpoints, then falls back to `https://r2ware.dev`. An explicit URL ending in `/v0` selects local staging. |
 | `--site` | Site identifier, default current working-directory basename without normalization: 1–64 lowercase ASCII letters, digits, or hyphens; the first character must be a letter or digit. An invalid basename requires `--site` (or `tool.takeoff.site`). The website must already exist in Dash. |
 | `--target` | Target identifier, default `live`. Dash enforces target existence, naming, and authorization. Local identifiers use the same general slug syntax as sites. |
 | `--cdn-prefix` | Repeatable literal source-relative prefix, replacing the entire configured/default list. Default list: `["assets/"]`. Matching files become CDN assets. This is not a glob. |
@@ -1223,7 +1250,7 @@ not physical power-loss durability or live-provider/deployed-topology acceptance
 
 | Error or symptom | Action |
 | --- | --- |
-| `DASH_API_TOKEN` required | Set the token for a Dash push, or use the explicit `/v0` URL for a local service. |
+| Dash API key required | Set `api_key` in `~/.config/dash/credentials.toml` or export `DASH_API_TOKEN`, or use the explicit `/v0` URL for a local service. |
 | Connection refused | Check the URL and whether the endpoint is available. |
 | Site or target rejected | Check the identifier, target configuration, and token authorization. |
 | Symlink or special-file error | Replace the unsupported entry with regular files. |

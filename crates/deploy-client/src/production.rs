@@ -23,6 +23,7 @@ impl<'a> Endpoint<'a> {
             return Err("endpoint must be an HTTP(S) URL without credentials, query, or fragment");
         }
         let root = url.as_str().trim_end_matches('/');
+        let root = root.strip_suffix("/api/v2").unwrap_or(root);
         let local = url.path().trim_end_matches('/').ends_with("/v0");
         let loopback = url.host_str().is_some_and(|host| {
             host == "localhost"
@@ -40,7 +41,7 @@ impl<'a> Endpoint<'a> {
             Some(
                 token
                     .filter(|t| !t.trim().is_empty())
-                    .ok_or("DASH_API_TOKEN is required for Dash pushes")?,
+                    .ok_or("Dash API key required: set api_key in ~/.config/dash/credentials.toml or DASH_API_TOKEN")?,
             )
         };
         Ok(Self {
