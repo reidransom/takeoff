@@ -41,7 +41,7 @@ def check_http(edge, expected, assets, *, session=None):
     for path in ("obsolete.html", "new.html", "assets/site/duplicate-b.txt", "assets/site/duplicate-renamed.txt"):
         if path not in expected:
             fetch(path, status=404)
-    for path in ("public/index.html", "deploy.toml", "_emails/secret.txt", "staging/release.json",
+    for path in ("public/index.html", "project.toml", "_emails/secret.txt", "staging/release.json",
                  "inventory-A.json", "evidence.json", "fixture.json", "token"):
         fetch(path, status=404)
     assert json.loads(fetch("release.json").content) == {

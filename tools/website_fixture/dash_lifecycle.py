@@ -64,8 +64,8 @@ def test_website_publication_lifecycle(committed_database, user, monkeypatch, tm
         local_edge(monkeypatch, tmp_path, site) as edge,
         dash_http(monkeypatch, provider) as (origin, plans, discovery),
     ):
-        config = tmp_path / "deploy.toml"
-        config.write_text(f'[deploy]\nurl = "{origin}"\nsite = "{site.slug}"\n'
+        config = tmp_path / "project.toml"
+        config.write_text(f'[tool.takeoff]\nurl = "{origin}"\nsite = "{site.slug}"\n'
                           f'directory = "{source}"\ncdn_prefixes = ["{CDN_PREFIX}"]\n')
 
         def cli(*arguments):

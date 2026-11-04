@@ -64,7 +64,10 @@ def check_preflight(client):
                     command = [str(client), "push", str(argument), "--url",
                                f"http://127.0.0.1:{boundary.server_port}{suffix}",
                                "--site", "takeoff-fixture"]
-                    if case != "omitted-prefix":
+                    if case == "omitted-prefix":
+                        # Explicitly omit CDN routing rather than inherit assets/.
+                        command += ["--no-cdn"]
+                    else:
                         command += ["--cdn-prefix", fixture.CDN_PREFIX]
                     result = subprocess.run(command, cwd=work, env=env, capture_output=True,
                                             text=True, timeout=15)

@@ -8,16 +8,34 @@ Takeoff scans and hashes a directory, uploads missing content, and deploys it th
 
 ## Push a directory to Dash
 
-Use your Dash root URL, an existing website identifier, and a Dash API token authorized for that website:
+Takeoff connects to `https://r2ware.dev` by default. From your project working
+directory, with built output in `./_site`, set a Dash API token authorized for
+the existing website and preview or publish:
 
 ```sh
+cd my-site
 export DASH_API_TOKEN='your-api-token'
-./target/debug/takeoff push ./site \
-  --url https://dash.example.com \
-  --site my-site
+takeoff --dry-run
+takeoff
 ```
 
-Replace the directory, URL, website, and token with your assigned values. Dash URLs must use HTTPS so bearer credentials are encrypted; plain HTTP is accepted only for `localhost` or literal loopback IP addresses used in local verification. `--target` defaults to `live`; supply another authorized target with `--target preview`. This command does not create a website or target.
+The website defaults to the current working-directory basename (`my-site`
+above), the target to `live`, and the source to `./_site`. The basename is used
+exactly: no Git lookup, parent search, or silent normalization. If it is not a
+valid site slug, pass `--site`. This command does not create a website or target.
+By default, files under `assets/` are CDN assets, not site-local paths; use
+`--no-cdn` if your pages expect all assets at their original site paths.
+
+For explicit overrides, for example:
+
+```sh
+takeoff --directory ./site --site existing-site --target preview --no-cdn
+```
+
+To use another Dash instance, configure `tool.takeoff.url` or pass `--url`. Dash URLs
+must use HTTPS so bearer credentials are encrypted; plain HTTP is accepted only
+for `localhost` or literal loopback IP addresses used in local verification.
+Explicit configured HTTPS development origins are used unchanged.
 
 For a directory containing one new site file, a successful Dash push prints:
 
@@ -35,40 +53,62 @@ Each push has a fresh upload identity. The client still scans and hashes the sou
 
 ### Project configuration and read-only planning
 
-Optionally put `deploy.toml` in the directory from which you run the client:
+No configuration file is required. Optionally put `project.toml` in the directory
+from which you run the client, specifying only overrides:
 
 ```toml
-[deploy]
-url = "https://dash.example.com"
-site = "my-site"
-target = "live"
-directory = "./_site"
+[tool.takeoff]
+site = "existing-site"
+directory = "./dist"
 cdn_prefixes = ["assets/rev/", "media/"]
 ```
 
-Only `./deploy.toml` is discovered: no parent-directory search and no search
-inside the source tree. Relative configured directories resolve against that
-file's directory (the working directory). An explicit positional directory
-resolves against the working directory. Explicit `DIRECTORY`, `--url`,
-`--site`, and `--target` override their configured values. If target is omitted
-from both, it defaults to `live`. One or more explicit `--cdn-prefix` values
-replace the entire configured list; they are never concatenated. Without
-either list, no files are CDN assets. To configure no prefixes, use
-`cdn_prefixes = []`. Concurrency remains a CLI option, defaulting to 4.
+For every configurable setting, precedence is **CLI → `project.toml` `[tool.takeoff]`
+→ built-in default**:
 
-Unknown configuration fields, malformed TOML, and invalid effective values
-fail before network requests. Credentials are not configuration fields:
-keep `DASH_API_TOKEN` in the environment, never in this file. Parsing errors
-do not echo configuration contents. Configuration files inside the source
-directory are still ordinary input; keep project configuration outside output.
+| Setting | Default | CLI override |
+| --- | --- | --- |
+| `url` | `https://r2ware.dev` | `--url` |
+| `site` | Current working-directory basename, used verbatim | `--site` |
+| `target` | `live` | `--target` |
+| `directory` | `./_site` | `--directory` or positional `DIRECTORY` |
+| `cdn_prefixes` | `["assets/"]` | Repeated `--cdn-prefix`, or `--no-cdn` |
+
+Only `./project.toml` is discovered: no parent-directory search and no search
+inside the output directory. Relative configured and explicit directories resolve
+against the working directory. Supplying both `--directory` and positional
+`DIRECTORY` is an error. URL/site/target resolution also applies to inspection
+and recovery commands.
+
+One or more explicit `--cdn-prefix` values replace the entire configured or
+default list; they are never concatenated. `--no-cdn` replaces it with an empty
+list and conflicts with `--cdn-prefix`. Configuring `cdn_prefixes = []` also
+disables CDN routing; omitting the field retains the `["assets/"]` default.
+`url` and `target` may also appear in `[tool.takeoff]`. Concurrency remains a CLI
+option, defaulting to 4.
+
+The file may contain unrelated top-level keys and sibling `[tool.*]` sections.
+Missing `project.toml`, `tool`, or `tool.takeoff` means defaults; only the supported
+fields inside `[tool.takeoff]` are accepted. Unknown Takeoff fields, invalid relevant
+table types, malformed TOML, and invalid effective values fail before network
+requests. Credentials are not Takeoff configuration fields: keep `DASH_API_TOKEN`
+in the environment, never in this file. Parsing errors do not echo configuration
+contents. Configuration files inside the output directory are still ordinary
+input; keep project configuration outside output.
 
 ```sh
-./target/debug/takeoff push
-./target/debug/takeoff push --dry-run
-./target/debug/takeoff push ./other-output --target preview --dry-run
+takeoff
+takeoff --dry-run
+takeoff --directory ./other-output --target preview --dry-run
+takeoff push ./other-output --target preview --dry-run
 ```
 
-`push --dry-run` scans, hashes, classifies, and validates exactly like push,
+Bare `takeoff` and root deployment flags execute a push. `takeoff push` remains
+an equivalent explicit subcommand, alongside `releases`, `status`, `commit`,
+and `rollback`. Put a subcommand's options after its name; mixing root
+deployment flags with a subcommand is rejected, not silently ignored.
+
+`--dry-run` (also `push --dry-run`) scans, hashes, classifies, and validates exactly like push,
 then calls Dash's authenticated read-only `POST /plan`. It prints JSON with
 `added`, `changed`, and `removed` source-relative paths compared with the
 selected release, plus `missing_bytes` (unique missing site blobs and CDN
@@ -94,7 +134,7 @@ Run the client from the Takeoff checkout with an existing source directory. Loca
 ```sh
 ./target/debug/takeoff push ./site \
   --url http://127.0.0.1:8788/v0 \
-  --site my-site
+  --site my-site --no-cdn
 ```
 
 A successful local push prints `staged`, not `published`. It creates a separate complete candidate under the local service's transfer root. It does not activate a website. A local service URL without `/v0` is not supported: it selects the Dash protocol, not an old-root compatibility path.
@@ -143,12 +183,14 @@ with fresh roots, then:
 # Repeat exactly to reuse content; expect staged and zero blobs/parts uploaded.
 ```
 
-Use **only** `assets/cdn/` as this fixture's CDN prefix. The site boundary
-download is exactly 16,777,216 bytes; CDN exact-limit and multipart files are
-16,777,216 and 16,777,217 bytes. Never push the full tree without its prefix:
-the multipart file exceeds the site-file limit. CDN source paths are displayed
-with sizes/digests, not linked as nonexistent site downloads; essential
-navigation, styling, and encoded downloads remain site-local without JavaScript.
+Use **only** `assets/cdn/` as this fixture's CDN prefix; the explicit option
+replaces the broader `assets/` default, keeping styles and ordinary downloads
+site-local. The site boundary download is exactly 16,777,216 bytes; CDN
+exact-limit and multipart files are 16,777,216 and 16,777,217 bytes. Do not use
+`--no-cdn` for the full fixture: the multipart file exceeds the site-file limit.
+CDN source paths are displayed with sizes/digests, not linked as nonexistent
+site downloads; essential navigation, styling, and encoded downloads remain
+site-local without JavaScript.
 
 To prepare revision changes (not during a scan/upload):
 
@@ -256,10 +298,10 @@ python3 tools/website_fixture/publication.py --dash-root ../dash \
 
 The actual CLI is invoked against an observable loopback network boundary,
 once with Dash routing and once with explicit private `/v0` routing for each
-case: omitted CDN prefix, symlink root, nondirectory root, file symlink,
+case: explicitly disabled CDN (`--no-cdn`, omitting the fixture prefix), symlink root, nondirectory root, file symlink,
 directory symlink, FIFO and literal Unix backslash filename. Every invocation
 must exit nonzero before any connection/request, including the oversized
-16,777,217-byte file without its prefix; FIFOs must not hang. The pristine
+16,777,217-byte file with CDN disabled; FIFOs must not hang. The pristine
 template is compared afterward, and every disposable copy is removed.
 The same behavioral matrix is included in the unittest command above.
 
@@ -275,13 +317,13 @@ The exact node IDs and executed commands are recorded in evidence.
 The client suite supplies deterministic post-scan source mutation/growth
 checks; do not try to race-edit the website by hand during upload.
 
-The full local runner owns its temporary `deploy.toml`, generated source,
+The full local runner owns its temporary `project.toml`, generated source,
 inert owner token and fresh Dash site/target. Its real client/config sequence
 is equivalent to the following **inside that runner's disposable directory**:
 
 ```sh
 # The runner generates A and supplies DASH_API_TOKEN plus this external config:
-# [deploy]
+# [tool.takeoff]
 # url = "<actual ephemeral loopback Dash origin>"
 # site = "<run-owned existing external site>"
 # directory = "<isolated generated source, not this config directory>"
@@ -527,7 +569,7 @@ provider-backed acceptance.
 
 ```sh
 ./target/debug/takeoff push DIRECTORY \
-  --url https://dash.example.com \
+  --url https://r2ware.dev \
   --site my-site \
   --target live \
   --cdn-prefix 'assets/' \
@@ -537,11 +579,12 @@ provider-backed acceptance.
 
 | Argument or option | Meaning |
 | --- | --- |
-| `DIRECTORY` | Existing source directory; optional when `deploy.directory` is configured. |
-| `--url` | Dash root URL, required unless configured; an explicit URL ending in `/v0` selects local staging. |
-| `--site` | Site identifier, required unless configured: 1–64 lowercase ASCII letters, digits, or hyphens; the first character must be a letter or digit. The website must already exist in Dash. |
+| `DIRECTORY` / `--directory` | Existing source directory, default `./_site`. Either explicit form overrides `tool.takeoff.directory`; supplying both is an error. |
+| `--url` | Dash root URL; defaults to `https://r2ware.dev` when neither supplied nor configured. An explicit URL ending in `/v0` selects local staging. |
+| `--site` | Site identifier, default current working-directory basename without normalization: 1–64 lowercase ASCII letters, digits, or hyphens; the first character must be a letter or digit. An invalid basename requires `--site` (or `tool.takeoff.site`). The website must already exist in Dash. |
 | `--target` | Target identifier, default `live`. Dash enforces target existence, naming, and authorization. Local identifiers use the same general slug syntax as sites. |
-| `--cdn-prefix` | Optional, repeatable literal prefix of a source-relative path. Matching files become CDN assets. This is not a glob. |
+| `--cdn-prefix` | Repeatable literal source-relative prefix, replacing the entire configured/default list. Default list: `["assets/"]`. Matching files become CDN assets. This is not a glob. |
+| `--no-cdn` | Override configured/default prefixes with `[]`, keeping every file site-local. Conflicts with `--cdn-prefix`. |
 | `--concurrency` | Positive integer, default `4`. Bounds concurrent multipart part uploads; it does not make all site-file uploads parallel. |
 | `--dry-run` | Read-only Dash comparison; prints JSON paths and missing byte count, without uploads or deployment creation. |
 
@@ -549,12 +592,12 @@ Use `/` in prefixes and include a trailing slash when you mean a directory: `ass
 
 ## Inspect and recover publication
 
-These authenticated Dash-only commands share `deploy.toml` URL/site/target
-resolution with push, but need no source directory. They print JSON to stdout.
+These authenticated Dash-only commands share `project.toml` `[tool.takeoff]`
+URL/site/target resolution with push, but need no source directory. They print JSON to stdout.
 IDs and recovery commands go to stderr before commit/rollback effects:
 
 ```sh
-./target/debug/takeoff releases --url https://dash.example.com --site my-site
+./target/debug/takeoff releases --site my-site
 ./target/debug/takeoff status --deployment "$DEPLOYMENT_ID"
 ./target/debug/takeoff commit --deployment "$DEPLOYMENT_ID"
 ./target/debug/takeoff rollback --release 123 --expected-generation 7
@@ -596,7 +639,7 @@ the site is unchanged. No token, capability or recovery record is written to dis
 
 ## File routing and upload counts
 
-- Routing depends only on `--cdn-prefix`, never file size. Files outside every CDN prefix are site files.
+- Routing depends only on the effective CDN-prefix list (CLI, config, or default `["assets/"]`), never file size. Files outside every CDN prefix are site files.
 - Site files may be **up to and including 16 MiB**. Larger files outside every CDN prefix fail the entire push before any network requests or uploads. Add a matching prefix or reduce the file size; there is no automatic CDN fallback.
 - CDN assets up to 16 MiB use a single upload. Larger assets use 16 MiB multipart parts, with a smaller final part when needed. Transient failed parts can be retried without resending accepted parts.
 - The streaming scan computes whole-file SHA-256 values and, for multipart assets, per-part SHA-256 values. Dash supplies checksum-locked storage upload headers; modified upload bytes are rejected by storage.
