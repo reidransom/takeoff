@@ -204,8 +204,35 @@ settings above.
 
 ### Standalone Linux/amd64 downloads
 
+With curl and standard Linux utilities, install the latest client without sudo:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/reidransom/takeoff/main/install.sh | sh
+```
+
+The POSIX `sh` installer supports Linux/amd64 only and needs `tar` with gzip
+support, `sha256sum`, and coreutils; no Python or jq. It follows GitHub's latest
+published stable release redirect, downloads over verified HTTPS, verifies the archive
+against that release's `SHA256SUMS`, and atomically installs `takeoff` into
+`~/.local/bin`. Failed downloads or validation leave an existing client intact.
+It does not install the daemon, change shell profiles, or configure services.
+Add `~/.local/bin` to `PATH`.
+
+To pin a release or choose another writable directory:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/reidransom/takeoff/main/install.sh | sh -s -- --version v0.1.0 --install-dir "$HOME/.local/bin"
+```
+
+Public use requires `install.sh` on the repository's `main` branch and public
+access to the latest-release redirect and both download assets. A private repository or
+missing release returns HTTP 404; use the signed-in manual downloads below
+instead. No repository token is requested or stored by the installer.
+
+#### Manual installation
+
 Download `takeoff-v0.1.0-linux-amd64.tar.gz` and `SHA256SUMS` from
-[Releases](https://src.r2ware.dev/reid/takeoff/releases). Sign in if needed.
+[Releases](https://github.com/reidransom/takeoff/releases). Sign in if needed.
 The prebuilt client needs no Rust toolchain, Python, or curl.
 
 In the download directory:

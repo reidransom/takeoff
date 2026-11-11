@@ -6,19 +6,17 @@ deploying.
 
 ## Install
 
-On Linux/amd64, download `takeoff-v0.1.0-linux-amd64.tar.gz` and `SHA256SUMS`
-from [Releases](https://src.r2ware.dev/reid/takeoff/releases). Sign in if needed.
-Then, in the download directory:
+On Linux/amd64 with curl and standard Linux utilities:
 
 ```sh
-sha256sum --check --ignore-missing SHA256SUMS
-tar -xzf takeoff-v0.1.0-linux-amd64.tar.gz
-install -Dm0755 takeoff "$HOME/.local/bin/takeoff"
+curl -fsSL https://raw.githubusercontent.com/reidransom/takeoff/main/install.sh | sh
 ```
 
-Add `~/.local/bin` to `PATH`, then run `takeoff --help`.
-See [daemon installation](USAGE.md#standalone-linuxamd64-downloads) if you also
-need the private transfer service.
+Installs the latest client to `~/.local/bin` after SHA-256 verification.
+Add that directory to `PATH`, then run `takeoff --help`.
+The script and release assets must be publicly accessible.
+See [installation options](USAGE.md#standalone-linuxamd64-downloads) for
+version pinning, signed-in manual downloads, or the private transfer service.
 
 ## Deploy
 
