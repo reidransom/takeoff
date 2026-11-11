@@ -6,6 +6,12 @@ deploying.
 
 ## Install
 
+With [mise](https://mise.jdx.dev/):
+
+```sh
+mise use -g github:reidransom/takeoff
+```
+
 On Linux/amd64 with curl and standard Linux utilities:
 
 ```sh
