@@ -1,44 +1,39 @@
 # Deploy an existing project with Takeoff
 
-Takeoff publishes built static files to an existing **external-build** website
-in Dash. It does not build your project or create the website. Install the
-`takeoff` command, enable the website's target, and generate your public output
-before deploying.
+Takeoff deploys built static files to an existing external-build website in
+Dash. Build your project, create the website, and enable its target before
+deploying.
 
 ## Install
 
-On **Linux/amd64**, install the client from
-[Forgejo releases](https://src.r2ware.dev/reid/takeoff/releases).
-Requires Bash, curl, Python 3, and trusted system CA certificates:
+Linux/amd64 only. Requires Bash, curl, Python 3, and system CA certificates.
 
 ```bash
 curl -fsSL https://src.r2ware.dev/reid/takeoff/raw/branch/main/install.sh | bash
 ```
 
-The installer selects the latest stable release, verifies the client archive
-against the release's `SHA256SUMS`, and installs `takeoff` into `~/.local/bin`
-without sudo. Ensure that directory is on `PATH`, then run `takeoff --help`.
-It does not install the `takeoffd` daemon.
+The installer checks the latest release's checksum and installs the client to
+`~/.local/bin/takeoff`. No sudo needed. Add `~/.local/bin` to `PATH`, then run
+`takeoff --help`.
 
-The repository must have a
-published release with binary assets; tags alone are not installable.
-You can download and inspect `install.sh` before running it instead of piping
-it directly to Bash.
+The curl installer needs public repository access. If the repository is private,
+sign in to [Releases](https://src.r2ware.dev/reid/takeoff/releases) and use the
+[manual installation steps](USAGE.md#standalone-linuxamd64-downloads).
 
 ## Deploy
 
-Create `~/.config/dash/credentials.toml` with an API key belonging to the website
-owner or an authorized superuser:
+Create `~/.config/dash/credentials.toml` with an API key for the website owner
+or an authorized superuser:
 
 ```toml
 api_endpoint = "https://r2ware.dev/api/v2"
 api_key = "your-api-key"
 ```
 
-Keep this file private (`chmod 600 ~/.config/dash/credentials.toml`) and outside
-your project's public output.
+Keep credentials outside your project's public output. Restrict access with
+`chmod 600 ~/.config/dash/credentials.toml`.
 
-For example, a project with generated output in `_site/` looks like:
+For a project with built output in `_site/`:
 
 ```text
 my-project/
@@ -58,47 +53,46 @@ takeoff             # Upload missing content and publish.
 takeoff releases    # Inspect retained releases and current selection.
 ```
 
-No project configuration file is required. Takeoff defaults to:
+You don't need a project configuration file. The defaults are:
 
 | Setting | Default | Command-line override |
 | --- | --- | --- |
 | Dash URL | Credential `api_endpoint`, or `https://r2ware.dev` if unset | `--url https://dash.example` |
-| Website | Current working-directory basename (`my-project` above) | `--site existing-site` |
+| Website | Current working directory name, such as `my-project` | `--site existing-site` |
 | Target | `live` | `--target preview` |
-| Source directory | `./_site` | `--directory ./dist` (or positional `./dist`) |
+| Source directory | `./_site` | `--directory ./dist` or positional `./dist` |
 | CDN prefixes | `["assets/"]` | Repeat `--cdn-prefix` to replace the list; `--no-cdn` to disable it |
 
-The directory basename is used exactly, without searching Git or parent
-directories or normalizing it. If it is not a valid site slug, pass `--site`.
-The website and target must already exist in Dash.
+Takeoff uses the directory name as-is. It doesn't search Git or parent
+directories. If the name isn't a valid site slug, pass `--site`.
 
-Files under `assets/` are CDN assets by default: they are **not** served at their
-original site paths. Your project must use their canonical CDN URLs. If your
-built pages expect site-local assets, use `takeoff --no-cdn` (also on dry-runs).
-Site-local files are limited to 16 MiB each.
+Files under `assets/` go to the CDN by default, not their original site paths.
+Use their canonical CDN URLs in your pages. If your pages expect the original
+paths, pass `takeoff --no-cdn` for both previews and pushes. Site-local files
+cannot exceed 16 MiB.
 
 ## Optional overrides
 
-Command-line values override `[tool.takeoff]` in `project.toml`, which overrides the defaults. For
-example, deploy a different output with entirely site-local assets:
+Command-line options take precedence over `[tool.takeoff]` in `project.toml`,
+then the defaults. To deploy another directory without CDN routing:
 
 ```bash
 takeoff --directory ./dist --site existing-site --no-cdn --dry-run
 takeoff --directory ./dist --site existing-site --no-cdn
 ```
 
-Or select a replacement CDN-prefix list:
+To replace the CDN-prefix list:
 
 ```bash
 takeoff --cdn-prefix assets/rev/ --cdn-prefix media/
 ```
 
-Do not combine `--no-cdn` with `--cdn-prefix`, or `--directory` with a positional
-directory. The explicit `takeoff push` command remains supported; put its flags
-after `push`. Root deployment flags cannot be mixed with a subcommand.
+Don't combine `--no-cdn` with `--cdn-prefix`, or `--directory` with a positional
+directory. You can also use `takeoff push`; put its options after `push`.
+Don't mix root deployment options with a subcommand.
 
-For persistent overrides, optionally create `project.toml` in the project working
-directory, **outside** the generated output. Include only what you want to change:
+To save overrides, create `project.toml` in your working directory, outside the
+built output. Include only the settings you want to change:
 
 ```toml
 [tool.takeoff]
@@ -107,12 +101,13 @@ directory = "./dist"
 cdn_prefixes = []
 ```
 
-`url`, `target`, and `cdn_prefixes` can also be overridden there. An explicit
-empty prefix list disables CDN routing. Use the Dash root URL, not the published
-website URL; explicit private `/v0` URLs are only for local staging.
+You can also set `url`, `target`, and `cdn_prefixes` there. An empty prefix list
+disables CDN routing. Use the Dash root URL, not the published website URL.
+Private `/v0` URLs are for local staging only.
 
-Success prints `published`. Repeat pushes reuse existing content; removed files
-are removed from the newly published site. Only deploy public files—never put
-credentials, logs or private configuration in the output directory.
+A successful push prints `published`. Later pushes upload only missing content.
+Files you remove disappear from the new release. Everything in the output
+directory becomes public, so keep credentials, logs, and private configuration
+elsewhere.
 
-See [USAGE.md](USAGE.md) for CDN details, rollback and recovery commands.
+See [USAGE.md](USAGE.md) for CDN routing, rollback, and recovery.
