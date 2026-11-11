@@ -204,67 +204,38 @@ settings above.
 
 ### Standalone Linux/amd64 downloads
 
-To install the client:
+Download `takeoff-v0.1.0-linux-amd64.tar.gz` and `SHA256SUMS` from
+[Releases](https://src.r2ware.dev/reid/takeoff/releases). Sign in if needed.
+The prebuilt client needs no Rust toolchain, Python, or curl.
+
+In the download directory:
 
 ```sh
-curl -fsSL https://src.r2ware.dev/reid/takeoff/raw/branch/main/install.sh | bash
-```
-
-Requires Linux/amd64, Bash, curl, Python 3, and trusted CA certificates.
-The installer downloads the latest stable client archive and `SHA256SUMS`
-over HTTPS, checks the SHA-256 digest, then replaces
-`~/.local/bin/takeoff` atomically. It needs no sudo and does not install the
-daemon. A failed download, bad checksum, or invalid archive leaves the
-installed client unchanged.
-
-To pin a release or choose an install directory:
-
-```sh
-curl -fsSL https://src.r2ware.dev/reid/takeoff/raw/branch/main/install.sh \
-  | bash -s -- --version v0.1.0 --install-dir "$HOME/.local/bin"
-```
-
-Add the install directory to `PATH`, then run `takeoff --help`. A checksum
-detects corrupted downloads, not a compromised publisher. Read the script
-before running it if you want to check what it does.
-
-The curl installer needs public repository access. For a private repository,
-use the signed-in browser downloads below.
-
-To run the installer tests against isolated release fixtures:
-
-```sh
-python3 -m unittest discover -s tools -p test_install.py -v
-```
-
-For manual installation, sign in to
-[Releases](https://src.r2ware.dev/reid/takeoff/releases) if needed and
-download these files from v0.1.0:
-
-- `takeoff-v0.1.0-linux-amd64.tar.gz`
-- `takeoffd-v0.1.0-linux-amd64.tar.gz`
-- `SHA256SUMS`
-
-These are the same static glibc binaries used in the runtime images, not
-copies from host `target/`. Releases support Linux/amd64 only and use the
-pinned Rust 1.90.0 Debian Bookworm builder. There are no macOS, Windows, ARM,
-or other platform packages.
-
-Each archive contains one executable, `takeoff` or `takeoffd`, with mode `0755`.
-It does not include certificates or service configuration.
-
-Check both archives before extracting them:
-
-```sh
-sha256sum --check SHA256SUMS
+sha256sum --check --ignore-missing SHA256SUMS
 tar -xzf takeoff-v0.1.0-linux-amd64.tar.gz
-tar -xzf takeoffd-v0.1.0-linux-amd64.tar.gz
 install -Dm0755 takeoff "$HOME/.local/bin/takeoff"
 "$HOME/.local/bin/takeoff" --help
 ```
 
-Add `~/.local/bin` to `PATH`. The client needs native CA roots for HTTPS and
-an existing Dash site and API token to publish.
+`--ignore-missing` skips checksums for packages you didn't download.
+Add `~/.local/bin` to `PATH`. To publish, the client needs an existing Dash
+site and API token.
+
+Releases support Linux/amd64 only. They contain the same static glibc binaries
+as the runtime images, built with the pinned Rust 1.90.0 Debian Bookworm
+builder, not copies from host `target/`. Each archive contains one executable
+with mode `0755`, without certificates or service configuration. There are no
+macOS, Windows, ARM, or other platform packages.
+
+For the private daemon, download `takeoffd-v0.1.0-linux-amd64.tar.gz` from the
+same release. Check its checksum before extracting it:
+
+```sh
+sha256sum --check --ignore-missing SHA256SUMS
+tar -xzf takeoffd-v0.1.0-linux-amd64.tar.gz
+```
+
+A checksum detects corrupted downloads, not a compromised publisher.
 
 Install `takeoffd` only for a private service you've provisioned. Extracting
 the archive does not create users, directories, sockets, or a system service.

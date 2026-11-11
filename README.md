@@ -6,19 +6,19 @@ deploying.
 
 ## Install
 
-Linux/amd64 only. Requires Bash, curl, Python 3, and system CA certificates.
+On Linux/amd64, download `takeoff-v0.1.0-linux-amd64.tar.gz` and `SHA256SUMS`
+from [Releases](https://src.r2ware.dev/reid/takeoff/releases). Sign in if needed.
+Then, in the download directory:
 
-```bash
-curl -fsSL https://src.r2ware.dev/reid/takeoff/raw/branch/main/install.sh | bash
+```sh
+sha256sum --check --ignore-missing SHA256SUMS
+tar -xzf takeoff-v0.1.0-linux-amd64.tar.gz
+install -Dm0755 takeoff "$HOME/.local/bin/takeoff"
 ```
 
-The installer checks the latest release's checksum and installs the client to
-`~/.local/bin/takeoff`. No sudo needed. Add `~/.local/bin` to `PATH`, then run
-`takeoff --help`.
-
-The curl installer needs public repository access. If the repository is private,
-sign in to [Releases](https://src.r2ware.dev/reid/takeoff/releases) and use the
-[manual installation steps](USAGE.md#standalone-linuxamd64-downloads).
+Add `~/.local/bin` to `PATH`, then run `takeoff --help`.
+See [daemon installation](USAGE.md#standalone-linuxamd64-downloads) if you also
+need the private transfer service.
 
 ## Deploy
 
