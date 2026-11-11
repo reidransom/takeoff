@@ -221,7 +221,7 @@ Add `~/.local/bin` to `PATH`.
 To pin a release or choose another writable directory:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/reidransom/takeoff/main/install.sh | sh -s -- --version v0.1.0 --install-dir "$HOME/.local/bin"
+curl -fsSL https://raw.githubusercontent.com/reidransom/takeoff/main/install.sh | sh -s -- --version v0.1.1 --install-dir "$HOME/.local/bin"
 ```
 
 Public use requires `install.sh` on the repository's `main` branch and public
@@ -231,7 +231,7 @@ instead. No repository token is requested or stored by the installer.
 
 #### Manual installation
 
-Download `takeoff-v0.1.0-linux-amd64.tar.gz` and `SHA256SUMS` from
+Download `takeoff-v0.1.1-linux-amd64.tar.gz` and `SHA256SUMS` from
 [Releases](https://github.com/reidransom/takeoff/releases). Sign in if needed.
 The prebuilt client needs no Rust toolchain, Python, or curl.
 
@@ -239,7 +239,7 @@ In the download directory:
 
 ```sh
 sha256sum --check --ignore-missing SHA256SUMS
-tar -xzf takeoff-v0.1.0-linux-amd64.tar.gz
+tar -xzf takeoff-v0.1.1-linux-amd64.tar.gz
 install -Dm0755 takeoff "$HOME/.local/bin/takeoff"
 "$HOME/.local/bin/takeoff" --help
 ```
@@ -254,12 +254,12 @@ builder, not copies from host `target/`. Each archive contains one executable
 with mode `0755`, without certificates or service configuration. There are no
 macOS, Windows, ARM, or other platform packages.
 
-For the private daemon, download `takeoffd-v0.1.0-linux-amd64.tar.gz` from the
+For the private daemon, download `takeoffd-v0.1.1-linux-amd64.tar.gz` from the
 same release. Check its checksum before extracting it:
 
 ```sh
 sha256sum --check --ignore-missing SHA256SUMS
-tar -xzf takeoffd-v0.1.0-linux-amd64.tar.gz
+tar -xzf takeoffd-v0.1.1-linux-amd64.tar.gz
 ```
 
 A checksum detects corrupted downloads, not a compromised publisher.
