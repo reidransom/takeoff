@@ -325,6 +325,8 @@ release. It verifies the existing Git tag's commit and requires an existing
 release's tag/target commit to match exactly. A new release is created as a
 draft and published with `PATCH draft=false` only after every uploaded asset
 has been downloaded and verified against the local bytes.
+Upload and list responses can use different download URLs for the same asset;
+the final identity check uses attachment IDs and UUIDs, not URL text.
 
 An interrupted upload leaves the new release draft. Rerun the same command
 with the same immutable packages: identical existing assets are downloaded
@@ -342,8 +344,8 @@ readback on its own authenticated origin. Response bodies and redirect URLs
 are not printed because they can contain credentials or storage capabilities.
 The API contract follows the instance's
 [`swagger.v1.json`](https://forgejo.org/docs/latest/user/api/usage/) release/tag/
-attachment endpoints and Forgejo's
-[automatic token model](https://forgejo.org/docs/latest/user/actions/security/).
+attachment endpoints. Private draft readback uses the repository-restricted
+release token described above.
 
 Controlled local API tests (no real release/tag or external requests) are:
 

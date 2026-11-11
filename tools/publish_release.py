@@ -241,7 +241,7 @@ def publish(api, tag, commit, assets):
     for name in missing:
         verified[name] = api.upload(release_id, name, assets[name])
     current = asset_index(api.json("GET", path + "/assets"))
-    identity_fields = ("id", "name", "size", "type", "browser_download_url")
+    identity_fields = ("id", "uuid", "name", "size", "type")
     require(all(name in current and all(current[name].get(field) == verified[name].get(field)
                 for field in identity_fields) for name in assets),
             "release assets changed during publication")

@@ -75,7 +75,8 @@ class LocalForgejo:
 
     def add_asset(self, name, payload):
         asset_id = len(self.assets) + 1
-        asset = {"id": asset_id, "name": name, "size": len(payload), "type": "attachment",
+        asset = {"id": asset_id, "uuid": f"00000000-0000-0000-0000-{asset_id:012d}",
+                 "name": name, "size": len(payload), "type": "attachment",
                  "download_count": 0,
                  "browser_download_url": f"{self.url}/owner/takeoff/releases/download/{TAG}/{name}"}
         self.assets[name] = asset
@@ -162,22 +163,25 @@ class LocalForgejo:
                         return
                     if state.corrupt_upload == name:
                         payload = b"!" + payload[1:]
-                    self.respond(201, state.add_asset(name, payload))
-                elif self.command == "GET" and path.startswith(f"/owner/takeoff/releases/download/{TAG}/"):
-                    name = urllib.parse.unquote(path.rsplit("/", 1)[1])
+                    asset = state.add_asset(name, payload)
+                    # Forgejo's upload response uses the UUID route; lists use tag/name.
+                    self.respond(201, {**asset, "browser_download_url":
+                                      f"{state.url}/attachments/{asset['uuid']}"})
+                elif self.command == "GET" and (path.startswith(f"/owner/takeoff/releases/download/{TAG}/")
+                                               or path.startswith("/attachments/")):
+                    if path.startswith("/attachments/"):
+                        uuid = path.rsplit("/", 1)[1]
+                        name = next(name for name, asset in state.assets.items() if asset["uuid"] == uuid)
+                    else:
+                        name = urllib.parse.unquote(path.rsplit("/", 1)[1])
                     assert name in state.assets
-                    if state.download_redirect:
-                        location = (state.download_redirect[name] if isinstance(state.download_redirect, dict)
-                                    else state.download_redirect)
+                    location = (state.download_redirect.get(name) if isinstance(state.download_redirect, dict)
+                                else state.download_redirect)
+                    if location and location != path:
                         self.respond(302, b"", {"Location": location})
                     else:
                         state.assets[name]["download_count"] += 1
                         self.respond(200, state.payloads[name])
-                elif self.command == "GET" and path.startswith("/attachments/"):
-                    asset_id = int(path.rsplit("/", 1)[1])
-                    name = next(name for name, asset in state.assets.items() if asset["id"] == asset_id)
-                    state.assets[name]["download_count"] += 1
-                    self.respond(200, state.payloads[name])
                 elif self.command == "PATCH" and path == REPO + "/releases/17":
                     assert state.release is not None and state.release["draft"]
                     assert self.headers.get_content_type() == "application/json"
@@ -392,7 +396,7 @@ class PublisherTests(unittest.TestCase):
         self.api.download_redirect = {}
         for name, payload in self.expected.items():
             asset = self.api.add_asset(name, payload)
-            self.api.download_redirect[name] = "/attachments/" + str(asset["id"])
+            self.api.download_redirect[name] = "/attachments/" + asset["uuid"]
         result = self.invoke()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(self.api.release["draft"])
