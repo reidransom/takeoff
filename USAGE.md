@@ -282,13 +282,16 @@ are needed. Use a native Linux/amd64 isolated runner with the Docker/Python/
 Bash/Node requirements above; cross-architecture emulation is not a separately
 supported release baseline.
 
-Enable Forgejo Actions and the repository Releases unit/API, register the
-isolated runner (`DOCKER_RUNNER`, default `docker`), and allow its automatic
-repository-scoped workflow token to write repository contents/releases. The
-release job requests `permissions: contents: write`; its upload step explicitly
-passes the automatic `secrets.GITHUB_TOKEN` as `FORGEJO_TOKEN`.
-No long-lived publication secret is required. API URL, repository, tag, and full
-commit are passed as quoted environment values, not interpolated shell source.
+Enable Forgejo Actions and the repository Releases unit/API, and register the
+isolated runner (`DOCKER_RUNNER`, default `takeoff-docker`). Create an access
+token restricted to this repository with the `write:repository` scope and store
+it as the repository Actions secret `RELEASE_TOKEN`. The upload step passes it
+as `FORGEJO_TOKEN`; the automatic job token is used only for checkout. On
+Forgejo 15, the automatic token can create a private draft release but cannot
+download its attachments for byte verification (HTTP 404). Keep the release
+token out of build steps and rotate it through the repository secret settings.
+API URL, repository, tag, and full commit are passed as quoted environment
+values, not interpolated shell source.
 The selected Git tag must already exist and resolve to that exact commit.
 
 For local packaging, first build all three targets with `--platform linux/amd64`
