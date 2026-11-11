@@ -19,7 +19,7 @@ jobs:
   release:
     # Manual dispatch must select an existing version tag, never main or a PR.
     if: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && startsWith(github.ref, 'refs/tags/v') }}
-    runs-on: ${{ vars.DOCKER_RUNNER || 'docker' }}
+    runs-on: ${{ vars.DOCKER_RUNNER || 'takeoff-docker' }}
     permissions:
       contents: write
     steps:

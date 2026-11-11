@@ -156,10 +156,12 @@ Smoke uses named volumes and `docker cp`, not checkout bind mounts or published
 ports. It cleans up its own containers and volumes, retaining images.
 
 Provision an isolated Docker-capable runner labelled by repository variable
-`DOCKER_RUNNER` (default `docker`), with Docker CLI/daemon access, Python 3,
-Bash, and Node compatible with the pinned checkout action (Node 20). A remote
-daemon via `DOCKER_HOST` is supported. Docker authority is privileged: do not
-use a production runner or grant this runner Dash/deployment access.
+`DOCKER_RUNNER` (default `takeoff-docker`), with Docker CLI/daemon access,
+Python 3, Bash, and Node compatible with the pinned checkout action (Node 20).
+The generic `docker` label is not sufficient: it may select a shared runner
+whose job image lacks Docker, or a prod runner. A remote daemon via
+`DOCKER_HOST` is supported. Docker authority is privileged: do not use a prod
+runner or grant this runner Dash/deployment access.
 
 Container-registry publication is optional and **manual only**: dispatch with
 `publish=true` (default `false`) selecting a version tag beginning with `v` and a digit.
