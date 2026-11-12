@@ -25,8 +25,9 @@ docker build --target takeoffd --tag takeoffd:local .
 
 The `test` target runs locked workspace tests and strict Clippy for the
 workspace and all targets. An explicit native target keeps static-linking
-flags off host procedural macros. It includes Python 3 for the Unix-socket
-smoke test; neither runtime image includes Python.
+flags off host procedural macros. It builds the standalone native tooling at
+`/out/xtask`, outside compiler cache mounts, for extraction and Unix/TCP probes.
+Neither probes nor runtime images need Python.
 
 Docker can reuse a passing test layer when inputs haven't changed. To rerun
 the checks while keeping compiler and download caches:
@@ -152,19 +153,32 @@ The local image tags are `takeoff-test:sha-<full-commit>`,
 smoke test locally:
 
 ```sh
-python3 tools/docker_smoke.py \
+sh tools/run_image_tool.sh takeoff-test:local docker-smoke \
   --test-image takeoff-test:local \
   --client-image takeoff:local --daemon-image takeoffd:local
 ```
 
-The smoke test uses named volumes and `docker cp`. It doesn't bind-mount the
-checkout or publish ports. It removes its containers and volumes but keeps
-the images.
+The smoke test requires a ready Docker daemon and all three source-built images
+already present on that daemon. The extraction helper copies `/out/xtask` from
+a labeled, never-started container and runs it on the native Linux runner;
+no host Rust is required. It preserves `DOCKER_HOST`, contexts, and TLS settings.
+With host Rust, the equivalent command is
+`cargo run --locked -p xtask -- docker-smoke --test-image takeoff-test:local --client-image takeoff:local --daemon-image takeoffd:local`.
+Default workspace tests do not invoke Docker.
+
+Smoke uses named volumes and `docker cp`, never host bind mounts, socket mounts,
+or published ports. Native probes check real Unix/TCP HTTP readiness; two real
+pushes check exact manifests, public payloads, CAS/CDN bytes, deduplication,
+and original-candidate immutability. On failure it prints owned container logs.
+Cleanup checks each resource's unique ownership label before removal and keeps
+the images. The printed ownership label can be used to inspect failure cleanup.
 
 Register an isolated runner with the label in repository variable
 `DOCKER_RUNNER`, which defaults to `takeoff-docker`. Its job environment needs
-Docker CLI and daemon access, Python 3, Bash, and Node compatible with the
-checkout action's Node 20 runtime. A remote `DOCKER_HOST` works too.
+Docker CLI and daemon access, Bash, and Node compatible with the
+checkout action's Node 20 runtime. Host Python 3 remains temporarily required
+by standalone release packaging/publication, not by image smoke. A remote
+`DOCKER_HOST` works too.
 Don't use the generic `docker` label. It can select a shared runner without
 Docker installed, or a prod runner. Docker access is privileged, so keep this
 runner separate from prod and give it no Dash or deployment access.

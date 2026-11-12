@@ -49,7 +49,7 @@ jobs:
             docker build --platform linux/amd64 --target "$image" --tag "$ref" .
             docker image inspect --format 'ID={{.Id}} Platform={{.Os}}/{{.Architecture}}' "$ref"
           done
-          python3 tools/docker_smoke.py --client-image "takeoff:$IMAGE_TAG" --daemon-image "takeoffd:$IMAGE_TAG" --test-image "takeoff-test:$IMAGE_TAG"
+          sh tools/run_image_tool.sh "takeoff-test:$IMAGE_TAG" docker-smoke --client-image "takeoff:$IMAGE_TAG" --daemon-image "takeoffd:$IMAGE_TAG" --test-image "takeoff-test:$IMAGE_TAG"
       - name: Package tested runtime executables
         shell: bash
         run: |

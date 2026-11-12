@@ -14,15 +14,15 @@ COPY crates/ ./crates/
 # This target is independent of the release build. Cache mounts stay outside
 # the source context and are locked so concurrent target builds can share them.
 FROM build AS test
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends python3 \
-    && rm -rf /var/lib/apt/lists/*
 RUN --mount=type=cache,id=takeoff-registry,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=takeoff-git,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,id=takeoff-static-glibc-target-${TARGETARCH},target=/build/target,sharing=locked \
     host="$(rustc -vV | sed -n 's/^host: //p')" \
     && cargo test --locked --workspace --target "$host" \
-    && cargo clippy --locked --workspace --all-targets --target "$host" -- -D warnings
+    && cargo clippy --locked --workspace --all-targets --target "$host" -- -D warnings \
+    && cargo build --locked -p xtask --target "$host" \
+    && mkdir -p /out \
+    && cp "target/$host/debug/xtask" /out/xtask
 
 # Both runtime targets copy from this one compilation, never host artifacts.
 FROM build AS release

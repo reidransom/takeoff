@@ -56,7 +56,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python3 tools/docker_smoke.py --client-image "takeoff:sha-$COMMIT_SHA" --daemon-image "takeoffd:sha-$COMMIT_SHA" --test-image "takeoff-test:sha-$COMMIT_SHA"
+          sh tools/run_image_tool.sh "takeoff-test:sha-$COMMIT_SHA" docker-smoke --client-image "takeoff:sha-$COMMIT_SHA" --daemon-image "takeoffd:sha-$COMMIT_SHA" --test-image "takeoff-test:sha-$COMMIT_SHA"
 
   publish:
     needs: check
@@ -105,7 +105,7 @@ jobs:
             printf 'Built %s\n' "$ref"
             docker image inspect --format 'ID={{.Id}} RepoDigests={{json .RepoDigests}}' "$ref"
           done
-          python3 tools/docker_smoke.py --client-image "takeoff:sha-$COMMIT_SHA" --daemon-image "takeoffd:sha-$COMMIT_SHA" --test-image "takeoff-test:sha-$COMMIT_SHA"
+          sh tools/run_image_tool.sh "takeoff-test:sha-$COMMIT_SHA" docker-smoke --client-image "takeoff:sha-$COMMIT_SHA" --daemon-image "takeoffd:sha-$COMMIT_SHA" --test-image "takeoff-test:sha-$COMMIT_SHA"
       - name: Publish explicitly requested runtime images
         shell: bash
         env:
