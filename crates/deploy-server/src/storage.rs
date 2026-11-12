@@ -81,19 +81,7 @@ pub fn open_directory(root: &File, path: &str) -> io::Result<File> {
     let (dir, leaf) = parent(root, path, false)?;
     open_at(&dir, &leaf, libc::O_RDONLY | libc::O_DIRECTORY, 0)
 }
-pub fn sync_tree(root: &File) -> io::Result<()> {
-    entries(root, |n| {
-        match kind(root, n)? {
-            Some(libc::S_IFDIR) => {
-                sync_tree(&open_at(root, n, libc::O_RDONLY | libc::O_DIRECTORY, 0)?)?
-            }
-            Some(libc::S_IFREG) => open_at(root, n, libc::O_RDONLY, 0)?.sync_all()?,
-            _ => return Err(io::Error::other("unsafe sync entry")),
-        }
-        Ok(())
-    })?;
-    root.sync_all()
-}
+
 pub fn subdirectory(root: &File, path: &str) -> io::Result<File> {
     validate_relative_path(path).map_err(io::Error::other)?;
     let mut current = root.try_clone()?;
@@ -142,13 +130,7 @@ pub fn read(root: &File, path: &str) -> io::Result<File> {
     }
     Ok(file)
 }
-pub fn check(root: &File, path: &str) -> io::Result<()> {
-    match parent(root, path, false) {
-        Ok((dir, n)) => regular(&dir, &n),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
-    }
-}
+
 /// Anonymous inode on the destination filesystem; invisible to inventory walks.
 pub struct Temporary {
     pub file: File,
@@ -207,14 +189,7 @@ impl Temporary {
         }
     }
 }
-pub fn remove(root: &File, path: &str) -> io::Result<()> {
-    let (dir, n) = parent(root, path, false)?;
-    regular(&dir, &n)?;
-    if unsafe { libc::unlinkat(dir.as_raw_fd(), n.as_ptr(), 0) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
+
 pub fn remove_directory(root: &File, path: &str) -> io::Result<()> {
     let (dir, n) = parent(root, path, false)?;
     if unsafe { libc::unlinkat(dir.as_raw_fd(), n.as_ptr(), libc::AT_REMOVEDIR) } < 0 {
@@ -299,67 +274,6 @@ pub fn directories(root: &File) -> io::Result<Vec<String>> {
     Ok(out)
 }
 
-/// Only the exact two-level SHA-256 namespace is service-owned CAS content.
-/// Unknown names are evidence, not deletion authority; links are never followed.
-pub fn cas_digests(root: &File) -> io::Result<Vec<(String, u64)>> {
-    let mut out = Vec::new();
-    entries(root, |prefix| {
-        let bytes = prefix.to_bytes();
-        if bytes.len() != 2
-            || !bytes
-                .iter()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
-        {
-            return Ok(());
-        }
-        let directory = open_at(root, prefix, libc::O_RDONLY | libc::O_DIRECTORY, 0)?;
-        entries(&directory, |leaf| {
-            let digest = leaf.to_str().map_err(io::Error::other)?;
-            if deploy_core::validate_digest(digest).is_err()
-                || !digest.as_bytes().starts_with(bytes)
-            {
-                return Ok(());
-            }
-            let file = read(&directory, digest)?;
-            out.push((digest.to_owned(), file.metadata()?.len()));
-            Ok(())
-        })
-    })?;
-    out.sort();
-    Ok(out)
-}
-
-/// Caller holds the collection write lock and has verified this digest's bytes.
-pub fn remove_blob(root: &File, digest: &str) -> io::Result<()> {
-    let path = blob_path(digest)?;
-    let (dir, leaf) = parent(root, &path, false)?;
-    regular(&dir, &leaf)?;
-    if unsafe { libc::unlinkat(dir.as_raw_fd(), leaf.as_ptr(), 0) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    dir.sync_all()
-}
-/// Grant only the trusted admission group read access to this newly completed
-/// candidate. Temporary/CAS inodes remain private; never repair existing trees.
-fn share_and_sync_candidate(root: &File) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    entries(root, |n| {
-        match kind(root, n)? {
-            Some(libc::S_IFDIR) => {
-                share_and_sync_candidate(&open_at(root, n, libc::O_RDONLY | libc::O_DIRECTORY, 0)?)?
-            }
-            Some(libc::S_IFREG) => {
-                let file = open_at(root, n, libc::O_RDONLY, 0)?;
-                file.set_permissions(std::fs::Permissions::from_mode(0o640))?;
-                file.sync_all()?;
-            }
-            _ => return Err(io::Error::other("unsafe candidate sharing entry")),
-        }
-        Ok(())
-    })?;
-    root.set_permissions(std::fs::Permissions::from_mode(0o750))?;
-    root.sync_all()
-}
 /// Private attempt directory. Drop removes only this attempt, never a candidate.
 pub struct Candidate {
     pub root: File,
@@ -382,24 +296,13 @@ impl Candidate {
             cleanup_attempted: false,
         })
     }
-    pub fn publish(
-        &mut self,
-        candidates: &File,
-        id: &str,
-        deadline: tokio::time::Instant,
-    ) -> io::Result<()> {
-        share_and_sync_candidate(&self.root)?;
-        self.install_candidate(candidates, id, deadline)
-    }
-    pub fn published(&self) -> bool {
-        self.installed
-    }
     /// Attempt exact work cleanup once, reporting failure to an owning caller.
     pub fn cleanup(&mut self) -> io::Result<()> {
         if self.installed || self.cleanup_attempted {
             return Ok(());
         }
         self.cleanup_attempted = true;
+        handoff::writable_tree(&self.root)?;
         clear_directory(&self.root)?;
         if unsafe {
             libc::unlinkat(
@@ -428,13 +331,6 @@ fn clear_directory(root: &File) -> io::Result<()> {
         Ok(())
     })
 }
-/// Only work/ is unreferenced after all process-local capabilities are lost.
-/// Never sweep staging/: Dash may still need an unresolved publication candidate.
-/// Walk pinned descriptors without following links, then persist the removals.
-pub fn recover_work(work: &File) -> io::Result<()> {
-    clear_directory(work)?;
-    work.sync_all()
-}
 /// Remove only an explicitly owned tree; absence is already cleaned.
 pub fn remove_tree(parent: &File, path: &str) -> io::Result<()> {
     let root = match open_directory(parent, path) {
@@ -448,37 +344,6 @@ pub fn remove_tree(parent: &File, path: &str) -> io::Result<()> {
     remove_directory(parent, path)?;
     parent.sync_all()
 }
-/// Retained candidate payload bytes, including incomplete metadata. No manifest
-/// is trusted as an accounting source and no CAS logical references are counted.
-pub fn candidate_bytes(candidates: &File) -> io::Result<Vec<(String, u64)>> {
-    fn bytes(root: &File) -> io::Result<u64> {
-        let mut total = 0u64;
-        entries(root, |n| {
-            let size = match kind(root, n)? {
-                Some(libc::S_IFDIR) => {
-                    bytes(&open_at(root, n, libc::O_RDONLY | libc::O_DIRECTORY, 0)?)?
-                }
-                Some(libc::S_IFREG) => open_at(root, n, libc::O_RDONLY, 0)?.metadata()?.len(),
-                _ => return Err(io::Error::other("unsafe candidate accounting entry")),
-            };
-            total = total
-                .checked_add(size)
-                .ok_or_else(|| io::Error::other("candidate byte count overflow"))?;
-            Ok(())
-        })?;
-        Ok(total)
-    }
-    let mut out = Vec::new();
-    entries(candidates, |n| {
-        let root = open_at(candidates, n, libc::O_RDONLY | libc::O_DIRECTORY, 0)?;
-        out.push((
-            n.to_str().map_err(io::Error::other)?.to_owned(),
-            bytes(&root)?,
-        ));
-        Ok(())
-    })?;
-    Ok(out)
-}
 impl Drop for Candidate {
     fn drop(&mut self) {
         if let Err(e) = self.cleanup() {
@@ -486,85 +351,10 @@ impl Drop for Candidate {
         }
     }
 }
-/// Return a verified, rewound blob. A corrupt existing entry is never a miss.
-pub fn blob(root: &File, digest: &str, size: u64) -> io::Result<Option<File>> {
-    use std::io::{Seek, SeekFrom};
-    let path = blob_path(digest)?;
-    let mut file = match read(root, &path) {
-        Ok(file) => file,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    if deploy_core::hash_reader(&mut file)? != (size, digest.to_owned()) {
-        return Err(io::Error::other("corrupt CAS blob"));
-    }
-    file.seek(SeekFrom::Start(0))?;
-    Ok(Some(file))
-}
-pub fn blob_path(digest: &str) -> io::Result<String> {
-    deploy_core::validate_digest(digest).map_err(io::Error::other)?;
-    Ok(format!("{}/{digest}", &digest[..2]))
-}
-/// Verify before creating the sole public link; linkat cannot replace a winner.
-pub fn install_blob(mut temp: Temporary, root: &File, digest: &str, size: u64) -> io::Result<()> {
-    use std::io::{Seek, SeekFrom};
-    let path = blob_path(digest)?;
-    if size > deploy_core::MAX_SITE_FILE_BYTES {
-        return Err(io::Error::other("oversized CAS blob"));
-    }
-    temp.file.seek(SeekFrom::Start(0))?;
-    if deploy_core::hash_reader(&mut temp.file)? != (size, digest.to_owned()) {
-        return Err(io::Error::other("invalid CAS content"));
-    }
-    temp.file.sync_all()?;
-    let (dir, leaf) = parent(root, &path, true)?;
-    let source = name(&format!("/proc/self/fd/{}", temp.file.as_raw_fd()))?;
-    // SAFETY: all descriptors and names are live; linkat is atomic/no-replace.
-    if unsafe {
-        libc::linkat(
-            libc::AT_FDCWD,
-            source.as_ptr(),
-            dir.as_raw_fd(),
-            leaf.as_ptr(),
-            libc::AT_SYMLINK_FOLLOW,
-        )
-    } < 0
-    {
-        let e = io::Error::last_os_error();
-        if e.kind() != io::ErrorKind::AlreadyExists {
-            return Err(e);
-        }
-        if blob(root, digest, size)?.is_none() {
-            return Err(io::Error::other("CAS winner disappeared"));
-        }
-    }
-    dir.sync_all()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::{Read, Write};
-    #[test]
-    fn interrupted_blob_never_installs_and_corrupt_winner_is_not_repaired() {
-        let d = tempfile::tempdir().unwrap();
-        let root = directory(d.path()).unwrap();
-        let (size, digest) = deploy_core::hash_reader(&b"complete"[..]).unwrap();
-        {
-            let mut interrupted = Temporary::new(&root).unwrap();
-            interrupted.file.write_all(b"comp").unwrap();
-        }
-        assert!(blob(&root, &digest, size).unwrap().is_none());
-        assert!(inventory(&root).unwrap().is_empty());
-        subdirectory(&root, &digest[..2]).unwrap();
-        let path = d.path().join(blob_path(&digest).unwrap());
-        std::fs::write(&path, b"corrupt!").unwrap();
-        let mut replacement = Temporary::new(&root).unwrap();
-        replacement.file.write_all(b"complete").unwrap();
-        assert!(install_blob(replacement, &root, &digest, size).is_err());
-        assert_eq!(std::fs::read(path).unwrap(), b"corrupt!");
-    }
-
     #[test]
     fn recovery_unlinks_work_without_following_external_or_namespace_links() {
         use std::os::unix::fs::symlink;
@@ -578,8 +368,8 @@ mod tests {
         std::fs::write(d.path().join("root/work/attempt/partial"), b"bad").unwrap();
         symlink(&outside, d.path().join("root/work/attempt/link")).unwrap();
         symlink(&outside, d.path().join("root/work/link")).unwrap();
-        recover_work(&work).unwrap();
-        recover_work(&work).unwrap();
+        clear_directory(&work).unwrap();
+        clear_directory(&work).unwrap();
         assert!(inventory(&work).unwrap().is_empty());
         assert_eq!(
             std::fs::read(outside.join("precious")).unwrap(),
@@ -608,17 +398,17 @@ mod tests {
         write(&expired, b"expired");
         assert_eq!(
             expired
-                .publish(&candidates, "expired", tokio::time::Instant::now())
+                .publish_sealed(&candidates, "expired", tokio::time::Instant::now())
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::TimedOut
         );
-        assert!(!expired.published());
+        assert!(!expired.installed);
         drop(expired);
         assert!(open_directory(&candidates, "expired").is_err());
         let mut a = Candidate::new(&work).unwrap();
         write(&a, b"first");
-        a.publish(
+        a.publish_sealed(
             &candidates,
             "id",
             tokio::time::Instant::now() + std::time::Duration::from_secs(60),
@@ -626,10 +416,10 @@ mod tests {
         .unwrap();
         use std::os::unix::fs::PermissionsExt;
         for (path, mode) in [
-            ("id", 0o750),
-            ("id/public", 0o750),
-            ("id/public/nested", 0o750),
-            ("id/public/nested/file", 0o640),
+            ("id", 0o550),
+            ("id/public", 0o550),
+            ("id/public/nested", 0o550),
+            ("id/public/nested/file", 0o440),
         ] {
             assert_eq!(
                 std::fs::metadata(d.path().join("staging").join(path))
@@ -643,7 +433,7 @@ mod tests {
         let mut b = Candidate::new(&work).unwrap();
         write(&b, b"second");
         assert!(b
-            .publish(
+            .publish_sealed(
                 &candidates,
                 "id",
                 tokio::time::Instant::now() + std::time::Duration::from_secs(60)
@@ -660,105 +450,6 @@ mod tests {
             write(&abandoned, b"partial");
         }
         assert_eq!(std::fs::read_dir(d.path().join("work")).unwrap().count(), 0);
-    }
-    #[test]
-    fn immutable_cas_and_racing_installs() {
-        use std::os::unix::fs::MetadataExt;
-        let dir = tempfile::tempdir().unwrap();
-        let root = directory(dir.path()).unwrap();
-        let data = b"verified";
-        let (size, digest) = deploy_core::hash_reader(&data[..]).unwrap();
-        assert!(blob(&root, &digest, size).unwrap().is_none());
-        let barrier = std::sync::Barrier::new(4);
-        std::thread::scope(|scope| {
-            for _ in 0..4 {
-                scope.spawn(|| {
-                    let mut t = Temporary::new(&root).unwrap();
-                    t.file.write_all(data).unwrap();
-                    barrier.wait();
-                    install_blob(t, &root, &digest, size).unwrap();
-                });
-            }
-        });
-        let inode = blob(&root, &digest, size)
-            .unwrap()
-            .unwrap()
-            .metadata()
-            .unwrap()
-            .ino();
-        let mut duplicate = Temporary::new(&root).unwrap();
-        duplicate.file.write_all(data).unwrap();
-        install_blob(duplicate, &root, &digest, size).unwrap();
-        assert_eq!(
-            blob(&root, &digest, size)
-                .unwrap()
-                .unwrap()
-                .metadata()
-                .unwrap()
-                .ino(),
-            inode
-        );
-        for bad in [&b"invalid!"[..], &b""[..], &b"verified-long"[..]] {
-            let mut t = Temporary::new(&root).unwrap();
-            t.file.write_all(bad).unwrap();
-            assert!(install_blob(t, &root, &digest, size).is_err());
-        }
-        assert_eq!(
-            deploy_core::hash_reader(blob(&root, &digest, size).unwrap().unwrap()).unwrap(),
-            (size, digest.clone())
-        );
-        assert_eq!(inventory(&root).unwrap(), vec![blob_path(&digest).unwrap()]);
-        std::fs::write(dir.path().join(blob_path(&digest).unwrap()), b"corrupt!").unwrap();
-        assert!(blob(&root, &digest, size).is_err());
-    }
-    #[test]
-    fn cas_boundaries_and_unsafe_entries() {
-        for size in [0, deploy_core::MAX_SITE_FILE_BYTES as usize] {
-            let dir = tempfile::tempdir().unwrap();
-            let root = directory(dir.path()).unwrap();
-            let bytes = vec![9; size];
-            let (_, digest) = deploy_core::hash_reader(&bytes[..]).unwrap();
-            let mut t = Temporary::new(&root).unwrap();
-            t.file.write_all(&bytes).unwrap();
-            install_blob(t, &root, &digest, size as u64).unwrap();
-            assert_eq!(
-                deploy_core::hash_reader(blob(&root, &digest, size as u64).unwrap().unwrap())
-                    .unwrap(),
-                (size as u64, digest)
-            );
-        }
-        for unsafe_shard in [true, false] {
-            let dir = tempfile::tempdir().unwrap();
-            let root = directory(&dir.path().join("root")).unwrap();
-            let (_, digest) = deploy_core::hash_reader(&b"x"[..]).unwrap();
-            let shard = dir.path().join("root").join(&digest[..2]);
-            let outside = dir.path().join("outside");
-            std::fs::create_dir(&outside).unwrap();
-            if unsafe_shard {
-                std::os::unix::fs::symlink(&outside, shard).unwrap();
-            } else {
-                std::fs::create_dir(&shard).unwrap();
-                std::os::unix::fs::symlink(&outside, shard.join(&digest)).unwrap();
-            }
-            assert!(blob(&root, &digest, 1).is_err());
-            let mut t = Temporary::new(&root).unwrap();
-            t.file.write_all(b"x").unwrap();
-            assert!(install_blob(t, &root, &digest, 1).is_err());
-            assert!(inventory(&directory(&outside).unwrap()).unwrap().is_empty());
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let root = directory(dir.path()).unwrap();
-        let (_, digest) = deploy_core::hash_reader(&b"x"[..]).unwrap();
-        subdirectory(&root, &digest[..2]).unwrap();
-        let fifo = name(
-            dir.path()
-                .join(blob_path(&digest).unwrap())
-                .to_str()
-                .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
-        assert!(blob(&root, &digest, 1).is_err());
     }
     #[test]
     fn replacement_and_confinement() {

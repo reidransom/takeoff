@@ -1,6 +1,6 @@
 //! Restore durable transfer evidence before accepting new reservations.
 use crate::{
-    plans::Limits,
+    limits::Limits,
     storage,
     upload_sessions::{now, save, valid_uuid, Record, Session, Sessions, UploadState},
 };

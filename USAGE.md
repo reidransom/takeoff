@@ -148,12 +148,11 @@ With host Rust, the equivalent command is
 `cargo run --locked -p xtask -- docker-smoke --test-image takeoff-test:local --client-image takeoff:local --daemon-image takeoffd:local`.
 Default workspace tests do not invoke Docker.
 
-Smoke uses named volumes and `docker cp`, never host bind mounts, socket mounts,
-or published ports. Native probes check real Unix/TCP HTTP readiness; two real
-pushes check exact manifests, public payloads, CAS/CDN bytes, deduplication,
-and original-candidate immutability. On failure it prints owned container logs.
-Cleanup checks each resource's unique ownership label before removal and keeps
-the images. The printed ownership label can be used to inspect failure cleanup.
+Image smoke checks nonroot image metadata and executes the real client and daemon
+`--help` entrypoints without network access. It does not claim upload or publication
+coverage. Authenticated Unix/TCP publication is exercised by the owned local Dash
+boundary fixture, not an unauthenticated Docker staging protocol. Failed commands
+print owned container logs; cleanup verifies unique ownership labels.
 
 Register an isolated runner with the label in repository variable
 `DOCKER_RUNNER`, which defaults to `takeoff-docker`. Its job environment needs
@@ -186,17 +185,6 @@ Publication pushes the version tag and `sha-<full-commit>` under
 Only the publication step receives registry credentials. Container publication
 and standalone binary releases are separate. Neither deploys to Dash, changes
 Dash, or uses a prod runtime.
-
-Local Linux/amd64 checks built all three targets and passed 116 Rust tests
-and strict Clippy. Runtime smoke tests exercised Unix HTTP, graceful SIGINT
-shutdown, and two transfers. They checked the stored bytes and confirmed that
-the second transfer uploaded no blobs.
-
-Publication smoke tests also pushed and pulled both images with version and
-commit tags through isolated anonymous and authenticated registries. They
-checked image IDs and credential cleanup. Those local checks did not exercise
-Forgejo dispatch or pushes to an external registry; those need the runner and
-settings above.
 
 ### Standalone Linux/amd64 downloads
 
@@ -1082,122 +1070,19 @@ topology or a real provider. Those rollout checks are still required.
 
 ### Private transfer resource limits
 
-All `takeoffd` limit flags require positive values:
+All daemon limits must be positive. `--max-manifest-bytes` bounds JSON/control
+requests (default 2 MiB); `--max-pending-plans` bounds durable active uploads
+(default 128); `--max-concurrent-uploads` bounds streams (default 16);
+`--max-temporary-bytes` bounds reserved payload/handoff bytes (default 10 GiB);
+`--plan-ttl-seconds` bounds upload lifetime (default 3600 seconds).
+The existing flag names are retained for operator configuration, not legacy plans.
 
-| Flag | Default | Scope |
-| --- | ---: | --- |
-| `--max-manifest-bytes` | `2097152`, 2 MiB | JSON and control-body bytes, limited before deserialization |
-| `--max-pending-plans` | `128` | Registered plans, including finalized plans awaiting explicit cleanup |
-| `--max-concurrent-uploads` | `16` | Active site/single/part body streams and local multipart assembly |
-| `--max-temporary-bytes` | `10737418240`, 10 GiB | Reserved temporary and candidate file bytes |
-| `--plan-ttl-seconds` | `3600` | Maximum private plan lifetime |
-
-Admission is atomic and does not wait for capacity. Exhausted plan or upload
-counts return `429`; exhausted bytes return `413`. These checks happen before
-file creation or request-body reads. Each root's exclusive Linux `flock`
-prevents a second service process, including during startup recovery.
-
-The byte limit counts new file contents, not logical CAS references:
-
-- A site-blob or local single-object stream reserves its full declared size
-  before opening the anonymous inode. Failed, disconnected, or cancelled
-  streams release the reservation only after closing that inode. Verified
-  CAS and installed CDN objects are durable caches outside the temporary
-  quota. Provision their storage separately. Shared CAS hashes aren't charged
-  once per reference.
-- Each distinct missing local multipart object reserves twice its declared
-  size before creating the directory or capability. Reused objects and
-  duplicate references reserve nothing extra. The reservation covers accepted
-  parts plus replacement parts, or accepted parts plus one assembled output
-  under the exclusive multipart gate. It stays reserved until plan cleanup,
-  even after completion.
-- Finalization reserves copied site-file bytes plus serialized internal
-  metadata and its newline before creating candidate work. Aliased CAS
-  content copied into separate files counts once per copy. When publication
-  makes a candidate visible, its reservation moves to retained state, even
-  if the following sync fails. Failed candidate cleanup leaves those bytes
-  charged until restart rather than claiming occupied space is free.
-- Before accepting allocations, startup measures all regular files in every
-  retained visible candidate, including truncated metadata. It doesn't trust
-  the manifest's sizes or rebuild capabilities from it. If a lower quota
-  leaves startup over capacity, no new positive-byte reservation is allowed.
-  Unknown candidates stay as evidence, not automatic deletion targets.
-
-The quota counts file contents, not allocated filesystem blocks or inode and
-directory overhead. Use filesystem capacity controls for a total-disk limit.
-Dash accounts separately for staging and admission copies and provider work.
-Presigned Spaces uploads bypass Rust, so these stream limits do not limit
-provider network concurrency.
-
-At expiry, the service revokes capabilities and interrupts stalled body
-reads. One reaper runs every 30 seconds. It waits for expired operations to
-finish, removes their private multipart work and registry and capability
-metadata, then releases reservations. Failed removal stays revoked and
-charged for another cleanup attempt. Visible candidates stay charged and
-preserved while publication is unresolved.
-
-Dash can shorten a private plan's deadline with the internal
-`x-deploy-expires-at` Unix-seconds header on `POST /v0/plan`. It cannot extend
-the configured maximum. New and continuing operations fail with `410` after
-expiry.
-
-Trusted Dash uses `DELETE /v0/plans/{uuid}` for final cleanup. Rust revokes
-authorization, interrupts streams, waits for writes and finalization to
-close, then removes that candidate and its multipart work before releasing
-reservations. Unknown or closed IDs return `204`, including repeat calls.
-After restart, it can remove a retained UUID without restoring authorization.
-
-Cleanup continues if the caller disconnects. Storage failures return an error
-and retain ownership and charges for retry. Dash must first resolve whether
-it still needs the candidate. Rust never selects, evicts, or deletes an
-active Dash release.
-
-Startup clears only abandoned `work/`, including accepted local multipart
-parts. It never deletes visible `staging/` envelopes by age. Dash's five-minute
-cleanup closes known private and provider IDs. Confirmed terminal, unadmitted
-session metadata expires one day after its original deadline. Admitted
-mappings and historical outcomes remain.
-
-If a provider UploadId is lost before persistence, cleanup doesn't infer it
-from a prefix, key, or age. It can outlast application expiry under the
-operator's one-day multipart lifecycle policy. Local emulation doesn't prove
-that Spaces has that policy or that it works with other producers.
-
-### Retained releases and private CAS collection
-
-Dash's five-minute cleanup keeps the newest five releases per target, plus
-older selected releases, prepared rollback pins, unresolved activation
-candidates and prior roots, and immutable roots referenced by loaded Caddy
-configuration. Unavailable or unrecognized edge state stops collection.
-Inspect retained IDs before rollback. A historical success does not keep
-the old release forever.
-
-Collection holds preparation, ordered site-publication, and shared edge
-locks while marking, deleting, and taking the CAS snapshot. A durable
-journal records exact release deletions across interruptions. Unknown
-numeric envelopes remain as evidence. Collected uploads cannot be admitted
-again, but committed operation outcomes remain queryable.
-
-Cleanup removes only known obsolete candidates, staging envelopes, and
-releases. Retained releases and live pending sessions keep shared blobs
-from collection.
-
-Trusted Dash sends `POST /v0/gc` with `{"blobs":["<sha256>", ...]}` and gets
-`{"deleted_blobs":[...]}`. Rust combines those roots with open plans and
-validated visible candidates. It blocks preparation, blob installation,
-and finalization while marking and deleting its CAS files relative to
-directory descriptors, then syncs their parents.
-
-Invalid candidate evidence stops collection until exact-ID cleanup resolves
-it. Restart never recreates a private capability. Read-only inspection is
-a snapshot and does not pin a GC root.
-
-Like `/v0/plan`, this endpoint is private and trusted-only. It neither
-decides publication nor deletes CDN objects. Control-body limits apply to
-GC too. An oversized root snapshot fails without deleting CAS content.
-It isn't split into partial root sets, which would be unsafe.
-The collector changes neither provider multipart lifecycle nor prod bucket
-policy.
+The service holds an exclusive root lock through shutdown. Startup refuses legacy
+mutable trees and recovers durable session identities and physical byte charges.
+Expired/cancelled uploads stop writers before removing owned temporary payloads.
+Unresolved sealed handoffs remain pinned until Dash acknowledges publication.
+Credentials are never persisted. There is no trusted cleanup or CAS endpoint:
+Dash owns retained release collection; takeoffd owns its session/provider cleanup.
 
 ### Dash publication restarts
 
@@ -1248,9 +1133,8 @@ The replacement protocol is specified in Dash's
 [Takeoff boundary v1](../dash/docs/takeoff-boundary.md). Dash publication,
 authenticated durable sessions, provider transfers, automatic daemon hooks,
 validated outcomes, the authenticated CLI and runtime/lifecycle cutover are
-implemented. Retained-state removal remains scheduled; do not deploy intermediate
-task states. TCP exposes only authenticated `/v1`; trusted private `/v0` remains
-solely for the numbered legacy-state removal, never as a client fallback.
+implemented. Both Unix and TCP expose only authenticated `/v1`; all legacy
+`/v0` endpoints are removed, with no compatibility forwarding.
 
 `deploy-server`/`deploy-core` own transfers, provider operations, durable upload
 sessions, resource limits and temporary cleanup. `deploy-client` sends its Dash

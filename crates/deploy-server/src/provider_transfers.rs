@@ -1,9 +1,8 @@
 use crate::{
     authenticated_uploads::Boundary,
     boundary_error::{Error, Result},
-    storage,
+    storage, streaming,
     upload_sessions::{self, Record, Session},
-    uploads,
 };
 use axum::{
     body::Body,
@@ -146,7 +145,7 @@ pub async fn single(
         size: blob.size,
         sha256: blob.sha256.clone(),
     };
-    let temp = uploads::receive_for_session(&session, &record, body, &entry, &spool).await?;
+    let temp = streaming::receive_for_session(&session, &record, body, &entry, &spool).await?;
     match &record.provider[i] {
         Operation::Pending => checkpoint(
             &session,
@@ -210,7 +209,7 @@ pub async fn part(
         size,
         sha256: part_digest.clone(),
     };
-    let temp = uploads::receive_for_session(&session, &record, body, &entry, &spool).await?;
+    let temp = streaming::receive_for_session(&session, &record, body, &entry, &spool).await?;
     if matches!(record.provider[i], Operation::Pending) {
         let operation_id = upload_sessions::uuid();
         checkpoint(

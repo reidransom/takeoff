@@ -190,7 +190,7 @@ async fn exact_cold_warm_partial_rename_delete_trees_and_held_restart() {
 }
 #[tokio::test]
 async fn provider_intent_survives_restart_and_refuses_cleanup_and_capacity() {
-    let mut f = Fixture::new(crate::plans::Limits {
+    let mut f = Fixture::new(crate::limits::Limits {
         max_pending_plans: 1,
         ..Default::default()
     })

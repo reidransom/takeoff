@@ -107,7 +107,7 @@ cdn_prefixes = []
 
 You can also set `url`, `target`, and `cdn_prefixes` there. An empty prefix list
 disables CDN routing. Use the Dash root URL, not the published website URL.
-Private `/v0` URLs are for local staging only.
+Legacy `/v0` endpoints are unsupported on both TCP and Unix listeners.
 
 A successful push prints `published`. Later pushes upload only missing content.
 Files you remove disappear from the new release. Everything in the output

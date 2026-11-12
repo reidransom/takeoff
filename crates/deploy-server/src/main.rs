@@ -1,28 +1,20 @@
 mod authenticated_uploads;
 mod boundary_error;
-mod collection;
 mod daemon_hooks;
 mod daemon_publication;
 mod dash_authorization;
 mod dash_callbacks;
-mod finalize;
 mod handoff;
-mod multipart;
-mod plans;
+mod limits;
 mod provider;
 mod provider_transfers;
 mod session_cleanup;
 mod session_recovery;
 mod storage;
+mod streaming;
 mod transfer_inspection;
 mod transfer_planning;
 mod upload_sessions;
-mod uploads;
-use axum::{
-    extract::DefaultBodyLimit,
-    routing::{get, post, put},
-    Router,
-};
 use clap::Parser;
 use std::{
     net::SocketAddr,
@@ -47,7 +39,7 @@ struct Cli {
     #[arg(long)]
     cdn_root: PathBuf,
     #[command(flatten)]
-    limits: plans::Limits,
+    limits: limits::Limits,
     #[command(flatten)]
     authorization: dash_authorization::Configuration,
     #[command(flatten)]
@@ -67,8 +59,9 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     {
         return Err("listen address must be loopback".into());
     }
+    cli.limits.validate()?;
     let root = storage::directory(&cli.root)?;
-    let cdn = storage::directory(&cli.cdn_root)?;
+    let _cdn = storage::directory(&cli.cdn_root)?;
     let root_path = cli.root.canonicalize()?;
     let cdn_path = cli.cdn_root.canonicalize()?;
     if root_path.starts_with(&cdn_path) || cdn_path.starts_with(&root_path) {
@@ -86,17 +79,12 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             return Err("socket directory must be outside storage roots".into());
         }
     }
+    storage::lock_transfer_root(&root)?;
     let max_manifest_bytes = cli.limits.max_manifest_bytes;
     let provider = Arc::new(provider::Provider::from_configuration(cli.provider)?);
     match (cli.listen, cli.socket) {
         (Some(address), None) => {
             let listener = tokio::net::TcpListener::bind(address).await?;
-            let state = Arc::new(plans::State::with_limits(
-                root.try_clone()?,
-                cdn,
-                format!("http://{}", listener.local_addr()?),
-                cli.limits.clone(),
-            )?);
             let dash = dash_authorization::Dash::from_configuration(cli.authorization)?;
             dash.preflight().await?;
             let sessions =
@@ -111,17 +99,10 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             tokio::select! {
                 result = axum::serve(listener, router)
                     .with_graceful_shutdown(shutdown()) => result?,
-                _ = state.expire_plans() => {},
                 _ = boundary.cleanup_worker() => {},
             }
         }
         (None, Some(path)) => {
-            let state = Arc::new(plans::State::with_limits(
-                root.try_clone()?,
-                cdn,
-                "http://localhost".into(),
-                cli.limits.clone(),
-            )?);
             let dash = dash_authorization::Dash::from_configuration(cli.authorization)?;
             dash.preflight().await?;
             let sessions = upload_sessions::Sessions::open(&root, cli.limits, dash.service_id())?;
@@ -130,15 +111,12 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 sessions,
                 provider,
             });
-            let router = app(state.clone(), max_manifest_bytes).merge(
-                authenticated_uploads::router(boundary.clone(), max_manifest_bytes),
-            );
+            let router = authenticated_uploads::router(boundary.clone(), max_manifest_bytes);
             let listener = unix_listener(&path)?;
             eprintln!("listening on {}", path.display());
             tokio::select! {
                 result = axum::serve(listener, router)
                     .with_graceful_shutdown(shutdown()) => result?,
-                _ = state.expire_plans() => {},
                 _ = boundary.cleanup_worker() => {},
             }
         }
@@ -193,24 +171,6 @@ fn unix_listener(path: &Path) -> std::io::Result<tokio::net::UnixListener> {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))?;
     Ok(listener)
 }
-fn app(state: Arc<plans::State>, max_manifest_bytes: usize) -> Router {
-    Router::new()
-        .route("/v0/inspect", post(plans::inspect))
-        .route("/v0/plan", post(plans::plan_http))
-        .route("/v0/gc", post(collection::collect))
-        .route("/v0/plans/{id}", get(plans::status).delete(plans::delete))
-        .route("/v0/plans/{id}/blobs/{sha256}", put(uploads::site))
-        .route(
-            "/v0/s3/object/{*key}",
-            get(uploads::get_object).put(uploads::object),
-        )
-        .route("/v0/s3/multipart/{id}/{number}", put(multipart::part))
-        .route("/v0/multipart/complete", post(multipart::complete))
-        .route("/v0/plans/{id}/finalize", post(finalize::finalize))
-        .layer(DefaultBodyLimit::max(max_manifest_bytes))
-        .with_state(state)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -240,7 +200,7 @@ mod tests {
                 socket: None,
                 root,
                 cdn_root: cdn,
-                limits: plans::Limits::default(),
+                limits: limits::Limits::default(),
                 authorization: authorization(d.path()),
                 provider: provider::test_configuration(d.path()),
             })
@@ -260,7 +220,7 @@ mod tests {
                 socket: None,
                 root: root.clone(),
                 cdn_root: d.path().join("cdn"),
-                limits: plans::Limits::default(),
+                limits: limits::Limits::default(),
                 authorization: authorization(d.path()),
                 provider: provider::test_configuration(d.path()),
             })
@@ -284,7 +244,7 @@ mod tests {
             socket: Some(root.join("private.sock")),
             root: root.clone(),
             cdn_root: d.path().join("cdn"),
-            limits: plans::Limits::default(),
+            limits: limits::Limits::default(),
             authorization: authorization(d.path()),
             provider: provider::test_configuration(d.path()),
         })
@@ -297,8 +257,7 @@ mod tests {
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
     }
     #[tokio::test]
-    async fn unix_socket_serves_private_http_and_recovers_only_stale_owned_socket() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    async fn unix_socket_recovers_only_stale_owned_socket() {
         let d = tempfile::tempdir().unwrap();
         std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let path = d.path().join("private.sock");
@@ -323,34 +282,7 @@ mod tests {
         assert!(unix_listener(&exposed.join("private.sock")).is_err());
         assert!(!exposed.join("private.sock").exists());
         let listener = unix_listener(&path).unwrap();
-        let state = Arc::new(
-            plans::State::new(
-                storage::directory(&d.path().join("root")).unwrap(),
-                storage::directory(&d.path().join("cdn")).unwrap(),
-                "http://localhost".into(),
-            )
-            .unwrap(),
-        );
-        let server =
-            tokio::spawn(async move { axum::serve(listener, app(state, 4096)).await.unwrap() });
-        let mut stream = tokio::net::UnixStream::connect(&path).await.unwrap();
-        let body = br#"{"site":"local","target":"live","files":[]}"#;
-        stream.write_all(format!(
-            "POST /v0/inspect HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            body.len(),
-        ).as_bytes()).await.unwrap();
-        stream.write_all(body).await.unwrap();
-        let mut response = String::new();
-        tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            stream.read_to_string(&mut response),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert!(response.starts_with("HTTP/1.1 200"));
-        assert!(response.ends_with(r#"{"missing_blobs":[]}"#));
-        server.abort();
+        drop(listener);
     }
     #[test]
     fn listener_configuration_requires_one_explicit_transport() {
@@ -398,44 +330,18 @@ mod tests {
         )
         .is_ok());
     }
-    #[tokio::test]
-    async fn json_body_limit_rejects_before_plan_admission_at_exact_boundary() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let d = tempfile::tempdir().unwrap();
-        let state = Arc::new(
-            plans::State::new(
-                storage::directory(&d.path().join("root")).unwrap(),
-                storage::directory(&d.path().join("cdn")).unwrap(),
-                "http://127.0.0.1:1".into(),
-            )
-            .unwrap(),
-        );
-        let body = br#"{"site":"local","target":"live","files":[]}"#;
-        for (limit, expected) in [(body.len() - 1, "413"), (body.len(), "200")] {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let address = listener.local_addr().unwrap();
-            let router = app(state.clone(), limit);
-            let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-            let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
-            let headers = format!("POST /v0/plan HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
-            stream.write_all(headers.as_bytes()).await.unwrap();
-            stream.write_all(body).await.unwrap();
-            let mut response = Vec::new();
-            tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                stream.read_to_end(&mut response),
-            )
-            .await
-            .unwrap()
-            .unwrap();
-            server.abort();
-            assert!(String::from_utf8(response)
-                .unwrap()
-                .starts_with(&format!("HTTP/1.1 {expected}")));
-            assert_eq!(
-                state.registry.lock().await.plans.len(),
-                usize::from(expected == "200")
-            );
-        }
+}
+
+#[cfg(test)]
+mod root_ownership_tests {
+    #[test]
+    fn exclusive_root_lock_survives_until_owner_drops() {
+        let directory = tempfile::tempdir().unwrap();
+        let first = crate::storage::directory(directory.path()).unwrap();
+        crate::storage::lock_transfer_root(&first).unwrap();
+        let second = crate::storage::directory(directory.path()).unwrap();
+        assert!(crate::storage::lock_transfer_root(&second).is_err());
+        drop(first);
+        crate::storage::lock_transfer_root(&second).unwrap();
     }
 }

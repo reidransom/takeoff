@@ -1,7 +1,7 @@
 //! Transfer state only. Dash publication state and bearer credentials never live here.
 use crate::{
     boundary_error::{Error, Result},
-    plans::Limits,
+    limits::Limits,
     storage,
 };
 use deploy_core::transfer::{inventory_digest, prepare_inventory, Inventory};

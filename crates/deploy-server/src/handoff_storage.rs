@@ -20,7 +20,7 @@ pub fn seal_tree(root: &File) -> io::Result<()> {
     root.set_permissions(std::fs::Permissions::from_mode(0o550))?;
     root.sync_all()
 }
-fn writable_tree(root: &File) -> io::Result<()> {
+pub(super) fn writable_tree(root: &File) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     root.set_permissions(std::fs::Permissions::from_mode(0o700))?;
     entries(root, |n| {

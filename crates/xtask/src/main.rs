@@ -81,8 +81,6 @@ enum Command {
         #[arg(long)]
         preflight_only: bool,
     },
-    #[command(hide = true)]
-    DockerProbe { mode: String },
 }
 
 fn main() {
@@ -130,7 +128,6 @@ fn main() {
             evidence,
             preflight_only,
         }),
-        Command::DockerProbe { mode } => docker_smoke::probe(&mode),
     };
     if let Err(error) = result {
         eprintln!("{error}");

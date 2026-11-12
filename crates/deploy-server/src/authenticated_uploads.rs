@@ -1,9 +1,8 @@
 use crate::{
     boundary_error::{Error, Result},
     dash_authorization::Dash,
-    storage,
+    storage, streaming,
     upload_sessions::{self, Record, Session, Sessions, UploadState},
-    uploads,
 };
 use axum::{
     body::{Body, Bytes},
@@ -203,7 +202,8 @@ async fn write(
         .find(|f| f.path == path && f.role == role)
         .ok_or_else(Error::invalid)?;
     let payload = storage::subdirectory(&session.root, "payload").map_err(Error::storage)?;
-    let temporary = uploads::receive_for_session(&session, &record, body, entry, &payload).await?;
+    let temporary =
+        streaming::receive_for_session(&session, &record, body, entry, &payload).await?;
     session.open(&record)?;
     temporary
         .install(&payload, &upload_sessions::file_path(entry))

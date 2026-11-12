@@ -141,7 +141,7 @@ async fn ready() -> Response {
     StatusCode::SERVICE_UNAVAILABLE.into_response()
 }
 impl Fixture {
-    async fn new(limits: crate::plans::Limits) -> Self {
+    async fn new(limits: crate::limits::Limits) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let policy = Arc::new(Policy {
             denied: AtomicBool::new(false),
@@ -507,7 +507,7 @@ async fn rejects_untrusted_headers_and_malformed_or_unavailable_authorizer() {
 }
 #[tokio::test]
 async fn durable_reservations_hold_until_failed_cleanup_completes() {
-    let mut f = Fixture::new(crate::plans::Limits {
+    let mut f = Fixture::new(crate::limits::Limits {
         max_temporary_bytes: 12,
         ..Default::default()
     })
@@ -716,17 +716,27 @@ async fn framework_rejections_are_safe_versioned_errors_and_v0_is_unreachable() 
         "upload_limit",
     )
     .await;
-    code(
-        f.client
-            .post(format!("{}/v0/plan", f.origin))
-            .json(&request())
-            .send()
-            .await
-            .unwrap(),
-        StatusCode::NOT_FOUND,
-        "upload_not_found",
-    )
-    .await;
+    for endpoint in [
+        "inspect",
+        "plan",
+        "gc",
+        "plans/old",
+        "plans/old/finalize",
+        "s3/object/old",
+        "multipart/complete",
+    ] {
+        code(
+            f.client
+                .post(format!("{}/v0/{endpoint}", f.origin))
+                .json(&request())
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::NOT_FOUND,
+            "upload_not_found",
+        )
+        .await;
+    }
     code(
         f.client
             .post(f.url(""))
@@ -745,3 +755,33 @@ async fn framework_rejections_are_safe_versioned_errors_and_v0_is_unreachable() 
 
 mod hooks_tests;
 mod transfer_tests;
+
+#[tokio::test]
+async fn unix_listener_rejects_every_legacy_endpoint() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let f = Fixture::new(Default::default()).await;
+    let path = f.directory.path().join("boundary.sock");
+    let listener = tokio::net::UnixListener::bind(&path).unwrap();
+    let app = router(f.boundary.clone(), 4096);
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    for endpoint in [
+        "inspect",
+        "plan",
+        "gc",
+        "plans/old",
+        "plans/old/finalize",
+        "s3/object/old",
+        "multipart/complete",
+    ] {
+        let mut stream = tokio::net::UnixStream::connect(&path).await.unwrap();
+        stream.write_all(format!("POST /v0/{endpoint} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}").as_bytes()).await.unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).await.unwrap();
+        assert!(
+            response.starts_with("HTTP/1.1 404"),
+            "{endpoint}: {response}"
+        );
+    }
+    assert!(f.boundary.sessions.entries.lock().await.is_empty());
+    server.abort();
+}
