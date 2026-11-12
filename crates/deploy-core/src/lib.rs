@@ -1,3 +1,6 @@
+pub mod boundary;
+#[cfg(test)]
+mod boundary_tests;
 mod protocol;
 pub use protocol::*;
 

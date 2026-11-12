@@ -63,9 +63,11 @@ pub fn lock_transfer_root(root: &File) -> io::Result<()> {
         return Err(io::Error::other("transfer root is already in use"));
     }
     entries(root, |entry| {
-        if !matches!(entry.to_bytes(), b"blobs" | b"staging" | b"work")
-            || kind(root, entry)? != Some(libc::S_IFDIR)
-        {
+        let owned = matches!(
+            entry.to_str(),
+            Ok("blobs" | "staging" | "work" | "sessions")
+        );
+        if !owned || kind(root, entry)? != Some(libc::S_IFDIR) {
             return Err(io::Error::other(
                 "root contains an old mutable tree; use a fresh transfer root",
             ));

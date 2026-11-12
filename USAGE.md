@@ -1447,10 +1447,14 @@ deployed topology.
 ### Coordinated upload/publication boundary v1
 
 The replacement protocol is specified in Dash's
-[Takeoff boundary v1](../dash/docs/takeoff-boundary.md). This is the task-01
-consumer contract, not implemented command behavior or an optional runtime mode.
-The current `/sync` and trusted `/v0` protocols below remain a description of the
-pre-cutover code; later tasks replace them without a compatibility shim.
+[Takeoff boundary v1](../dash/docs/takeoff-boundary.md). Dash authorization/policy
+hooks and the daemon's authenticated, durable upload sessions are implemented.
+Provider transfer cutover, publication and the CLI migration remain scheduled;
+this is not an optional runtime mode. Do not deploy intermediate task states.
+Earlier local TCP `/v0` examples describe the pre-cutover receiver and no longer
+work with the updated daemon: TCP exposes only `/v1`. Trusted `/v0` remains on
+the private Unix socket until its scheduled caller/state removal, never as an
+authentication fallback.
 
 `deploy-server`/`deploy-core` own transfers, provider operations, durable upload
 sessions, resource limits and temporary cleanup. `deploy-client` sends its Dash
@@ -1478,6 +1482,43 @@ CDN base and opaque handoff-root namespace. It returns no database details,
 provider secret or arbitrary server path. Preserve that binding across retries;
 an ID with changed content/site/target/principal is a conflict, not a new plan.
 The full canonical inventory and digest rules are in the normative contract.
+
+The implemented daemon session API is:
+
+- `POST /v1/websites/<slug>/uploads`: exact body `{version:1,target,files}`, with
+  each file `{role,path,size,sha256}` and role `public` or `private`. The daemon
+  allocates upload/operation/event UUIDs and durably reserves storage; `201` is
+  transfer admission, not publication.
+- `PUT /v1/websites/<slug>/uploads/<upload_id>/files/<role>/<path>`: stream only
+  the declared entry with fresh Dash upload authorization; size and checksum
+  must verify before atomic installation. This URL is not a bearer capability.
+- `GET /v1/websites/<slug>/uploads/<upload_id>`: fresh Dash inspection and verified
+  progress, without cleanup or recovery. Resume uses this same ID and newly
+  supplied credentials after restart.
+- `DELETE /v1/websites/<slug>/uploads/<upload_id>`: fresh upload authorization,
+  durable cancellation, writer interruption/drain and exact temporary cleanup.
+  Quota is released only after deletion is durable. Expired/closed uploads cannot
+  write, even after restart. Failed cleanup retains its reservation.
+
+Start the daemon with `--dash-origin`, `--dash-service-id`,
+`--dash-service-secret-file`, `--provider-profile` and `--handoff-namespace` in
+addition to its existing roots/listener/limits. The secret file must be owned and
+private (`0600` or `0400`), not a symlink. Optional `--dash-ca-file` supplies a
+nonempty PEM trust bundle; TLS verification stays enabled. Only loopback fixtures
+may use HTTP. The origin cannot contain a path, query or credentials. Unknown
+profile/namespace, malformed/denied authorization or an unavailable Dash fails
+closed; redirects and inherited HTTP proxies are disabled.
+
+`sessions/<upload_id>/record.json` stores the immutable service/user/site/target,
+generation/policy, inventory, identities, deadline and reservation, never a bearer
+or a credential cache. Mutable files live under separate `payload/public/` and
+`payload/private/` directories within that session, not the served tree or final
+handoff. Reserve twice the declared payload bytes to cover installed bytes plus
+one serialized replacement writer; configured pending, byte, stream and TTL limits
+apply. Restart counts physical cleanup leftovers conservatively. The normative
+contract documents exact responses/errors and the later sealed-handoff ownership
+transition. Tasks 04/06 extend these same records, not another coordinator.
+
 
 Daemon-to-Dash calls use `/api/v2/websites/<slug>/takeoff`:
 

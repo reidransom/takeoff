@@ -1,8 +1,12 @@
+mod authenticated_uploads;
+mod boundary_error;
 mod collection;
+mod dash_authorization;
 mod finalize;
 mod multipart;
 mod plans;
 mod storage;
+mod upload_sessions;
 mod uploads;
 use axum::{
     extract::DefaultBodyLimit,
@@ -34,6 +38,8 @@ struct Cli {
     cdn_root: PathBuf,
     #[command(flatten)]
     limits: plans::Limits,
+    #[command(flatten)]
+    authorization: dash_authorization::Configuration,
 }
 #[tokio::main]
 async fn main() {
@@ -73,31 +79,44 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         (Some(address), None) => {
             let listener = tokio::net::TcpListener::bind(address).await?;
             let state = Arc::new(plans::State::with_limits(
-                root,
+                root.try_clone()?,
                 cdn,
                 format!("http://{}", listener.local_addr()?),
-                cli.limits,
+                cli.limits.clone(),
             )?);
+            let dash = dash_authorization::Dash::from_configuration(cli.authorization)?;
+            let sessions =
+                upload_sessions::Sessions::open(&root, cli.limits.clone(), dash.service_id())?;
+            let boundary = Arc::new(authenticated_uploads::Boundary { dash, sessions });
+            let router = authenticated_uploads::router(boundary.clone(), max_manifest_bytes);
             eprintln!("listening on {}", listener.local_addr()?);
             tokio::select! {
-                result = axum::serve(listener, app(state.clone(), max_manifest_bytes))
+                result = axum::serve(listener, router)
                     .with_graceful_shutdown(shutdown()) => result?,
                 _ = state.expire_plans() => {},
+                _ = boundary.sessions.expiration_worker() => {},
             }
         }
         (None, Some(path)) => {
             let state = Arc::new(plans::State::with_limits(
-                root,
+                root.try_clone()?,
                 cdn,
                 "http://localhost".into(),
-                cli.limits,
+                cli.limits.clone(),
             )?);
+            let dash = dash_authorization::Dash::from_configuration(cli.authorization)?;
+            let sessions = upload_sessions::Sessions::open(&root, cli.limits, dash.service_id())?;
+            let boundary = Arc::new(authenticated_uploads::Boundary { dash, sessions });
+            let router = app(state.clone(), max_manifest_bytes).merge(
+                authenticated_uploads::router(boundary.clone(), max_manifest_bytes),
+            );
             let listener = unix_listener(&path)?;
             eprintln!("listening on {}", path.display());
             tokio::select! {
-                result = axum::serve(listener, app(state.clone(), max_manifest_bytes))
+                result = axum::serve(listener, router)
                     .with_graceful_shutdown(shutdown()) => result?,
                 _ = state.expire_plans() => {},
+                _ = boundary.sessions.expiration_worker() => {},
             }
         }
         _ => return Err("exactly one of --listen or --socket is required".into()),
@@ -167,6 +186,19 @@ fn app(state: Arc<plans::State>, max_manifest_bytes: usize) -> Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn authorization(directory: &Path) -> dash_authorization::Configuration {
+        let secret = directory.join("service-secret");
+        std::fs::write(&secret, b"synthetic-service-secret-at-least-32-bytes").unwrap();
+        std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
+        dash_authorization::Configuration {
+            dash_origin: "http://127.0.0.1:9".into(),
+            dash_service_id: "takeoff-test".into(),
+            dash_service_secret_file: secret,
+            provider_profile: "default".into(),
+            handoff_namespace: "takeoff-v1".into(),
+            dash_ca_file: None,
+        }
+    }
     #[tokio::test]
     async fn rejects_overlapping_roots_and_legacy_content() {
         let d = tempfile::tempdir().unwrap();
@@ -181,6 +213,7 @@ mod tests {
                 root,
                 cdn_root: cdn,
                 limits: plans::Limits::default(),
+                authorization: authorization(d.path()),
             })
             .await
             .unwrap_err();
@@ -199,6 +232,7 @@ mod tests {
                 root: root.clone(),
                 cdn_root: d.path().join("cdn"),
                 limits: plans::Limits::default(),
+                authorization: authorization(d.path()),
             })
             .await
             .unwrap_err()
@@ -221,6 +255,7 @@ mod tests {
             root: root.clone(),
             cdn_root: d.path().join("cdn"),
             limits: plans::Limits::default(),
+            authorization: authorization(d.path()),
         })
         .await
         .unwrap_err();
@@ -288,7 +323,22 @@ mod tests {
     }
     #[test]
     fn listener_configuration_requires_one_explicit_transport() {
-        let roots = ["--root", "/transfer", "--cdn-root", "/cdn"];
+        let roots = [
+            "--root",
+            "/transfer",
+            "--cdn-root",
+            "/cdn",
+            "--dash-origin",
+            "http://127.0.0.1:9",
+            "--dash-service-id",
+            "daemon",
+            "--dash-service-secret-file",
+            "/run/secret",
+            "--provider-profile",
+            "local",
+            "--handoff-namespace",
+            "takeoff-v1",
+        ];
         assert!(Cli::try_parse_from(["takeoffd"].into_iter().chain(roots)).is_err());
         assert!(Cli::try_parse_from(
             [

@@ -78,6 +78,29 @@ pub async fn receive_for_plan(
         },
     }
 }
+/// Reuse bounded streaming/checksums without a trusted plan capability.
+/// The caller holds a fresh Dash decision and the session installation gate.
+pub async fn receive_for_session(
+    session: &crate::upload_sessions::Session,
+    record: &crate::upload_sessions::Record,
+    body: Body,
+    entry: &deploy_core::boundary::UploadFile,
+    destination: &std::fs::File,
+) -> crate::boundary_error::Result<storage::Temporary> {
+    use crate::boundary_error::Error;
+    session.open(record)?;
+    tokio::select! {
+        biased;
+        _ = session.stopped(record.expires_at) => Err(Error::expired()),
+        result = receive_inner(body,entry.size,Some(&entry.sha256),destination,None) => {
+            session.open(record)?;
+            result.map(|(temporary,_)| temporary).map_err(|status| {
+                if status == StatusCode::INTERNAL_SERVER_ERROR { Error::storage("stream storage") }
+                else { Error::new(StatusCode::UNPROCESSABLE_ENTITY,"integrity_failed","transfer","Upload size or checksum did not match") }
+            })
+        },
+    }
+}
 fn only(query: &HashMap<String, String>, field: &str) -> Result<String> {
     if query.len() != 1 {
         return Err(StatusCode::BAD_REQUEST);
