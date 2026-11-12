@@ -1,9 +1,10 @@
-# Only Cargo inputs and the Docker build definition enter the context.
+# Only Cargo inputs, the installer test input, and Docker definitions enter the context.
 **
 !Dockerfile
 !.dockerignore
 !Cargo.toml
 !Cargo.lock
+!install.sh
 !crates/
 !crates/**
 

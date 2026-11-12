@@ -395,6 +395,20 @@ Packaging tests use synthetic ELF payloads, real archives/checksums, temporary
 directories, and an in-memory Docker boundary, without a daemon. They cover
 determinism, metadata, validation refusals, and owned-only failure cleanup.
 
+Run the installer regression tests on Linux/amd64:
+
+```sh
+cargo test --locked -p xtask --test install
+```
+
+These pipe the real root `install.sh` into `sh`, with isolated HOME, TMPDIR,
+and PATH. Only curl is a network fixture; tar, gzip, SHA-256 verification,
+and installation use real system tools, without Python or jq. They cover
+latest and pinned releases, atomic replacement, executable permissions,
+cleanup, and preservation of existing clients when downloads, checksums,
+archive contents, tags, or release redirects are rejected. The Docker
+workspace-test target includes these tests.
+
 
 ## Push a directory to Dash
 

@@ -14,6 +14,7 @@ COPY crates/ ./crates/
 # This target is independent of the release build. Cache mounts stay outside
 # the source context and are locked so concurrent target builds can share them.
 FROM build AS test
+COPY install.sh ./install.sh
 RUN --mount=type=cache,id=takeoff-registry,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=takeoff-git,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,id=takeoff-static-glibc-target-${TARGETARCH},target=/build/target,sharing=locked \
