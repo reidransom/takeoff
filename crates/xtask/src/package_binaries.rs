@@ -23,7 +23,7 @@ fn require(ok: bool, message: impl Into<String>) -> Result<()> {
     }
 }
 
-fn validate_version(version: &str) -> Result<()> {
+pub(super) fn validate_version(version: &str) -> Result<()> {
     let bytes = version.as_bytes();
     require(
         (2..=128).contains(&bytes.len())

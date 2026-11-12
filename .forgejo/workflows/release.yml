@@ -65,5 +65,5 @@ jobs:
           REPOSITORY: ${{ github.repository }}
         run: |
           set -euo pipefail
-          python3 tools/publish_release.py --api-url "$API_URL" --repository "$REPOSITORY" \
+          sh tools/run_image_tool.sh "takeoff-test:$IMAGE_TAG" publish-release --api-url "$API_URL" --repository "$REPOSITORY" \
             --tag "$RELEASE_TAG" --commit "$COMMIT_SHA" --assets-dir binary-release-assets

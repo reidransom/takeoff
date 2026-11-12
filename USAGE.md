@@ -176,8 +176,8 @@ the images. The printed ownership label can be used to inspect failure cleanup.
 Register an isolated runner with the label in repository variable
 `DOCKER_RUNNER`, which defaults to `takeoff-docker`. Its job environment needs
 Docker CLI and daemon access, Bash, and Node compatible with the
-checkout action's Node 20 runtime. Host Python 3 remains temporarily required
-by standalone release publication, not by image smoke or packaging. A remote
+checkout action's Node 20 runtime. Image smoke, packaging, and publication use
+the source-built native tooling; no host Python or Rust is required. A remote
 `DOCKER_HOST` works too.
 Don't use the generic `docker` label. It can select a shared runner without
 Docker installed, or a prod runner. Docker access is privileged, so keep this
@@ -301,7 +301,7 @@ binaries from those runtime images into the packages. Its local tags use
 `release-sha-<full-commit>-linux-amd64` to avoid collisions with container builds.
 
 Binary releases need no registry credentials. Use an isolated native
-Linux/amd64 runner with Docker, Python, Bash, and Node as above.
+Linux/amd64 runner with Docker, Bash, and Node as above.
 Cross-architecture emulation is not a supported release build.
 
 Enable Forgejo Actions and the repository Releases unit and API. Register the
@@ -340,9 +340,12 @@ To upload as an administrator, supply the Forgejo origin and API URL,
 authorized token through `FORGEJO_TOKEN`, never a command-line argument:
 
 ```sh
-python3 tools/publish_release.py --api-url "$API_URL" --repository "$REPOSITORY" \
+sh tools/run_image_tool.sh takeoff-test:local publish-release --api-url "$API_URL" --repository "$REPOSITORY" \
   --tag "$RELEASE_TAG" --commit "$COMMIT_SHA" --assets-dir binary-release-assets
 ```
+
+With host Rust, use `cargo run --locked -p xtask -- publish-release` with the
+same arguments. Authentication is accepted only through `FORGEJO_TOKEN`.
 
 `API_URL` must use HTTPS and end in `/api/v1`, after any instance path prefix.
 Plain HTTP works only for loopback tests. Before creating a release, the
@@ -379,7 +382,7 @@ release token described above.
 Run the publisher's local API fixture tests and the native packaging tests:
 
 ```sh
-python3 -m unittest discover -s tools -p 'test_*release.py'
+cargo test --locked -p xtask publish_release::tests
 cargo test --locked -p xtask package_binaries::tests
 ```
 

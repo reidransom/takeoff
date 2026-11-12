@@ -1859,6 +1859,8 @@ version = "0.1.1"
 dependencies = [
  "clap",
  "flate2",
+ "libc",
+ "reqwest",
  "serde_json",
  "sha2",
  "tar",

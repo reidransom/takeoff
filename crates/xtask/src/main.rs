@@ -1,5 +1,6 @@
 mod docker_smoke;
 mod package_binaries;
+mod publish_release;
 
 use clap::{Parser, Subcommand};
 type Result<T, E = Box<dyn std::error::Error>> = std::result::Result<T, E>;
@@ -33,6 +34,19 @@ enum Command {
         #[arg(long)]
         output_dir: std::path::PathBuf,
     },
+    /// Verify and publish packages to an existing Forgejo version tag.
+    PublishRelease {
+        #[arg(long)]
+        api_url: String,
+        #[arg(long)]
+        repository: String,
+        #[arg(long)]
+        tag: String,
+        #[arg(long)]
+        commit: String,
+        #[arg(long)]
+        assets_dir: std::path::PathBuf,
+    },
     #[command(hide = true)]
     DockerProbe { mode: String },
 }
@@ -50,6 +64,13 @@ fn main() {
             daemon_image,
             output_dir,
         } => package_binaries::run(&version, &client_image, &daemon_image, &output_dir),
+        Command::PublishRelease {
+            api_url,
+            repository,
+            tag,
+            commit,
+            assets_dir,
+        } => publish_release::run(&api_url, &repository, &tag, &commit, &assets_dir),
         Command::DockerProbe { mode } => docker_smoke::probe(&mode),
     };
     if let Err(error) = result {
