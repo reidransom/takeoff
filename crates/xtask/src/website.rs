@@ -11,6 +11,7 @@ use std::{
 
 pub mod attached;
 pub mod local;
+pub mod publication;
 #[cfg(test)]
 mod tests;
 pub const LIMIT: usize = 16 * 1024 * 1024;
@@ -18,10 +19,15 @@ pub const CDN_PREFIX: &str = "assets/cdn/";
 pub type Files = BTreeMap<String, Vec<u8>>;
 pub type Inventory = BTreeMap<String, Value>;
 pub fn repo() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()
-        .expect("repository root")
+    if let Ok(cwd) = std::env::current_dir() {
+        if let Some(root) = cwd
+            .ancestors()
+            .find(|path| path.join("crates/xtask/Cargo.toml").is_file())
+        {
+            return root.to_path_buf();
+        }
+    }
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 pub fn require(ok: bool, message: impl Into<String>) -> Result<()> {
     if ok {

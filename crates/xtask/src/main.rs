@@ -1,7 +1,7 @@
 mod docker_smoke;
 mod package_binaries;
 mod publish_release;
-mod website;
+use xtask::website;
 
 use clap::{Parser, Subcommand};
 type Result<T, E = Box<dyn std::error::Error>> = std::result::Result<T, E>;

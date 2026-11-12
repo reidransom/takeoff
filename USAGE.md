@@ -680,60 +680,45 @@ To keep manual edits, copy them elsewhere and choose a new, nonexistent
 configuration, credentials, tools, inventories, and logs outside
 `takeoff-test/`. Every file in that directory becomes public.
 
-#### Full local Dash publication lifecycle
+#### Reusable publication lifecycle checks
 
-You need Dash's `.venv` dependencies, `just`, native `caddy`, and PostgreSQL
-on loopback with the inert `dashu`/`password` role and `CREATEDB`:
+The Takeoff-owned lifecycle and HTTP assertions are a reusable native Rust library.
+
+Isolated Dash hosting is **deferred**: Dash's existing development
+`setup`/`inspect` helper does not host the disposable TestConfig
+HTTP/provider/Caddy fixture. No fixture-host bridge or embedded Python is
+supplied. The reusable native scenario library does not create databases or
+launch isolated Dash services. It requires a real fixture owner to supply
+operations and complete measured observations; it does not simulate success.
+The authorized attached workflow below remains separate and is not a
+disposable-fixture substitute.
+
+The reusable Rust scenario library retains initial A, repeat A, dry-run B, B,
+rename, and retained-A rollback. Its comparisons cover exact staged/sealed
+inventories and public bytes, generations and selected pointers, historical
+bytes/inodes/mtimes, dry-run nonmutation, deduplicated missing bytes, repeat
+and rename reuse, and rollback without uploads. Shared HTTP assertions check
+length/hash/MIME, `/`, ordinary public `release.json`, canonical CDN URLs,
+private/configuration/removed/source-CDN 404s, and site-header isolation.
+Measured traces distinguish discovery, uploads, verification and diagnostic
+downloads. Connecting those scenarios to an isolated Dash fixture requires the
+user's later Dash integration work; it has not been verified here.
+
+Focused native behavior checks do not require Dash or PostgreSQL:
 
 ```sh
-cargo build --workspace
-python3 tools/website_fixture/publication.py --dash-root ../dash \
-  --caddy-directory /usr/local/bin \
-  --evidence .scratch/takeoff-test/publication-evidence.json --regressions
+cargo test --locked -p xtask website::publication
 ```
 
-Set `--caddy-directory` to the native binary's directory, or omit it if
-`caddy` is executable on `PATH`. An inactive version-manager shim won't work.
-The test uses short temporary paths to fit Caddy's Unix socket limit.
+They use real temporary bytes/filesystem identities and a loopback HTTP edge
+to exercise exact comparisons, rejection and nonmutation boundaries. They
+are not evidence of live Dash publication parity.
 
-The runner imports Dash's database, sandbox, service, S3, and Caddy fixtures
-without modifying them. It fails if dependencies are missing. It creates a
-unique `dashdb_test_takeoff_website_*` database, sets identical
-`TEST_DBSTRING` and `GOOSE_DBSTRING` values, selects
-`DW_CONFIG_CLS=app.config.TestConfig`, creates schema `app`, and runs
-Dash's `just migrate`. Cleanup in `finally` drops only that database.
+These checks do not prove browser appearance, cloud/provider compatibility,
+or deployed topology. Dash-owned regression suites remain external and unchanged;
+Takeoff no longer provides an isolated command to invoke them.
 
-Dependencies run offline without sync. The runner disables bytecode and
-pytest cache writes, strips inherited credentials, proxies, and configuration,
-and removes temporary files and processes. It never uses a live site.
-
-The integration test generates separate A, B, and rename trees, leaving root
-`takeoff-test/` at A. It runs the CLI against disposable Dash HTTP, Rust,
-PostgreSQL, loopback S3, and native Caddy. The sequence is initial A, repeat A,
-dry-run B, B, rename, then rollback to retained A using the inspected generation.
-
-It checks staged and sealed inventories and bytes, every site HTTP path and
-`/`, MIME types, canonical CDN URLs, and SHA-256 downloads. Cases include
-encoded, nested, empty, and size-limit files, aliases, missing site paths for
-CDN sources, unchanged historical envelopes, and the selected release, pointer,
-and generation. It checks private metadata separately from public `release.json`.
-
-Evidence separates discovery LIST and targeted HEAD requests from upload
-PUTs and parts, SDK retries, verification HEAD requests, and diagnostic CDN
-probes. It records site and CDN upload bytes. Normal publication and reuse
-must make no whole-object verification GETs. Only the end-to-end test reads
-all public bytes for verification.
-
-Repeat pushes and rollback reuse content without uploads. Rename reuses
-the duplicate's CAS blob but changes `downloads.html`. Multipart changes
-send full parts, not binary deltas.
-
-`--regressions` also runs Dash's client repeat and configuration dry-run
-tests, plus admission, activation, and release-contract tests. Omit it to run
-only the website test. These checks don't open a browser or prove appearance,
-real-provider compatibility, or deployed topology.
-
-The recorded local run passed one website test and 65 Dash regressions with
+The historical Python local run passed one website test and 65 Dash regressions with
 Caddy 2.11.7. Initial A uploaded 18 site blobs totaling 16,786,522 bytes, plus
 33,556,481 CDN bytes in three single PUTs and two multipart parts. Repeat A
 uploaded nothing. Dry-run B reported 16,784,104 missing bytes without changing
@@ -745,9 +730,9 @@ download page and reused the renamed content. Four publications advanced
 generations 1 through 4. Rollback to retained A advanced generation to 5
 without uploads or private-service calls.
 
-Discovery ran on every push. Evidence records verification downloads and
-CDN traffic separately. The current runner also checks that the server makes
-no whole-object verification GETs, while retaining public diagnostic downloads.
+That historical run performed discovery on every push, kept verification and
+diagnostic downloads separate, and checked no whole-object verification GETs.
+It is not evidence that the native isolated lifecycle has run.
 
 #### Negative boundaries and final local acceptance
 
@@ -758,10 +743,6 @@ fixture to test rejection:
 cargo run --locked -p xtask -- website-preflight \
   --evidence .scratch/takeoff-test/preflight-evidence.json
 cargo test -p deploy-client
-python3 tools/website_fixture/publication.py --dash-root ../dash \
-  --caddy-directory /usr/local/bin \
-  --evidence .scratch/takeoff-test/final-publication-evidence.json \
-  --regressions --negative-regressions
 ```
 
 For each invalid-source case, the test runs the CLI once through Dash and
@@ -775,24 +756,24 @@ includes the 16,777,217-byte file with CDN disabled. FIFOs must not hang.
 Afterward the test compares the pristine template and removes the copies.
 These real-binary cases are explicit commands, not default workspace tests.
 
-`--negative-regressions` runs existing Dash tests without changing Dash.
-They cover owner, foreign, and absent tokens; disabled targets; finalized
+Existing Dash-owned negative regression suites remain unchanged and are not
+invoked by Takeoff. They cover owner, foreign, and absent tokens; disabled targets; finalized
 source symlinks and byte changes; reused CDN deletion before commit and
 admission while preserving the prior selection and pointer; multipart
 metadata on admitted retries; rollback authorization, target scope, and
 stale generations; and publication racing rollback through Caddy.
 Storage cases check bad single and multipart checksums, wrong size, metadata,
 or type, and metadata-only publication and reuse without native checksum
-responses or body verification. Evidence records exact test IDs and commands.
+responses or body verification. Historical evidence retains the exact test IDs and commands.
 The client suite tests post-scan source changes and growth deterministically.
 Don't try to reproduce those by editing files during an upload.
 
-The runner creates its own temporary `project.toml`, source tree, inert owner
-token, and Dash site and target. Inside its disposable directory, it runs
-the equivalent of:
+The native scenario library generates its own source and inventories and
+expects a disposable Dash host to supply the site, token, service observations
+and public edge. Once that deferred dependency is connected, its sequence is:
 
 ```sh
-# The runner generates A and supplies DASH_API_TOKEN plus this external config:
+# Illustrative fixture-owner configuration; no isolated Takeoff runner supplies it:
 # [tool.takeoff]
 # url = "<actual ephemeral loopback Dash origin>"
 # site = "<run-owned existing external site>"
@@ -809,20 +790,18 @@ takeoff releases                    # inspect retained A ID/current generation
 takeoff rollback --release "$A_ID" --expected-generation "$GENERATION"
 ```
 
-This example explains the sequence. The publication command above supplies
-the real binary and inspected IDs, checks full HTTP response bodies and
-checksums, and needs no cloud credentials. Don't invent a live target or
-reuse an expired test origin.
+This example explains the retained scenario contract, not a currently verified
+isolated launch. The future Dash-owned fixture dependency must supply real
+origins and inspected IDs. Don't invent a live target or reuse an expired
+test origin.
 
 For manual work in an authorized Dash environment, use its URL, site, and
 token with this guide's configuration and inspection commands. Keep config
 and tokens outside `takeoff-test/`. A local `/v0` service cannot publish,
 run a Dash dry-run, inspect releases, or roll back.
 
-Both smoke runners and the invalid-source tests clean up on success or
-failure. They stop their processes, remove temporary storage, and drop only
-their database. Evidence and inventories remain at the paths you supply,
-outside the public tree.
+Local smoke and invalid-source checks remove their owned processes and storage.
+Their evidence and inventories remain at the supplied paths, outside the public tree.
 
 If you started a transfer server by hand, stop it with Ctrl-C before removing
 only the new roots you created for it. Never remove an existing transfer or
@@ -1033,19 +1012,11 @@ API-adapted configurations match before reload. Receiver inspection and
 trusted Dash HTTPS returned 200. At the end of that run, the five-process
 `DashNativeTask05Final` group was running and system Caddy was untouched.
 
-To run the separate cloud-free publication and regression checks from Takeoff:
-
-```sh
-python3 tools/website_fixture/publication.py --dash-root /home/reid/src/dash \
-  --evidence .scratch/dash-dev-takeoffd/task05-publication.json \
-  --regressions --negative-regressions
-```
-
-This command creates, migrates, and drops its own disposable database and
-uses the current native binaries. It does not test Spaces upload
-compatibility, public CDN publication, or deployed topology. The native
-migration leaves container entrypoints, artifact names, and Cargo package
-names unchanged.
+The former cloud-free isolated publication/regression entrypoint has been removed.
+Its historical Task05 observations below are retained as history, not new native
+verification. The reusable native checks do not launch that fixture or prove
+Spaces upload compatibility, public CDN publication, or deployed topology.
+Container entrypoints, artifact names, and Cargo package names are unchanged.
 
 Task05 passed 96 Rust tests, strict Clippy, a workspace build, nine
 attached-runner tests, five generator tests, one cloud-free website lifecycle,

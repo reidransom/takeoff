@@ -11,7 +11,7 @@ on:
         required: false
         default: false
 
-# Use a dedicated, isolated runner with Docker CLI/daemon, Python 3, Bash and
+# Use a dedicated, isolated runner with Docker CLI/daemon, Bash and
 # Node compatible with checkout v4. Respect its DOCKER_HOST; never mount a
 # production Docker socket or use the Dash production runner. This deploys nothing.
 permissions:
@@ -44,7 +44,6 @@ jobs:
             exit 1
           }
           docker version
-          python3 --version
           docker build --target test --tag "takeoff-test:sha-$COMMIT_SHA" .
           for image in takeoff takeoffd; do
             ref="$image:sha-$COMMIT_SHA"
