@@ -75,6 +75,23 @@ enum Command {
         #[arg(long)]
         evidence: std::path::PathBuf,
     },
+    /// Exercise one explicitly owned, already-running Dash development fixture.
+    WebsiteDevInstance {
+        #[arg(long)]
+        dash_root: std::path::PathBuf,
+        #[arg(long)]
+        dash_origin: String,
+        #[arg(long)]
+        descriptor: std::path::PathBuf,
+        #[arg(long)]
+        client: std::path::PathBuf,
+        #[arg(long)]
+        run_dir: std::path::PathBuf,
+        #[arg(long)]
+        evidence: std::path::PathBuf,
+        #[arg(long)]
+        preflight_only: bool,
+    },
     #[command(hide = true)]
     DockerProbe { mode: String },
 }
@@ -113,6 +130,23 @@ fn main() {
         Command::WebsitePreflight { client, evidence } => {
             website::local::preflight(&client, &evidence)
         }
+        Command::WebsiteDevInstance {
+            dash_root,
+            dash_origin,
+            descriptor,
+            client,
+            run_dir,
+            evidence,
+            preflight_only,
+        } => website::attached::run(website::attached::Args {
+            dash_root,
+            dash_origin,
+            descriptor,
+            client,
+            run_dir,
+            evidence,
+            preflight_only,
+        }),
         Command::DockerProbe { mode } => docker_smoke::probe(&mode),
     };
     if let Err(error) = result {

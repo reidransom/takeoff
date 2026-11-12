@@ -9,6 +9,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+pub mod attached;
 pub mod local;
 #[cfg(test)]
 mod tests;

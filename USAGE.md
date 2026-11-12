@@ -854,42 +854,32 @@ compatibility, public CDN behavior, or deployed topology.
 
 ### Attached native development publication
 
-`dev_instance.py` attaches to an authorized Dash Overmind instance that is
+`website-dev-instance` attaches to an authorized Dash Overmind instance that is
 already running. It doesn't start or stop services, create or drop databases,
 import destructive test fixtures, purge provider objects, or change the
 committed website.
 
-First provision the private fixture with Dash's `scripts/setup_takeoff_e2e.py`
-and follow its descriptor and inspector requirements. Run
-`cargo build --workspace` in Takeoff, then `just serve` in Dash. Provision with
-`overmind run uv run -- python scripts/setup_takeoff_e2e.py
-setup --instance dash --database dashdb`. Set `REQUESTS_CA_BUNDLE` and
-`AWS_CA_BUNDLE` to the system CA bundle. Replace the instance and database
-names when needed. Never run setup against a persistent test or prod database.
+Provision the private fixture separately with Dash's existing
+`scripts/setup_takeoff_e2e.py`, following its ownership/descriptor requirements.
+The runner needs an already-running authorized development checkout, Overmind,
+the existing Dash virtualenv/inspector dependencies, a current native `takeoff`
+executable, and the development CA installed in the system trust store.
+Provisioning is never part of this command; do not provision against a
+persistent test or production database.
 
-From Dash:
+Dash integration is explicitly deferred: its sibling `just takeoff-e2e`
+launcher still names the removed Python runner and must be updated separately.
+Do not use that launcher for this native command. Dash-internal
+runtime/provider readiness imports and model/provider failure diagnostics have
+no replacement external command here; evidence records them as deferred and
+**not verified**, not as successful observations. No live attached-Dash run of
+this Rust replacement has been verified.
 
-```sh
-cd /home/reid/src/dash
-descriptor=/home/reid/src/dash/scratch/takeoff/e2e/fixture.json
-just takeoff-e2e "$descriptor" --help
-just takeoff-e2e "$descriptor" --preflight-only
-just takeoff-e2e "$descriptor"
-just takeoff-e2e "$descriptor"  # second complete run, safely reusing warm content
-```
-
-Each invocation reads the descriptor you supply and creates new private
-`scratch/takeoff/e2e/run-*/{work,evidence.json}` paths. Ordinary `just serve`
-does not set up these resources, migrate or reset a database, or publish.
-`--preflight-only` checks readiness and the authenticated selection. It
-creates no deployment and does not test provider uploads.
-
-By default the recipe uses sibling `target/debug/takeoff`. Set
-`TAKEOFF_CLIENT_BINARY` to an absolute path to use another current executable.
-Use the fixture's Dash root origin, not `/v0`, and its checkout and client:
+Use the fixture's exact Dash root origin (not `/v0`), checkout and client.
+From Takeoff:
 
 ```sh
-/home/reid/src/dash/.venv/bin/python tools/website_fixture/dev_instance.py \
+cargo run --locked -p xtask -- website-dev-instance \
   --dash-root /home/reid/src/dash \
   --dash-origin https://r2ware.127.0.0.1.nip.io:8444 \
   --descriptor /home/reid/src/dash/scratch/takeoff/e2e/fixture.json \
@@ -898,17 +888,28 @@ Use the fixture's Dash root origin, not `/v0`, and its checkout and client:
   --evidence /home/reid/src/takeoff/.scratch/attached-dev/evidence-unique.json
 ```
 
-Choose new absolute output paths for each run. Python needs `requests`,
-which Dash's virtualenv includes. You must own the descriptor and token file,
-with mode `0600` and no symlinks in their paths.
+Choose new absolute output paths for every run, including warm reruns. Add
+`--preflight-only` to perform only native read-only checks: descriptor identity,
+the existing inspector's owned configuration/retained-selection/served-pointer
+observations, and authenticated `releases` selection correlation. It generates
+no source revision and launches no push or rollback. `preflight-passed` means
+these scoped checks passed, not that deferred provider readiness or upload
+compatibility was proven. Missing or incompatible inspector/native prerequisites
+fail rather than producing substitute observations.
+
+The descriptor and token file must be owned regular files with mode `0600` and
+no symlinks in their paths. The fresh run directory is private (`0700`), and
+evidence is atomically replaced and fsynced with mode `0600` outside public source.
 
 The runner reads the token from the descriptor's token file or
 `DASH_API_TOKEN` and passes it only in the CLI environment. It never writes
-the token to public source, configuration, or evidence. Requests use the
-system CA bundle and verify hostnames. The CLI uses Rustls native roots,
-including the installed development CA. Neither bypasses TLS checks.
-Inspector and readiness commands run through `overmind run` from the supplied
-Dash checkout.
+the token to public source, configuration, or evidence. HTTP uses verified
+HTTPS with system CA roots and hostname verification; subprocess CA variables
+name `/etc/ssl/certs/ca-certificates.crt`. The CLI uses Rustls native roots,
+including the installed development CA. Neither bypasses TLS checks. Proxy
+inheritance is disabled for HTTP and subprocesses. The existing external Dash
+inspector runs through `overmind run` from the supplied checkout; it remains
+Dash-owned Python, not an embedded Takeoff implementation.
 
 The sequence is A, repeat A, dry-run B, B, same-content rename, and rollback
 to retained A. Each successful push must print `published`. The read-only,
@@ -926,7 +927,8 @@ do not require those full-body reads.
 
 Before rollback, the runner fsyncs the generation-bound operation UUID to
 evidence. The CLI handles ambiguous outcomes with its bounded recovery
-policy. The runner does not retry pushes or add another retry policy.
+policy. The runner launches each mutation only once, including after ambiguous
+timeouts; it does not retry pushes or add another retry policy.
 
 You can rerun against warm CAS and provider storage without deleting content.
 Repeat A must plan no site or CDN bytes and upload no blobs or parts.
@@ -952,13 +954,25 @@ Keep failure evidence and the shared runtime intact. An ambiguous result
 doesn't prove failure. Inspect the recorded deployment or rollback ID and
 recover with the same identity before changing anything else.
 
-After an upload failure, the runner makes one final read-only inspection.
-If it can match exactly one new deployment, it diagnoses only that
-deployment's canonical keys with authenticated checksum-enabled HEAD and GET,
-plus public CDN GET. Diagnostics don't retry uploads, complete or abort
-multipart work, or activate releases. They record native checksums when
-available and hash response bodies. Missing native checksum headers alone
-don't block publication.
+After a failure, the runner attempts one final read-only inspection and records
+whether exactly one new owned deployment can be correlated. It never retries
+mutations, completes/aborts multipart work, or activates a release during
+diagnosis. Authenticated provider HEAD/GET and model-based diagnosis remain
+Dash-side deferred evidence; no successful or simulated provider diagnostic is
+substituted when that interface is unavailable.
+
+Focused native contract tests (no Dash, provider account, or Docker required):
+
+```sh
+cargo test --locked -p xtask website::attached::tests
+```
+
+These tests cover private paths, redaction, immutable history, competing
+writers, candidate/server identity correlation, exact manifests and namespaces,
+multipart/planned accounting, durable rollback intent, and nonpublishing
+preflight/failure boundaries. Full HTTP byte/MIME/privacy assertions reuse the
+shared website helpers. Actual attached execution still depends on the external
+Dash prerequisites above.
 
 For completion, admission, and reuse, Dash treats SHA-256 as the producer's
 content identity. It compares provider size, MIME, and SHA-256 metadata
