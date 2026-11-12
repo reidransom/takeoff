@@ -56,7 +56,11 @@ pub fn router(state: Arc<Boundary>, max_manifest_bytes: usize) -> Router {
         )
         .route(
             "/v1/websites/{website}/uploads/{id}/finalize",
-            post(crate::handoff::finalize),
+            post(crate::daemon_publication::finalize),
+        )
+        .route(
+            "/v1/websites/{website}/uploads/{id}/recover",
+            post(crate::daemon_publication::recover),
         )
         .route(
             "/v1/websites/{website}/uploads/{id}/assets/{asset}/single",
@@ -120,7 +124,8 @@ async fn create(
         .sessions
         .create(&website, request, authorization, id, size)
         .await?;
-    let record = session.record.read().await;
+    let mut record = session.record.write().await;
+    state.pre_upload(&headers, &session, &mut record).await?;
     Ok((StatusCode::CREATED, Json(view(&session, &record)?)))
 }
 async fn status(
@@ -133,8 +138,10 @@ async fn status(
     state
         .authorize_bound(&headers, &session, Action::Inspect)
         .await?;
-    let record = session.record.read().await;
-    Ok(Json(view(&session, &record)?))
+    let record = session.record.read().await.clone();
+    let mut response = view(&session, &record)?;
+    crate::daemon_publication::observe(&state, &record, &mut response).await;
+    Ok(Json(response))
 }
 async fn abort(
     State(state): State<Arc<Boundary>>,
@@ -177,8 +184,9 @@ async fn write(
         _ => return Err(Error::invalid()),
     };
     // Serial installation per session bounds replacement scratch to one file.
-    let record = session.record.write().await;
+    let mut record = session.record.write().await;
     session.open(&record)?;
+    state.pre_upload(&headers, &session, &mut record).await?;
     let _permit = state
         .sessions
         .uploads
@@ -199,7 +207,11 @@ async fn write(
     Ok(StatusCode::NO_CONTENT)
 }
 pub(crate) fn view(session: &Session, record: &Record) -> Result<serde_json::Value> {
-    let received = session.received(record)?;
+    let received = if matches!(record.state, UploadState::Held | UploadState::Released) {
+        record.request.files.clone()
+    } else {
+        session.received(record)?
+    };
     let missing = record
         .request
         .files
@@ -220,6 +232,7 @@ pub(crate) fn view(session: &Session, record: &Record) -> Result<serde_json::Val
         "missing_files":missing,
         "inventory":record.inventory,
         "provider":record.provider,
+        "publication":null,
         "handoff":if matches!(record.state,UploadState::Held | UploadState::Released) { Some(serde_json::json!({"namespace":record.binding.storage_policy.handoff_namespace,"upload_id":record.upload_id,"inventory_id":record.inventory_id,"state":if record.state == UploadState::Held {"held"}else{"released"}})) }else{None}}),
     )
 }

@@ -58,7 +58,9 @@ impl Binding {
         {
             return Err(Error::missing());
         }
-        if action != Action::Inspect {
+        // Recovery reconciles the original publication in Dash, which alone
+        // decides whether a newer generation conflicts or is this operation.
+        if matches!(action, Action::Upload | Action::Publish) {
             if self.expected_generation != a.expected_generation {
                 return Err(Error::conflict("generation_conflict"));
             }
@@ -76,6 +78,8 @@ pub struct Record {
     pub upload_id: String,
     pub operation_id: String,
     pub site_ready_event_id: String,
+    pub hooks: crate::daemon_hooks::Hooks,
+    pub submission_started: bool,
     pub inventory_id: String,
     pub binding: Binding,
     pub request: UploadRequest,
@@ -149,6 +153,8 @@ impl Sessions {
             upload_id: upload_id.clone(),
             operation_id: uuid(),
             site_ready_event_id: uuid(),
+            hooks: crate::daemon_hooks::Hooks::new(),
+            submission_started: false,
             inventory_id: inventory_digest(&inventory),
             binding: Binding {
                 service_id: self.service_id.clone(),

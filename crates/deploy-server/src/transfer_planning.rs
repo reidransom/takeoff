@@ -34,6 +34,7 @@ pub async fn plan(
     let sources = sources(&state, &session).await?;
     let mut record = session.record.write().await;
     session.open(&record)?;
+    state.pre_upload(&headers, &session, &mut record).await?;
     let payload = storage::subdirectory(&session.root, "payload").map_err(Error::storage)?;
     for entry in &record.request.files {
         if valid_file(&payload, &upload_sessions::file_path(entry), entry)?.is_some() {

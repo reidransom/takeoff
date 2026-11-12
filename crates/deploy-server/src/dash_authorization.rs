@@ -26,10 +26,10 @@ pub struct Configuration {
     pub dash_ca_file: Option<PathBuf>,
 }
 pub struct Dash {
-    client: Client,
-    origin: Url,
-    service_id: HeaderValue,
-    service_authorization: HeaderValue,
+    pub(crate) client: Client,
+    pub(crate) origin: Url,
+    pub(crate) service_id: HeaderValue,
+    pub(crate) service_authorization: HeaderValue,
     profile: String,
     namespace: String,
 }
@@ -249,61 +249,15 @@ impl Dash {
         &self,
         record: &crate::upload_sessions::Record,
     ) -> Result<Option<crate::handoff::Acknowledgement>> {
-        let url = self
-            .origin
-            .join(&format!(
-                "api/v2/websites/{}/takeoff/publications/{}",
-                record.binding.website, record.operation_id
-            ))
-            .map_err(|_| Error::unavailable())?;
-        let mut response = self
-            .client
-            .get(url)
-            .header("x-takeoff-service-id", self.service_id.clone())
-            .header(
-                "x-takeoff-service-authorization",
-                self.service_authorization.clone(),
-            )
-            .send()
-            .await
-            .map_err(|_| Error::unavailable())?;
-        if response.status() == StatusCode::NOT_FOUND {
-            return Ok(None);
-        }
-        if response.status() != StatusCode::OK {
-            return Err(Error::unavailable());
-        }
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|_| Error::unavailable())? {
-            if chunk.len() > 65536usize.saturating_sub(bytes.len()) {
-                return Err(Error::unavailable());
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        let value: serde_json::Value = strict_json(&bytes).map_err(|_| Error::unavailable())?;
-        if value["version"] != 1
-            || value["operation_id"] != record.operation_id
-            || value["upload_id"] != record.upload_id
-            || value["inventory_id"] != record.inventory_id
-            || value["website_id"] != record.binding.website_id
-            || value["target"] != record.binding.target
-            || value["expected_generation"] != record.binding.expected_generation
-        {
-            return Err(Error::conflict("identity_conflict"));
-        }
-        let ack: crate::handoff::Acknowledgement =
-            serde_json::from_value(value["handoff"].clone()).map_err(|_| Error::unavailable())?;
-        if ack.namespace != record.binding.storage_policy.handoff_namespace
-            || ack.upload_id != record.upload_id
-            || ack.inventory_id != record.inventory_id
-        {
-            return Err(Error::conflict("identity_conflict"));
-        }
-        match ack.state.as_str() {
-            "released" => Ok(Some(ack)),
-            "held" => Ok(None),
-            _ => Err(Error::unavailable()),
-        }
+        Ok(self.publication(record).await?.and_then(|publication| {
+            let handoff = publication.handoff;
+            (handoff.state == "released").then_some(crate::handoff::Acknowledgement {
+                namespace: handoff.namespace,
+                upload_id: handoff.upload_id,
+                inventory_id: handoff.inventory_id,
+                state: handoff.state,
+            })
+        }))
     }
 }
 fn valid_timestamp(s: &str) -> bool {
@@ -361,33 +315,27 @@ fn invalid_token() -> Error {
     )
 }
 fn denial(status: StatusCode, bytes: &[u8]) -> Error {
+    safe_denial(status, bytes).unwrap_or_else(Error::unavailable)
+}
+
+pub(crate) fn safe_denial(status: StatusCode, bytes: &[u8]) -> Option<Error> {
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Denial {
         version: u64,
         error: BoundaryError,
     }
-    let Ok(body) = strict_json::<Denial>(bytes) else {
-        return Error::unavailable();
-    };
-    let expected = match body.error.code.as_str() {
-        "invalid_token" | "invalid_service" => StatusCode::UNAUTHORIZED,
-        "deploy_forbidden" => StatusCode::FORBIDDEN,
-        "website_not_found" => StatusCode::NOT_FOUND,
-        "target_unavailable" | "generation_conflict" | "policy_changed" => StatusCode::CONFLICT,
-        "invalid_request" => StatusCode::UNPROCESSABLE_ENTITY,
-        _ => return Error::unavailable(),
-    };
-    if body.version != 1 || status != expected || body.error.stage != "authorization" {
-        return Error::unavailable();
+    let body = strict_json::<Denial>(bytes).ok()?;
+    if body.version != 1
+        || deploy_core::publication::error_http_status(&body.error.code) != Some(status.as_u16())
+        || deploy_core::publication::validate_safe_error(&body.error).is_err()
+    {
+        return None;
     }
-    // Reconstruct safe authorization errors rather than echo upstream diagnostics.
-    Error::new(
+    Some(Error {
         status,
-        &body.error.code,
-        "authorization",
-        "Dash denied authorization",
-    )
+        body: body.error,
+    })
 }
 
 #[cfg(test)]

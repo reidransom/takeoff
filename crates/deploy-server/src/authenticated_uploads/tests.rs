@@ -20,6 +20,9 @@ struct Policy {
     seen: Mutex<Vec<(HeaderMap, Value)>>,
     publication: Mutex<Option<Value>>,
     ack_reads: AtomicU64,
+    root: std::path::PathBuf,
+    hook_fault: Mutex<Option<String>>,
+    hook_seen: Mutex<Vec<Value>>,
 }
 struct Fixture {
     directory: tempfile::TempDir,
@@ -63,7 +66,7 @@ async fn authorize(
         return (*status, body.clone()).into_response();
     }
     if policy.denied.load(Ordering::SeqCst) || headers["authorization"] == "Bearer invalid" {
-        return (StatusCode::UNAUTHORIZED,Json(json!({"version":1,"error":{"code":"invalid_token","stage":"authorization","message":"not logged","details":{}}}))).into_response();
+        return (StatusCode::UNAUTHORIZED,Json(json!({"version":1,"error":{"code":"invalid_token","stage":"authorization","message":"Invalid client credential","details":{}}}))).into_response();
     }
     let user_id = if headers["authorization"] == "Bearer another-owner" {
         2
@@ -85,6 +88,58 @@ async fn publication(State(policy): State<Arc<Policy>>, headers: HeaderMap) -> R
         None => StatusCode::NOT_FOUND.into_response(),
     }
 }
+async fn hook(
+    State(policy): State<Arc<Policy>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    assert_eq!(headers["x-takeoff-service-id"], "test-daemon");
+    assert_eq!(
+        headers["x-takeoff-service-authorization"],
+        format!("Bearer {SECRET}")
+    );
+    assert_eq!(headers["authorization"], "Bearer owner-token");
+    assert!(!body.to_string().contains("owner-token"));
+    let event = body["event"].as_str().unwrap();
+    let root = policy
+        .root
+        .join("sessions")
+        .join(body["upload_id"].as_str().unwrap())
+        .join("payload");
+    if event != "files.post_upload" {
+        assert!(
+            !root.exists(),
+            "veto hooks precede actual payload allocation"
+        );
+    } else {
+        for entry in body["data"]["files"].as_array().unwrap() {
+            if entry["role"] == "asset" {
+                continue;
+            }
+            let path = root
+                .join(entry["role"].as_str().unwrap())
+                .join(entry["path"].as_str().unwrap());
+            let bytes = std::fs::read(path).unwrap();
+            assert_eq!(entry["size"], bytes.len());
+            assert_eq!(entry["sha256"], format!("{:x}", Sha256::digest(&bytes)));
+        }
+    }
+    policy.hook_seen.lock().unwrap().push(body.clone());
+    if policy.hook_fault.lock().unwrap().as_deref() == Some(event) {
+        let stage = match event {
+            "site.pre_upload" => "pre_site",
+            "files.pre_upload" => "pre_files",
+            _ => "post_files",
+        };
+        return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({"version":1,"error":{"code":"hook_rejected","stage":stage,"message":"An upload precondition was rejected","details":{"reason":"upload_rejected"}}}))).into_response();
+    }
+    Json(json!({"version":1,"event_id":body["event_id"],"decision":"allow"})).into_response()
+}
+async fn ready() -> Response {
+    // This transfer-only fixture has no publisher. A missing response must be
+    // visible as unknown, never upload-only publication success.
+    StatusCode::SERVICE_UNAVAILABLE.into_response()
+}
 impl Fixture {
     async fn new(limits: crate::plans::Limits) -> Self {
         let directory = tempfile::tempdir().unwrap();
@@ -96,11 +151,16 @@ impl Fixture {
             seen: Mutex::new(vec![]),
             publication: Mutex::new(None),
             ack_reads: AtomicU64::new(0),
+            root: directory.path().to_path_buf(),
+            hook_fault: Mutex::new(None),
+            hook_seen: Mutex::new(vec![]),
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let dash_origin = format!("http://{}", listener.local_addr().unwrap());
         let app = Router::new()
             .route("/api/v2/websites/{site}/takeoff/authorize", post(authorize))
+            .route("/api/v2/websites/{site}/takeoff/events", post(hook))
+            .route("/api/v2/websites/{site}/takeoff/site-ready", post(ready))
             .route(
                 "/api/v2/websites/{site}/takeoff/publications/{operation}",
                 axum::routing::get(publication),
@@ -683,4 +743,5 @@ async fn framework_rejections_are_safe_versioned_errors_and_v0_is_unreachable() 
     assert!(f.boundary.sessions.entries.lock().await.is_empty());
 }
 
+mod hooks_tests;
 mod transfer_tests;

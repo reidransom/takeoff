@@ -1,25 +1,19 @@
 use crate::{
     authenticated_uploads::Boundary,
     boundary_error::{Error, Result},
-    dash_authorization::Dash,
     provider_transfers::Operation,
     storage,
     upload_sessions::{self, Record, Session, Sessions, UploadState},
 };
-use axum::{
-    extract::{Path, State},
-    http::HeaderMap,
-    Json,
-};
+use axum::http::HeaderMap;
 use deploy_core::{
-    boundary::{Action, FileRole, UploadFile},
+    boundary::{FileRole, UploadFile},
     hash_reader,
 };
 use serde::{Deserialize, Serialize};
 use std::{
     fs::File,
     io::{Seek, SeekFrom, Write},
-    sync::Arc,
 };
 
 pub fn tree_path(file: &UploadFile) -> String {
@@ -56,107 +50,96 @@ fn verify(root: &File, record: &Record) -> Result<()> {
     }
     Ok(())
 }
-pub async fn finalize(
-    State(state): State<Arc<Boundary>>,
-    Path((website, id)): Path<(String, String)>,
-    headers: HeaderMap,
-) -> Result<Json<serde_json::Value>> {
-    Dash::client_header(&headers)?;
-    let session = state.sessions.get(&website, &id).await?;
-    state
-        .authorize_bound(&headers, &session, Action::Upload)
-        .await?;
-    // Completion has independent lifetime from the HTTP caller; credentials are
-    // deliberately not moved into this task or saved for publication.
-    tokio::spawn(async move {
-        let mut record = session.record.write().await;
-        if record.state == UploadState::Held {
-            let root =
-                storage::open_directory(&state.sessions.staging, &id).map_err(Error::storage)?;
-            verify(&root, &record)?;
-            return Ok(Json(crate::authenticated_uploads::view(&session, &record)?));
-        }
-        if record.state == UploadState::Finalizing {
-            match storage::open_directory(&state.sessions.staging, &id) {
-                Ok(root) => {
-                    verify(&root, &record)?;
-                    storage::handoff::seal_tree(&root).map_err(Error::storage)?;
-                    state.sessions.staging.sync_all().map_err(Error::storage)?;
-                    hold(&session, &mut record)?;
-                    return Ok(Json(crate::authenticated_uploads::view(&session, &record)?));
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(Error::storage(e)),
+pub async fn finalize(state: &Boundary, session: &Session, headers: &HeaderMap) -> Result<()> {
+    let id = &session.upload_id;
+    let mut record = session.record.write().await;
+    if matches!(record.state, UploadState::Held | UploadState::Released) {
+        return Ok(());
+    }
+    if record.state == UploadState::Finalizing {
+        match storage::open_directory(&state.sessions.staging, id) {
+            Ok(root) => {
+                verify(&root, &record)?;
+                storage::handoff::seal_tree(&root).map_err(Error::storage)?;
+                state.sessions.staging.sync_all().map_err(Error::storage)?;
+                return hold(session, &mut record);
             }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(Error::storage(e)),
         }
-        if record.state != UploadState::Finalizing {
-            session.open(&record)?;
+    } else {
+        session.open(&record)?;
+    }
+    state.pre_upload(headers, session, &mut record).await?;
+    complete_inputs(state, session, &record).await?;
+    state.post_upload(headers, session, &mut record).await?;
+    let metadata = serde_json::to_vec(&record.inventory.manifest).map_err(Error::storage)?;
+    if record.state != UploadState::Finalizing {
+        state
+            .sessions
+            .reserve_metadata(session, &mut record, metadata.len() as u64)
+            .await?;
+        let mut next = record.clone();
+        next.state = UploadState::Finalizing;
+        upload_sessions::save(&session.root, &next).map_err(Error::storage)?;
+        *record = next;
+    }
+    install(state, session, &record, &metadata)?;
+    hold(session, &mut record)
+}
+async fn complete_inputs(state: &Boundary, session: &Session, record: &Record) -> Result<()> {
+    if session.received(record)?.len() != record.request.files.len() {
+        return Err(Error::conflict("transfer_incomplete"));
+    }
+    for (i, blob) in record.inventory.cdn_blobs.iter().enumerate() {
+        if record.inventory.cdn_blobs[..i]
+            .iter()
+            .any(|b| b.key == blob.key)
+        {
+            continue;
         }
-        if session.received(&record)?.len() != record.request.files.len() {
+        if !matches!(record.provider[i], Operation::Verified)
+            || !state.provider.verify(blob).await?
+        {
             return Err(Error::conflict("transfer_incomplete"));
         }
-        for (i, blob) in record.inventory.cdn_blobs.iter().enumerate() {
-            if record.inventory.cdn_blobs[..i]
-                .iter()
-                .any(|b| b.key == blob.key)
-            {
-                continue;
-            }
-            if !matches!(record.provider[i], Operation::Verified)
-                || !state.provider.verify(blob).await?
-            {
-                return Err(Error::conflict("transfer_incomplete"));
-            }
-        }
-        let metadata = serde_json::to_vec(&record.inventory.manifest).map_err(Error::storage)?;
-        if record.state != UploadState::Finalizing {
-            state
-                .sessions
-                .reserve_metadata(&session, &mut record, metadata.len() as u64)
-                .await?;
-            let mut next = record.clone();
-            next.state = UploadState::Finalizing;
-            upload_sessions::save(&session.root, &next).map_err(Error::storage)?;
-            *record = next;
-        }
-        let work = storage::subdirectory(&session.root, "handoff-work").map_err(Error::storage)?;
-        for name in storage::directories(&work).map_err(Error::storage)? {
-            storage::handoff::remove_sealed_tree(&work, &name).map_err(Error::storage)?;
-        }
-        let mut candidate = storage::Candidate::new(&work).map_err(Error::storage)?;
-        let payload = storage::subdirectory(&session.root, "payload").map_err(Error::storage)?;
-        storage::subdirectory(&candidate.root, "public").map_err(Error::storage)?;
-        for entry in &record.request.files {
-            let mut file = storage::read(&payload, &upload_sessions::file_path(entry))
-                .map_err(Error::storage)?;
-            let mut temp = storage::Temporary::new(&candidate.root).map_err(Error::storage)?;
-            std::io::copy(&mut file, &mut temp.file).map_err(Error::storage)?;
-            temp.file.seek(SeekFrom::Start(0)).map_err(Error::storage)?;
-            if hash_reader(&mut temp.file).map_err(Error::storage)?
-                != (entry.size, entry.sha256.clone())
-            {
-                return Err(Error::conflict("integrity_failed"));
-            }
-            temp.install(&candidate.root, &tree_path(entry))
-                .map_err(Error::storage)?;
-        }
+    }
+    Ok(())
+}
+fn install(state: &Boundary, session: &Session, record: &Record, metadata: &[u8]) -> Result<()> {
+    let work = storage::subdirectory(&session.root, "handoff-work").map_err(Error::storage)?;
+    for name in storage::directories(&work).map_err(Error::storage)? {
+        storage::handoff::remove_sealed_tree(&work, &name).map_err(Error::storage)?;
+    }
+    let mut candidate = storage::Candidate::new(&work).map_err(Error::storage)?;
+    let payload = storage::subdirectory(&session.root, "payload").map_err(Error::storage)?;
+    storage::subdirectory(&candidate.root, "public").map_err(Error::storage)?;
+    for entry in &record.request.files {
+        let mut file =
+            storage::read(&payload, &upload_sessions::file_path(entry)).map_err(Error::storage)?;
         let mut temp = storage::Temporary::new(&candidate.root).map_err(Error::storage)?;
-        temp.file.write_all(&metadata).map_err(Error::storage)?;
-        temp.install(&candidate.root, "release.json")
+        std::io::copy(&mut file, &mut temp.file).map_err(Error::storage)?;
+        temp.file.seek(SeekFrom::Start(0)).map_err(Error::storage)?;
+        if hash_reader(&mut temp.file).map_err(Error::storage)?
+            != (entry.size, entry.sha256.clone())
+        {
+            return Err(Error::conflict("integrity_failed"));
+        }
+        temp.install(&candidate.root, &tree_path(entry))
             .map_err(Error::storage)?;
-        verify(&candidate.root, &record)?;
-        candidate
-            .publish_sealed(
-                &state.sessions.staging,
-                &id,
-                tokio::time::Instant::now() + std::time::Duration::from_secs(30),
-            )
-            .map_err(Error::storage)?;
-        hold(&session, &mut record)?;
-        Ok(Json(crate::authenticated_uploads::view(&session, &record)?))
-    })
-    .await
-    .map_err(Error::storage)?
+    }
+    let mut temp = storage::Temporary::new(&candidate.root).map_err(Error::storage)?;
+    temp.file.write_all(metadata).map_err(Error::storage)?;
+    temp.install(&candidate.root, "release.json")
+        .map_err(Error::storage)?;
+    verify(&candidate.root, record)?;
+    candidate
+        .publish_sealed(
+            &state.sessions.staging,
+            &session.upload_id,
+            tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+        )
+        .map_err(Error::storage)
 }
 fn hold(session: &Session, record: &mut Record) -> Result<()> {
     let mut next = record.clone();

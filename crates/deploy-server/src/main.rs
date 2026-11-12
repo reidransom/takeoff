@@ -1,7 +1,10 @@
 mod authenticated_uploads;
 mod boundary_error;
 mod collection;
+mod daemon_hooks;
+mod daemon_publication;
 mod dash_authorization;
+mod dash_callbacks;
 mod finalize;
 mod handoff;
 mod multipart;

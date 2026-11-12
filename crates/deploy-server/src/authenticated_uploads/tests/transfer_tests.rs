@@ -241,6 +241,7 @@ async fn finalizing_after_install_reconciles_same_tree_and_metadata_reservation(
     {
         let mut record = session.record.write().await;
         record.state = UploadState::Finalizing;
+        record.submission_started = false;
         upload_sessions::save(&session.root, &record).unwrap();
     }
     f.restart().await;
@@ -267,6 +268,7 @@ async fn service_acknowledgement_binds_release_and_durably_retries_failed_cleanu
             .join("record.json"),
     )
     .unwrap();
+    let reads_before = f.policy.ack_reads.load(Ordering::SeqCst);
     assert_eq!(
         f.client
             .get(f.url(&format!("/{id}")))
@@ -277,7 +279,7 @@ async fn service_acknowledgement_binds_release_and_durably_retries_failed_cleanu
             .status(),
         StatusCode::OK
     );
-    assert_eq!(f.policy.ack_reads.load(Ordering::SeqCst), 0);
+    assert_eq!(f.policy.ack_reads.load(Ordering::SeqCst), reads_before + 1);
     assert_eq!(
         before,
         std::fs::read(
@@ -291,7 +293,13 @@ async fn service_acknowledgement_binds_release_and_durably_retries_failed_cleanu
     );
     f.boundary.cleanup_once().await;
     assert!(tree.exists());
-    let mut outcome = json!({"version":1,"operation_id":held["operation_id"],"upload_id":id,"inventory_id":held["inventory_id"],"website_id":held["website_id"],"target":held["target"],"expected_generation":held["expected_generation"],"handoff":held["handoff"]});
+    let mut outcome = held["publication"].clone();
+    outcome["state"] = json!("committed");
+    outcome["result"] = json!("succeeded");
+    outcome["release_id"] = json!(1);
+    outcome["generation"] = json!(1);
+    outcome["manifest"] = held["inventory"]["manifest"].clone();
+    outcome["error"] = Value::Null;
     outcome["handoff"]["state"] = json!("released");
     outcome["website_id"] = json!(999);
     *f.policy.publication.lock().unwrap() = Some(outcome.clone());

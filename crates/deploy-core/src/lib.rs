@@ -3,6 +3,9 @@ pub mod boundary;
 mod boundary_tests;
 mod protocol;
 pub use protocol::*;
+pub mod publication;
+#[cfg(test)]
+mod publication_tests;
 pub mod transfer;
 #[cfg(test)]
 mod transfer_tests;

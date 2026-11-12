@@ -1447,10 +1447,10 @@ deployed topology.
 ### Coordinated upload/publication boundary v1
 
 The replacement protocol is specified in Dash's
-[Takeoff boundary v1](../dash/docs/takeoff-boundary.md). Dash authorization/policy
-hooks, authenticated durable sessions, provider transfer plans and sealed handoff
-retention are implemented. Publication, daemon hook enforcement and the CLI
-migration remain scheduled. Do not deploy intermediate task states.
+[Takeoff boundary v1](../dash/docs/takeoff-boundary.md). Dash publication,
+authenticated durable sessions, provider transfers, automatic daemon hook
+enforcement and publication outcome forwarding are implemented. The CLI/runtime
+cutover remains scheduled. Do not deploy intermediate task states.
 Earlier local TCP `/v0` examples describe the pre-cutover receiver and no longer
 work with the updated daemon: TCP exposes only `/v1`. Trusted `/v0` remains on
 the private Unix socket until its scheduled caller/state removal, never as an
@@ -1512,12 +1512,26 @@ The implemented daemon session API is:
 - `POST .../uploads/<upload_id>/assets/<asset>/complete`: complete only saved
   ordered parts/ETags/checksums, then prove the stored full-object digest.
   Retry ambiguous completion under the same saved operation and remote ID.
-- `POST .../uploads/<upload_id>/finalize`: verify all mixed inputs/assets, install
-  and seal the immutable unserved handoff, and durably return transfer state
-  `held`. It does not yet submit site-ready or claim publication success.
+- `POST .../uploads/<upload_id>/finalize`: verify all mixed inputs/assets, deliver
+  the post-file batch, install/seal the immutable handoff, freshly authorize
+  `publish` and automatically submit the original site-ready event. The response
+  embeds Dash's validated `publication`; held/accepted/pending is not success.
+- `POST .../uploads/<upload_id>/recover`: freshly authorize `recover`, then ask
+  Dash to reconcile the same submitted operation. No daemon recovery algorithm.
 
-Every mutation freshly authorizes `upload`; GET remains observational. Transfer
-errors use the safe boundary envelope. Provider discovery failures are errors,
+Creation durably allocates fixed site/pre-file/post-file event identities before
+callbacks. Pre-site and whole-inventory pre-file batches must allow before any
+payload spooling, local reuse or provider initiation/write. Post-file runs only
+after every declared mixed input and provider object is verified; reused entries
+are covered too. A failed hook stops writes or publication and retries retain its
+exact identity/content. Only live request headers reach callbacks.
+
+Upload mutations freshly authorize `upload`; final submission separately checks
+`publish`. GET freshly authorizes `inspect`, then service-reads the exact original
+publication without saving, cleaning or repairing anything. Recovery authorizes
+the principal and delegates original-generation reconciliation to Dash rather
+than rejecting an operation's own already-selected generation locally.
+Transfer errors use the safe boundary envelope. Provider discovery failures are errors,
 not fabricated misses or successful plans. Assets at or below 16 MiB use a single
 PUT with an empty part list; larger assets declare exactly their ordered slice
 digests (maximum 10,000 parts). Private inputs cannot use CDN storage; private
@@ -1566,8 +1580,8 @@ Held trees are never rewritten, expired or aborted. Only an exact bound Dash
 The cleanup worker uses service-only, observational publication-status reads;
 404, unknown/held, mismatched or unavailable results never authorize removal.
 Deletion failures stay charged and retry from durable `released` after restart.
-There is no client acknowledgement/deletion override. Task 06 extends these same
-records for hooks/publication rather than introducing another coordinator.
+There is no client acknowledgement/deletion override. Saved submission intent
+survives restarts without a bearer; service-only inspection reconciles release.
 
 
 Daemon-to-Dash calls use `/api/v2/websites/<slug>/takeoff`:

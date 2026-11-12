@@ -125,6 +125,7 @@ pub async fn single(
     let session = bound(&state, &headers, &website, &id).await?;
     let mut record = session.record.write().await;
     session.open(&record)?;
+    state.pre_upload(&headers, &session, &mut record).await?;
     let _permit = state
         .sessions
         .uploads
@@ -188,6 +189,7 @@ pub async fn part(
     let session = bound(&state, &headers, &website, &id).await?;
     let mut record = session.record.write().await;
     session.open(&record)?;
+    state.pre_upload(&headers, &session, &mut record).await?;
     let _permit = state
         .sessions
         .uploads
@@ -263,6 +265,7 @@ pub async fn complete(
     let session = bound(&state, &headers, &website, &id).await?;
     let mut record = session.record.write().await;
     session.open(&record)?;
+    state.pre_upload(&headers, &session, &mut record).await?;
     let i = index(&record, &digest)?;
     let blob = record.inventory.cdn_blobs[i].clone();
     if matches!(record.provider[i], Operation::Verified) {

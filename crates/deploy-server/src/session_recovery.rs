@@ -151,6 +151,13 @@ fn validate_record(id: &str, record: &mut Record) -> std::result::Result<(), &'s
         || record.operation_id == id
         || record.site_ready_event_id == id
         || record.operation_id == record.site_ready_event_id
+        || !record.hooks.valid()
+        || record.submission_started
+            && !matches!(record.state, UploadState::Held | UploadState::Released)
+        || matches!(
+            record.state,
+            UploadState::Finalizing | UploadState::Held | UploadState::Released
+        ) && !record.hooks.post_files
         || b.user_id == 0
         || b.website_id == 0
         || b.target != record.request.target
