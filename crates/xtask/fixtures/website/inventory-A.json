@@ -1,0 +1,126 @@
+{
+  "cdn_prefix": "assets/cdn/",
+  "files": {
+    "about.html": {
+      "route": "site",
+      "sha256": "a9dff46554861b7be75da68635399a2de515ad4a94a4f436622a1592ca52ee07",
+      "size": 1070
+    },
+    "assets/boundaries/site-exact-16m.bin": {
+      "route": "site",
+      "sha256": "5064de7d1553eb60bd777bba8d10b2ff390408a5c991bbf57fe01417b5e837dd",
+      "size": 16777216
+    },
+    "assets/cdn/aliases/small.bin": {
+      "route": "cdn",
+      "sha256": "ba2908b46eefd40b512c7790fa17a22f5c55b1a3755fd60e0ce259549467eff1",
+      "size": 1024
+    },
+    "assets/cdn/exact-16m.bin": {
+      "route": "cdn",
+      "sha256": "7b5dfde28009c7bab1dcf847bd903cb0acc4bf8cf0d8446c504ae138e994855e",
+      "size": 16777216
+    },
+    "assets/cdn/multipart.bin": {
+      "route": "cdn",
+      "sha256": "cd9c061b4be115570128831e40368d4860f4ae1c3b0d5c6649e7cb574e0dc167",
+      "size": 16777217
+    },
+    "assets/cdn/renamed-small.bin": {
+      "route": "cdn",
+      "sha256": "ba2908b46eefd40b512c7790fa17a22f5c55b1a3755fd60e0ce259549467eff1",
+      "size": 1024
+    },
+    "assets/cdn/small.bin": {
+      "route": "cdn",
+      "sha256": "ba2908b46eefd40b512c7790fa17a22f5c55b1a3755fd60e0ce259549467eff1",
+      "size": 1024
+    },
+    "assets/site/app.js": {
+      "route": "site",
+      "sha256": "47b6e151281d5e385e642f185e4668d712787ed39bb24a7e10aa3d1a5bb113c1",
+      "size": 134
+    },
+    "assets/site/data.json": {
+      "route": "site",
+      "sha256": "fb0e010d37f58530b3ebede1bda0daa162e515ab476c0b637856e8b0f3376c14",
+      "size": 39
+    },
+    "assets/site/duplicate-a.txt": {
+      "route": "site",
+      "sha256": "403d079bf4cc52a7ae8a685d953bbc2f0f492d14d683fa46d0d0efd20a95ae56",
+      "size": 38
+    },
+    "assets/site/duplicate-b.txt": {
+      "route": "site",
+      "sha256": "403d079bf4cc52a7ae8a685d953bbc2f0f492d14d683fa46d0d0efd20a95ae56",
+      "size": 38
+    },
+    "assets/site/empty.txt": {
+      "route": "site",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "size": 0
+    },
+    "assets/site/logo.svg": {
+      "route": "site",
+      "sha256": "2d7d178d9d4f47292700dcdd42c3a23fea34c4472c6c084232462aab7207ef33",
+      "size": 271
+    },
+    "assets/site/names/MixedCase.txt": {
+      "route": "site",
+      "sha256": "83bc13102027bcffe6f079e3c3e19b44dfd914c68798ef60c7a6e9670fc657ed",
+      "size": 19
+    },
+    "assets/site/names/caf\u00e9 100%.txt": {
+      "route": "site",
+      "sha256": "8de7fb870e5582dd4540c66cd0ee23a0e085d354d9f24c055881e7bdbb0f3ab1",
+      "size": 45
+    },
+    "assets/site/style.css": {
+      "route": "site",
+      "sha256": "b8040fdacb4d771b2fe363e248e3dc6b8f4b611565db389e0fc9e96794621018",
+      "size": 491
+    },
+    "docs/details.html": {
+      "route": "site",
+      "sha256": "edcaf96531eabe128412bc09f0ab747096853ab92098241e819becc9a581173d",
+      "size": 1124
+    },
+    "docs/index.html": {
+      "route": "site",
+      "sha256": "1116f1b32678a4ac657094b7de7c6ab562cefeacc3c8282f3f9baa9c94834528",
+      "size": 1008
+    },
+    "downloads.html": {
+      "route": "site",
+      "sha256": "ee1d898328ddf6f48d6a92af04d96b3db1e18793c7731bb6eb652425348fecee",
+      "size": 2806
+    },
+    "favicon.svg": {
+      "route": "site",
+      "sha256": "9843e29d7d821ed7a5e9b85a2bda51ac62aeb151bc8f0dcc98ba663e5502a666",
+      "size": 166
+    },
+    "index.html": {
+      "route": "site",
+      "sha256": "dffcb50c76b69f6ca1c020630e498b6739517ed5d10c4a696e9336e3b2990c02",
+      "size": 1154
+    },
+    "obsolete.html": {
+      "route": "site",
+      "sha256": "f3e626cb9084e2a0355ec90fbdf001f07a73c8a753b99625ff8586092c32e1f4",
+      "size": 855
+    },
+    "release.json": {
+      "route": "site",
+      "sha256": "c503cb5c253bdae6db5ae9cbc1e4a8bd232ea631431784f9585a1cb29bf835df",
+      "size": 60
+    },
+    "robots.txt": {
+      "route": "site",
+      "sha256": "331ea9090db0c9f6f597bd9840fd5b171830f6e0b3ba1cb24dfa91f0c95aedc1",
+      "size": 26
+    }
+  },
+  "revision": "A"
+}

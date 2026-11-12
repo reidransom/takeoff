@@ -582,17 +582,21 @@ not a local compatibility mode.
 ### Deterministic website fixture
 
 `takeoff-test/` is a deployable test website with no framework dependencies.
-The small revision-A pages and assets are committed. Generate the binary
-downloads before deploying, and keep the generator and expected inventories
-outside the public tree. You need Python 3.11+ and its standard library:
+The small revision-A pages and assets are committed. Native fixture tooling
+needs Rust, not Python or Dash. Keep generated downloads, inventories, and
+evidence in disposable `.scratch/` paths when checking the tooling:
 
 ```sh
-python3 tools/website_fixture/generate.py --revision A \
+cargo build --locked --workspace
+cargo test --locked -p xtask website::
+cargo run --locked -p xtask -- website-generate --revision A \
+  --destination .scratch/takeoff-test/local-source \
   --inventory .scratch/takeoff-test/inventories/A.json
-cargo build --workspace
-python3 -m unittest discover -s tools/website_fixture -p 'test_*.py' -v
-python3 tools/website_fixture/smoke.py \
+cargo run --locked -p xtask -- website-smoke \
+  --source .scratch/takeoff-test/local-source \
   --evidence .scratch/takeoff-test/staging-evidence.json
+cargo run --locked -p xtask -- website-preflight \
+  --evidence .scratch/takeoff-test/preflight-evidence.json
 ```
 
 The smoke test starts Rust on loopback with temporary transfer and CDN roots,
@@ -606,7 +610,16 @@ The test removes its processes and storage but keeps evidence at the path
 you supply. This checks staging, not Dash publication. It doesn't open a
 browser or check appearance.
 
-The recorded revision-A run had 24 source files totaling 50,344,065 bytes.
+Generation defaults to revision `A` and the repository's `takeoff-test/`
+destination; `--inventory` is required and must stay outside the public tree.
+Smoke defaults to that source plus the actual `target/debug/takeoff` and
+`target/debug/takeoffd`; override them with `--source`, `--client`, and
+`--server`. Preflight accepts `--client`. Both scenarios require `--evidence`
+outside the public fixture. Build the real binaries first: deterministic
+workspace tests do not launch either scenario or assume prebuilt executables.
+Neither command needs Docker, Dash, provider credentials, or public network.
+
+The historical Python revision-A run had 24 source files totaling 50,344,065 bytes.
 Its 19 site paths totaled 16,786,560 bytes and used 18 unique blobs, uploading
 16,786,522 bytes. Five CDN source paths resolved to four keys, with three
 single PUTs and one multipart object split into 16,777,216 bytes and 1 byte.
@@ -619,7 +632,7 @@ percent-encoded UTF-8 name, and the size-limit file.
 To try staging by hand, start the local transfer service above with new roots:
 
 ```sh
-./target/debug/takeoff push ./takeoff-test \
+./target/debug/takeoff push .scratch/takeoff-test/local-source \
   --url http://127.0.0.1:8788/v0 --site takeoff-fixture \
   --cdn-prefix assets/cdn/
 # Repeat exactly to reuse content; expect staged and zero blobs/parts uploaded.
@@ -638,12 +651,15 @@ stay site-local and work without JavaScript.
 Prepare revisions before scanning or uploading, not during:
 
 ```sh
-python3 tools/website_fixture/generate.py --revision B \
+cargo run --locked -p xtask -- website-generate --revision B \
+  --destination .scratch/takeoff-test/local-source \
   --inventory .scratch/takeoff-test/inventories/B.json
-python3 tools/website_fixture/generate.py --revision rename \
+cargo run --locked -p xtask -- website-generate --revision rename \
+  --destination .scratch/takeoff-test/local-source \
   --inventory .scratch/takeoff-test/inventories/rename.json
-# Restore the ready-to-deploy initial source:
-python3 tools/website_fixture/generate.py --revision A \
+# Restore the disposable initial source:
+cargo run --locked -p xtask -- website-generate --revision A \
+  --destination .scratch/takeoff-test/local-source \
   --inventory .scratch/takeoff-test/inventories/A.json
 ```
 
@@ -739,7 +755,7 @@ Run invalid-source tests on disposable full copies. Don't damage the ready
 fixture to test rejection:
 
 ```sh
-python3 tools/website_fixture/test_preflight.py \
+cargo run --locked -p xtask -- website-preflight \
   --evidence .scratch/takeoff-test/preflight-evidence.json
 cargo test -p deploy-client
 python3 tools/website_fixture/publication.py --dash-root ../dash \
@@ -757,7 +773,7 @@ backslash filename.
 Every call must exit nonzero before connecting or sending a request. That
 includes the 16,777,217-byte file with CDN disabled. FIFOs must not hang.
 Afterward the test compares the pristine template and removes the copies.
-The unittest command above includes the same cases.
+These real-binary cases are explicit commands, not default workspace tests.
 
 `--negative-regressions` runs existing Dash tests without changing Dash.
 They cover owner, foreign, and absent tokens; disabled targets; finalized
@@ -813,7 +829,8 @@ only the new roots you created for it. Never remove an existing transfer or
 CDN store. Restore revision A after trying revisions:
 
 ```sh
-python3 tools/website_fixture/generate.py --revision A \
+cargo run --locked -p xtask -- website-generate --revision A \
+  --destination .scratch/takeoff-test/local-source \
   --inventory .scratch/takeoff-test/inventories/A.json
 ```
 
@@ -822,7 +839,7 @@ this guide. The six generated `.bin` paths are ignored. Keep plans,
 inventories, config, tokens, and evidence local and outside the public tree.
 All source files deploy, including hidden files. There is no ignore file.
 
-The recorded final local checks passed six fixture tests, 40 client tests
+The historical Python final local checks passed six fixture tests, 40 client tests
 with 36 library and four CLI configuration cases, the private staging and
 HTTP smoke test, one website lifecycle test, 65 publication regressions,
 and 16 negative regressions. The scoped Ruff check passed too.

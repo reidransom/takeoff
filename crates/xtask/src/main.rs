@@ -1,6 +1,7 @@
 mod docker_smoke;
 mod package_binaries;
 mod publish_release;
+mod website;
 
 use clap::{Parser, Subcommand};
 type Result<T, E = Box<dyn std::error::Error>> = std::result::Result<T, E>;
@@ -47,6 +48,33 @@ enum Command {
         #[arg(long)]
         assets_dir: std::path::PathBuf,
     },
+    /// Generate an exact, ownership-checked public website fixture.
+    WebsiteGenerate {
+        #[arg(long, default_value = "A", value_parser = ["A", "B", "rename"])]
+        revision: String,
+        #[arg(long, default_value_os_t = website::repo().join("takeoff-test"))]
+        destination: std::path::PathBuf,
+        #[arg(long)]
+        inventory: std::path::PathBuf,
+    },
+    /// Exercise real client/daemon staging and source-preview HTTP on loopback.
+    WebsiteSmoke {
+        #[arg(long, default_value_os_t = website::repo().join("takeoff-test"))]
+        source: std::path::PathBuf,
+        #[arg(long, default_value_os_t = website::repo().join("target/debug/takeoff"))]
+        client: std::path::PathBuf,
+        #[arg(long, default_value_os_t = website::repo().join("target/debug/takeoffd"))]
+        server: std::path::PathBuf,
+        #[arg(long)]
+        evidence: std::path::PathBuf,
+    },
+    /// Reject fourteen invalid sources with the real client and zero connections.
+    WebsitePreflight {
+        #[arg(long, default_value_os_t = website::repo().join("target/debug/takeoff"))]
+        client: std::path::PathBuf,
+        #[arg(long)]
+        evidence: std::path::PathBuf,
+    },
     #[command(hide = true)]
     DockerProbe { mode: String },
 }
@@ -71,6 +99,20 @@ fn main() {
             commit,
             assets_dir,
         } => publish_release::run(&api_url, &repository, &tag, &commit, &assets_dir),
+        Command::WebsiteGenerate {
+            revision,
+            destination,
+            inventory,
+        } => website::generate_command(&destination, &revision, &inventory),
+        Command::WebsiteSmoke {
+            source,
+            client,
+            server,
+            evidence,
+        } => website::local::smoke(&source, &evidence, &client, &server),
+        Command::WebsitePreflight { client, evidence } => {
+            website::local::preflight(&client, &evidence)
+        }
         Command::DockerProbe { mode } => docker_smoke::probe(&mode),
     };
     if let Err(error) = result {
