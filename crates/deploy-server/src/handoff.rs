@@ -202,6 +202,11 @@ impl Sessions {
         *record = next;
         storage::handoff::remove_sealed_tree(&self.staging, &record.upload_id)
             .map_err(Error::storage)?;
+        // Keep only the bounded, still-charged verified payload until the original
+        // deadline, so acknowledged uploads remain useful to ordinary warm sync.
+        if record.expires_at > upload_sessions::now() {
+            return Ok(());
+        }
         storage::remove_tree(&session.root, "payload").map_err(Error::storage)?;
         storage::remove_tree(&session.root, "handoff-work").map_err(Error::storage)?;
         let mut next = record.clone();

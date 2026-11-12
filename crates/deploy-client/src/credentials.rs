@@ -75,15 +75,14 @@ pub fn default_url() -> Result<String, &'static str> {
     Ok(root.strip_suffix("/api/v2").unwrap_or(root).to_owned())
 }
 
-pub(crate) fn token(url: &str) -> Result<Option<String>, &'static str> {
-    if reqwest::Url::parse(url).is_ok_and(|url| url.path().trim_end_matches('/').ends_with("/v0")) {
-        return Ok(None);
-    }
-    match std::env::var("DASH_API_TOKEN") {
-        Ok(token) => Ok(Some(token)),
-        Err(std::env::VarError::NotPresent) => Ok(load()?.api_key),
-        Err(_) => Err("DASH_API_TOKEN must be valid Unicode"),
-    }
+pub(crate) fn token() -> Result<String, &'static str> {
+    let token = match std::env::var("DASH_API_TOKEN") {
+        Ok(token) => Some(token),
+        Err(std::env::VarError::NotPresent) => load()?.api_key,
+        Err(_) => return Err("DASH_API_TOKEN must be valid Unicode"),
+    };
+    token.filter(|t| !t.is_empty() && t.len() <= 8192 && t.bytes().all(|b| b.is_ascii_graphic()))
+        .ok_or("Dash API key required: set api_key in ~/.config/dash/credentials.toml or DASH_API_TOKEN")
 }
 
 #[cfg(test)]

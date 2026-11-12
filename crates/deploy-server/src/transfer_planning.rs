@@ -4,7 +4,7 @@ use crate::{
     dash_authorization::Dash,
     provider_transfers::{checkpoint, Operation},
     storage,
-    upload_sessions::{self, Session, UploadState},
+    upload_sessions::{self, Binding, UploadState},
 };
 use axum::{
     extract::{Path, State},
@@ -31,7 +31,8 @@ pub async fn plan(
     state
         .authorize_bound(&headers, &session, Action::Upload)
         .await?;
-    let sources = sources(&state, &session).await?;
+    let wanted = session.record.read().await.request.files.clone();
+    let sources = sources(&state, &session.binding, &wanted, &session.upload_id).await?;
     let mut record = session.record.write().await;
     session.open(&record)?;
     state.pre_upload(&headers, &session, &mut record).await?;
@@ -109,23 +110,27 @@ fn valid_file(root: &File, path: &str, entry: &UploadFile) -> Result<Option<File
         Err(e) => Err(Error::storage(e)),
     }
 }
-async fn sources(state: &Boundary, session: &Session) -> Result<Vec<(UploadFile, File)>> {
-    let wanted = session.record.read().await.request.files.clone();
+pub(crate) async fn sources(
+    state: &Boundary,
+    binding: &Binding,
+    wanted: &[UploadFile],
+    exclude: &str,
+) -> Result<Vec<(UploadFile, File)>> {
     let sessions = state
         .sessions
         .entries
         .lock()
         .await
         .values()
-        .filter(|s| s.upload_id != session.upload_id)
+        .filter(|s| s.upload_id != exclude)
         .cloned()
         .collect::<Vec<_>>();
     let mut sources = Vec::new();
     for other in sessions {
-        if other.binding.user_id != session.binding.user_id
-            || other.binding.website_id != session.binding.website_id
-            || other.binding.target != session.binding.target
-            || other.binding.storage_policy != session.binding.storage_policy
+        if other.binding.user_id != binding.user_id
+            || other.binding.website_id != binding.website_id
+            || other.binding.target != binding.target
+            || other.binding.storage_policy != binding.storage_policy
         {
             continue;
         }
@@ -134,7 +139,9 @@ async fn sources(state: &Boundary, session: &Session) -> Result<Vec<(UploadFile,
             UploadState::Held => {
                 storage::open_directory(&state.sessions.staging, &record.upload_id)
             }
-            UploadState::Uploading if record.expires_at > upload_sessions::now() => {
+            UploadState::Uploading | UploadState::Released
+                if record.expires_at > upload_sessions::now() =>
+            {
                 storage::open_directory(&other.root, "payload")
             }
             _ => continue,

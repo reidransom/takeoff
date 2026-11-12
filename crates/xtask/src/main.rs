@@ -57,17 +57,6 @@ enum Command {
         #[arg(long)]
         inventory: std::path::PathBuf,
     },
-    /// Exercise real client/daemon staging and source-preview HTTP on loopback.
-    WebsiteSmoke {
-        #[arg(long, default_value_os_t = website::repo().join("takeoff-test"))]
-        source: std::path::PathBuf,
-        #[arg(long, default_value_os_t = website::repo().join("target/debug/takeoff"))]
-        client: std::path::PathBuf,
-        #[arg(long, default_value_os_t = website::repo().join("target/debug/takeoffd"))]
-        server: std::path::PathBuf,
-        #[arg(long)]
-        evidence: std::path::PathBuf,
-    },
     /// Reject fourteen invalid sources with the real client and zero connections.
     WebsitePreflight {
         #[arg(long, default_value_os_t = website::repo().join("target/debug/takeoff"))]
@@ -121,12 +110,6 @@ fn main() {
             destination,
             inventory,
         } => website::generate_command(&destination, &revision, &inventory),
-        Command::WebsiteSmoke {
-            source,
-            client,
-            server,
-            evidence,
-        } => website::local::smoke(&source, &evidence, &client, &server),
         Command::WebsitePreflight { client, evidence } => {
             website::local::preflight(&client, &evidence)
         }

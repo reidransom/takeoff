@@ -14,6 +14,7 @@ mod provider_transfers;
 mod session_cleanup;
 mod session_recovery;
 mod storage;
+mod transfer_inspection;
 mod transfer_planning;
 mod upload_sessions;
 mod uploads;

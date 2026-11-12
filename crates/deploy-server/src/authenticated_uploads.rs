@@ -41,6 +41,10 @@ impl Boundary {
 }
 pub fn router(state: Arc<Boundary>, max_manifest_bytes: usize) -> Router {
     Router::new()
+        .route(
+            "/v1/websites/{website}/plan",
+            post(crate::transfer_inspection::inspect),
+        )
         .route("/v1/websites/{website}/uploads", post(create))
         .route(
             "/v1/websites/{website}/uploads/{id}",

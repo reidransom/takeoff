@@ -169,6 +169,22 @@ async fn exact_cold_warm_partial_rename_delete_trees_and_held_restart() {
         .await
         .unwrap();
     assert!(!root.exists());
+    assert!(session.record.read().await.reserved_bytes > 0);
+    assert!(f
+        .directory
+        .path()
+        .join(format!("sessions/{id}/payload"))
+        .is_dir());
+    {
+        let mut record = session.record.write().await;
+        record.expires_at = 0;
+        upload_sessions::save(&session.root, &record).unwrap();
+    }
+    f.boundary
+        .sessions
+        .acknowledge(&session, &ack)
+        .await
+        .unwrap();
     assert_eq!(session.record.read().await.reserved_bytes, 0);
     assert!(third_root.exists());
 }
@@ -323,16 +339,13 @@ async fn service_acknowledgement_binds_release_and_durably_retries_failed_cleanu
     *f.policy.publication.lock().unwrap() = None;
     f.boundary.cleanup_once().await;
     assert!(!tree.exists());
-    assert_eq!(
-        f.boundary
-            .sessions
-            .get("example", id)
-            .await
-            .unwrap()
-            .record
-            .read()
-            .await
-            .reserved_bytes,
-        0
-    );
+    let session = f.boundary.sessions.get("example", id).await.unwrap();
+    assert!(session.record.read().await.reserved_bytes > 0);
+    {
+        let mut record = session.record.write().await;
+        record.expires_at = 0;
+        upload_sessions::save(&session.root, &record).unwrap();
+    }
+    f.boundary.cleanup_once().await;
+    assert_eq!(session.record.read().await.reserved_bytes, 0);
 }

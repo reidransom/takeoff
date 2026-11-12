@@ -410,214 +410,124 @@ archive contents, tags, or release redirects are rejected. The Docker
 workspace-test target includes these tests.
 
 
-## Push a directory to Dash
+## Publish through takeoffd
 
-Put Dash credentials in `~/.config/dash/credentials.toml`. From the project
-directory, with built files in `./_site` and an API key for the existing
-website, preview the changes or publish:
+The real client sends its Dash token and all upload bytes to authenticated
+takeoffd, not Flask. Dash authorizes, parses the mixed input and publishes.
+Only Dash's validated `committed`/`succeeded` outcome prints `published` and
+permits exit zero. Pending, failed and unknown outcomes are not upload success.
 
 ```sh
 cd my-site
-takeoff --dry-run
-takeoff
+takeoff --url "$TAKEOFF_ORIGIN" --dry-run
+takeoff --url "$TAKEOFF_ORIGIN"
 ```
 
-Takeoff uses the working directory's name as the website, `live` as the
-target, and `./_site` as the source. It uses the directory name as-is, without
-searching Git or parent directories. Pass `--site` if the name isn't a valid
-site slug. The website and target must already exist.
+Defaults are `./_site`, the current directory's exact basename as the website,
+target `live`, CDN prefix `assets/`, and four transfer workers. The website and
+target must already exist. There is no ancestor or Git-directory discovery.
+Use `--site` for an invalid directory-name slug, `--no-cdn` for site-local
+assets, or repeated literal `--cdn-prefix` options to replace the prefix list.
+`_emails/` always stays private, even when a CDN prefix would otherwise match.
 
-Files under `assets/` go to the CDN by default. Use `--no-cdn` if your pages
-expect those files at their original site paths.
+### Credentials and destinations
 
-### Dash credentials
-
-Use the same private credential file as Dash:
+Use the same private `~/.config/dash/credentials.toml` as Dash:
 
 ```toml
 api_endpoint = "https://r2ware.dev/api/v2"
 api_key = "your-api-key"
 ```
 
-Older credential files with unquoted `api_endpoint = https://…` and
-`api_key = …` values still work. Restrict access to the file with mode `600`.
-Keep it out of the project and built output.
+Unquoted Dash credential values remain supported. Keep this file mode `600`
+and outside the project/output. `DASH_API_TOKEN` overrides `api_key`; an empty
+or invalid override fails rather than falling back. Every daemon request needs
+the current token, including status and bytes. No URL suffix bypasses auth.
+`/v0` and direct-Flask upload protocols are unsupported.
 
-Takeoff chooses the endpoint in this order: `--url`, `tool.takeoff.url`,
-credential `api_endpoint`, then `https://r2ware.dev`. You can supply either
-the Dash root URL or its `/api/v2` endpoint. Takeoff appends the website sync
-route without duplicating `/api/v2`.
+Endpoint precedence remains `--url`, `[tool.takeoff].url`, credential
+`api_endpoint` (normalized to its origin), then `https://r2ware.dev`.
+Push and dry-run require the **takeoffd origin**, without a path. The default
+public origin must route `/v1` to the daemon; use `--url` for a separate
+listener. Direct Dash inspection, retained releases and rollback instead use
+the Dash origin. These may be the same public origin after runtime cutover.
+Do not deploy intermediate task states.
 
-For authentication, `DASH_API_TOKEN` takes precedence over credential
-`api_key`. Use the environment variable in CI or containers. Push, dry-run,
-releases, status, commit, and rollback all read credentials the same way.
-Private `/v0` staging URLs neither read nor send Dash credentials.
+HTTPS verification stays enabled. Plain HTTP is permitted only for localhost
+or literal loopback fixtures. Credentials in URLs, queries/fragments, redirects
+and inherited proxies are rejected/disabled. The CLI never sends requests to
+provider URLs returned in an inventory: public/private files, single objects
+and multipart slices all use authenticated daemon routes. Only takeoffd has
+provider credentials and contacts provider storage.
 
-You don't need a credential file if overrides supply the required settings.
-Malformed or unreadable credentials fail without printing their contents.
-Setting both a command-line or project URL and `DASH_API_TOKEN` skips the
-credential file entirely.
+An explicit CLI/project URL and `DASH_API_TOKEN` bypass credential-file lookup.
+Malformed/unreadable configuration errors do not print private values.
 
-To override project settings:
+### Project configuration and dry-run
 
-```sh
-takeoff --directory ./site --site existing-site --target preview --no-cdn
-```
-
-To use another Dash instance, set `tool.takeoff.url` or pass `--url`. Dash URLs
-must use HTTPS to encrypt bearer credentials. Plain HTTP is allowed only for
-`localhost` or literal loopback IP addresses in local checks. Configured HTTPS
-development origins are used as-is.
-
-A successful push with one new site file prints:
-
-```text
-published 1 site files (1 blobs uploaded), 0 cdn assets (0 multipart chunks)
-```
-
-Push the same directory again. If the content is already stored, nothing uploads:
-
-```text
-published 1 site files (0 blobs uploaded), 0 cdn assets (0 multipart chunks)
-```
-
-Every push gets a new upload ID and scans and hashes the source again.
-Zero uploads does not mean zero local work or zero HTTP requests.
-
-### Project configuration and read-only planning
-
-You don't need configuration. To save overrides, put `project.toml` in the
-directory where you run Takeoff:
+Only `./project.toml` is read:
 
 ```toml
 [tool.takeoff]
 site = "existing-site"
 directory = "./dist"
+target = "live"
 cdn_prefixes = ["assets/rev/", "media/"]
 ```
 
-Command-line options take precedence over `[tool.takeoff]` in `project.toml`,
-then defaults. The URL default first checks Dash credentials:
-
-| Setting | Default | CLI override |
-| --- | --- | --- |
-| `url` | Credential `api_endpoint`, then `https://r2ware.dev` | `--url` |
-| `site` | Current working-directory basename, used verbatim | `--site` |
-| `target` | `live` | `--target` |
-| `directory` | `./_site` | `--directory` or positional `DIRECTORY` |
-| `cdn_prefixes` | `["assets/"]` | Repeated `--cdn-prefix`, or `--no-cdn` |
-
-Takeoff reads only `./project.toml`. It doesn't search parent directories or
-the output directory. Relative directory paths, whether configured or passed
-on the command line, resolve against the working directory. Don't supply both
-`--directory` and positional `DIRECTORY`. Inspection and recovery commands
-use the same URL, site, and target settings.
-
-Repeated `--cdn-prefix` options form a new list, replacing configured or
-default prefixes. `--no-cdn` empties the list and conflicts with `--cdn-prefix`.
-Setting `cdn_prefixes = []` also disables CDN routing; omitting it keeps
-`["assets/"]`. You can set `url` and `target` in `[tool.takeoff]` too.
-Concurrency is command-line only, defaulting to 4.
-
-Unrelated top-level keys and other `[tool.*]` sections are allowed. Missing
-`project.toml`, `tool`, or `tool.takeoff` uses defaults. Within
-`[tool.takeoff]`, Takeoff accepts only supported fields. Unknown fields,
-wrong table types, malformed TOML, and invalid settings fail before any
-network requests. Errors don't print configuration contents.
-
-Keep API keys in `~/.config/dash/credentials.toml` or `DASH_API_TOKEN`, not
-`project.toml`. Keep configuration outside the output directory. Files there
-are ordinary input and will become public.
+CLI overrides project settings, then defaults. Relative source paths resolve
+against the working directory; positional `DIRECTORY` and `--directory`
+conflict. Unknown Takeoff settings or malformed tables fail before network
+work. Other top-level keys and `[tool.*]` sections are allowed. Missing config
+uses defaults. API tokens belong only in credentials/environment, never project
+configuration or output. `cdn_prefixes = []` disables CDN routing.
 
 ```sh
-takeoff
-takeoff --dry-run
-takeoff --directory ./other-output --target preview --dry-run
-takeoff push ./other-output --target preview --dry-run
+takeoff push ./dist --url "$TAKEOFF_ORIGIN" --target preview --dry-run
 ```
 
-Bare `takeoff` and root deployment options run a push. `takeoff push` does
-the same thing. Other subcommands are `releases`, `status`, `commit`, and
-`rollback`. Put subcommand options after the subcommand name. Mixing them
-with root deployment options fails.
+Dry-run scans/hashes the same public/private/asset sources, then calls the
+daemon's authenticated, read-only `POST /v1/websites/<site>/plan`. Version-one
+JSON contains `added`, `changed`, `removed` and unique `missing_bytes`.
+Dash supplies its observational selected manifest; the daemon verifies reusable
+local bytes and exact provider objects without creating sessions, reservations,
+hook receipts, capabilities, multipart uploads or publication. Discovery errors
+fail rather than inventing missing/reused work. Historical/manual releases
+without daemon source associations compare their public manifest only.
 
-`--dry-run` and `push --dry-run` scan, hash, classify, and validate files just
-like a push, then call Dash's authenticated, read-only `POST /plan`. The JSON
-output lists `added`, `changed`, and `removed` source-relative paths against
-the selected release. `missing_bytes` counts unique missing site blobs and
-CDN objects, not the sum of all changed path sizes.
+A push allocates new upload/operation IDs, plans actual missing work, transfers,
+then waits for publication. Repeat sync reuses verified daemon payload until
+its original TTL and verified provider objects without forcing byte writes.
+The cache stays fully quota-charged and scoped to principal/site/target/policy;
+expiry/abort frees it only after safe cleanup. Zero uploads still involves
+hashing, authentication and HTTP verification.
 
-The comparison includes CDN source paths for releases published through HTTP
-sync. Older manual releases have no CDN source-path inventory. A dry run
-creates no deployment, private plan, upload capability, or multipart upload,
-and changes no publication. A later push makes a fresh plan. Dry runs reject
-`/v0` URLs without calling their mutating `/plan`.
-
-### Local transfer service
-
-A URL ending in `/v0` selects the private local transfer API instead of Dash.
-Build the Linux binaries. In another terminal, start the loopback service
-with new, separate transfer and CDN directories:
-
-```sh
-cargo build --workspace
-./target/debug/takeoffd --listen 127.0.0.1:8788 \
-  --root .scratch/local-transfer --cdn-root .scratch/local-cdn
-```
-
-From the Takeoff checkout, push an existing source directory. Local pushes
-don't need `DASH_API_TOKEN` and won't send it, even if you've set it:
-
-```sh
-./target/debug/takeoff push ./site \
-  --url http://127.0.0.1:8788/v0 \
-  --site my-site --no-cdn
-```
-
-A successful local push prints `staged`, not `published`. It creates a
-complete candidate under the service's transfer root but does not activate a
-website. Keep `/v0` in the URL. Without it, the client selects Dash's protocol,
-not a local compatibility mode.
+See [Inspect and recover publication](#inspect-and-recover-publication) for
+same-ID observation/recovery. The obsolete `commit --deployment` command and
+unauthenticated staging-only CLI contract are removed.
 
 ### Deterministic website fixture
 
-`takeoff-test/` is a deployable test website with no framework dependencies.
-The small revision-A pages and assets are committed. Native fixture tooling
-needs Rust, not Python or Dash. Keep generated downloads, inventories, and
-evidence in disposable `.scratch/` paths when checking the tooling:
+Generate fixtures and run the real CLI's network-free negative preflight:
 
 ```sh
-cargo build --locked --workspace
+cargo build --locked -p deploy-client -p xtask
 cargo test --locked -p xtask website::
 cargo run --locked -p xtask -- website-generate --revision A \
   --destination .scratch/takeoff-test/local-source \
   --inventory .scratch/takeoff-test/inventories/A.json
-cargo run --locked -p xtask -- website-smoke \
-  --source .scratch/takeoff-test/local-source \
-  --evidence .scratch/takeoff-test/staging-evidence.json
 cargo run --locked -p xtask -- website-preflight \
   --evidence .scratch/takeoff-test/preflight-evidence.json
 ```
 
-The smoke test starts Rust on loopback with temporary transfer and CDN roots,
-runs the client twice, and checks the envelopes and canonical CDN URLs. It
-fetches pages and downloads over local HTTP, checking full lengths and SHA-256
-digests, separate internal and public `release.json` files, alias keys, and
-two multipart parts. The repeat must plan no uploads and leave CAS and CDN
-inodes and modification times unchanged.
+`--client` selects a source-built executable; evidence stays outside the public
+fixture. Fourteen cases reject invalid sources against authenticated daemon
+origins and unsupported `/v0` URLs with zero connections. The old staging-only
+`website-smoke` command is removed. End-to-end acceptance uses Dash's owning
+`testdb/test_takeoff_client_publication.py`, real takeoff/takeoffd, TestConfig
+Dash, owned PostgreSQL, Caddy and a loopback provider fixture. It does not
+implement SigV4 or prove cloud permissions/signing compatibility.
 
-The test removes its processes and storage but keeps evidence at the path
-you supply. This checks staging, not Dash publication. It doesn't open a
-browser or check appearance.
-
-Generation defaults to revision `A` and the repository's `takeoff-test/`
-destination; `--inventory` is required and must stay outside the public tree.
-Smoke defaults to that source plus the actual `target/debug/takeoff` and
-`target/debug/takeoffd`; override them with `--source`, `--client`, and
-`--server`. Preflight accepts `--client`. Both scenarios require `--evidence`
-outside the public fixture. Build the real binaries first: deterministic
-workspace tests do not launch either scenario or assume prebuilt executables.
-Neither command needs Docker, Dash, provider credentials, or public network.
 
 The historical Python revision-A run had 24 source files totaling 50,344,065 bytes.
 Its 19 site paths totaled 16,786,560 bytes and used 18 unique blobs, uploading
@@ -629,14 +539,6 @@ uploads. Stored inodes and modification times stayed unchanged. All 19 HTTP
 paths and `/` returned the expected bytes, including nested pages, the
 percent-encoded UTF-8 name, and the size-limit file.
 
-To try staging by hand, start the local transfer service above with new roots:
-
-```sh
-./target/debug/takeoff push .scratch/takeoff-test/local-source \
-  --url http://127.0.0.1:8788/v0 --site takeoff-fixture \
-  --cdn-prefix assets/cdn/
-# Repeat exactly to reuse content; expect staged and zero blobs/parts uploaded.
-```
 
 Use only `assets/cdn/` as the fixture's CDN prefix. It replaces `assets/`,
 keeping styles and ordinary downloads on the site. The site size-limit
@@ -745,8 +647,8 @@ cargo run --locked -p xtask -- website-preflight \
 cargo test -p deploy-client
 ```
 
-For each invalid-source case, the test runs the CLI once through Dash and
-once through private `/v0` routing, watching for loopback connections. Cases
+For each invalid source, preflight runs the CLI against a daemon origin and
+an unsupported `/v0` URL, watching for any loopback connection. Cases
 include disabled CDN with `--no-cdn` and no fixture prefix, a symlink root,
 a nondirectory root, file and directory symlinks, a FIFO, and a literal Unix
 backslash filename.
@@ -797,8 +699,7 @@ test origin.
 
 For manual work in an authorized Dash environment, use its URL, site, and
 token with this guide's configuration and inspection commands. Keep config
-and tokens outside `takeoff-test/`. A local `/v0` service cannot publish,
-run a Dash dry-run, inspect releases, or roll back.
+and tokens outside `takeoff-test/`. The CLI never accepts a `/v0` endpoint.
 
 Local smoke and invalid-source checks remove their owned processes and storage.
 Their evidence and inventories remain at the supplied paths, outside the public tree.
@@ -984,12 +885,11 @@ is in `.scratch/attached-dev/evidence-metadata-native-{02,03}.json`.
 The cloud-free lifecycle, 65 regressions, and 30 negative cases also passed,
 with no normal whole-object verification GETs.
 
-For recovery, first inspect the fixture using its descriptor, then run
-`takeoff status --deployment <recorded-id>` with that site's origin, target,
-and private `DASH_API_TOKEN`. Recover a lost commit response with the same
-deployment ID. For rollback, use `status --operation <recorded-uuid>` and
-keep the release, expected generation, and operation UUID unchanged.
-Commit only when the inspected state and prerequisites allow it.
+For recovery, inspect with `takeoff status --upload <upload-id>` against the
+daemon origin, or `status --publication <operation-id>` against Dash. Explicit
+`recover --upload <upload-id>` delegates the same original operation to Dash.
+For rollback, use `status --operation <recorded-uuid>` against Dash and keep
+the release, expected generation and operation UUID unchanged.
 See [Dash's recovery runbook](../dash/docs/external-releases.md#attached-native-acceptance-and-recovery)
 for the exact local commands.
 
@@ -1045,12 +945,12 @@ acceptance.
 | Argument or option | Meaning |
 | --- | --- |
 | `DIRECTORY` / `--directory` | Source directory, default `./_site`. Overrides `tool.takeoff.directory`. Supply one form, not both. |
-| `--url` | Dash root or `/api/v2` URL. Overrides project and credential URLs, then defaults to `https://r2ware.dev`. A URL ending in `/v0` selects local staging. |
+| `--url` | Service origin: takeoffd for push/dry-run and upload-ID commands; Dash for publication-ID commands, releases and rollback. Overrides project/credential origin, then defaults to `https://r2ware.dev`. No `/v0` bypass. |
 | `--site` | Site identifier, defaulting to the working directory name as-is. Use 1 to 64 lowercase ASCII letters, digits, or hyphens, starting with a letter or digit. If the directory name is invalid, set `--site` or `tool.takeoff.site`. The website must exist in Dash. |
 | `--target` | Target identifier, default `live`. Dash checks the target's existence, name, and authorization. Local target names follow the same general slug rules as sites. |
 | `--cdn-prefix` | Literal source-relative prefix, not a glob. Repeat it to form a new list, replacing configured or default prefixes. The default is `["assets/"]`. Matching files go to the CDN. |
 | `--no-cdn` | Use an empty prefix list so all files stay site-local. Cannot be combined with `--cdn-prefix`. |
-| `--concurrency` | Positive integer, default `4`. Limits concurrent multipart part uploads, not all site-file uploads. |
+| `--concurrency` | Positive integer, default `4`. Bounds file/part transfer workers; provider operations remain daemon-owned. |
 | `--dry-run` | Compare against the selected Dash release and print JSON paths and missing bytes. Uploads nothing and creates no deployment. |
 
 Use `/` in prefixes. Add a trailing slash to match a directory: `assets/`
@@ -1060,58 +960,44 @@ Absolute paths, traversal, empty components, backslashes, and NUL fail.
 
 ## Inspect and recover publication
 
-These commands require Dash authentication but no source directory. They use
-the same URL, site, and target settings from `project.toml` `[tool.takeoff]`
-as push. Results go to stdout as JSON. Before commit or rollback changes
-anything, the client prints IDs and recovery commands to stderr:
+These commands need fresh Dash authentication, but no source directory.
+Use the daemon origin for upload-ID observation and explicit recovery:
 
 ```sh
-./target/debug/takeoff releases --site my-site
-./target/debug/takeoff status --deployment "$DEPLOYMENT_ID"
-./target/debug/takeoff commit --deployment "$DEPLOYMENT_ID"
-./target/debug/takeoff rollback --release 123 --expected-generation 7
-./target/debug/takeoff status --operation "$ROLLBACK_OPERATION_ID"
-./target/debug/takeoff rollback --release 123 --expected-generation 7 \
-  --operation-id "$ROLLBACK_OPERATION_ID"
+takeoff status --url "$TAKEOFF_ORIGIN" --site my-site --upload "$UPLOAD_ID"
+takeoff recover --url "$TAKEOFF_ORIGIN" --site my-site --upload "$UPLOAD_ID"
 ```
 
-All but the first example assume you've configured the URL, site, and
-target. Set `DEPLOYMENT_ID` and `ROLLBACK_OPERATION_ID` to the UUIDs printed
-for that operation. Replace example release `123` and generation `7` with
-values from inspection. They are not defaults.
+The printed commands retain origin, website, target and upload ID. GET status
+never changes publication. Recovery authorizes a mutation, then delegates to
+Dash's existing implementation with the original operation/inventory/generation.
+It cannot resume unfinished transfers or allocate a replacement publication.
+Recovery follows pending results boundedly and succeeds only for Dash success.
 
-`releases` lists retained IDs, presence and selection flags, and the current
-selection and generation. For rollback, choose a retained release and the
-generation you inspected. The client generates an operation UUID unless you
-set `--operation-id`, and prints the identical retry command before sending
-it. Never change the target, release, or generation when retrying.
+Direct Dash inspection/recovery and retained rollback use the Dash origin:
 
-`commit` retries an existing deployment without scanning or uploading.
-It cannot resume unfinished uploads.
+```sh
+takeoff status --url "$DASH_ORIGIN" --site my-site --publication "$OPERATION_ID"
+takeoff recover --url "$DASH_ORIGIN" --site my-site --publication "$OPERATION_ID" \
+  --upload "$UPLOAD_ID" --inventory "$INVENTORY_ID"
+takeoff releases --url "$DASH_ORIGIN" --site my-site
+takeoff rollback --url "$DASH_ORIGIN" --site my-site --release 123 --expected-generation 7
+takeoff status --url "$DASH_ORIGIN" --site my-site --operation "$ROLLBACK_OPERATION_ID"
+```
 
-`status`, `commit`, and `rollback` report `historical_outcome` separately from
-`current_selection`. A committed outcome means the operation succeeded then,
-even if a newer release is selected now. Current selection is a separate,
-non-atomic snapshot. A `null` value means inspection was unavailable.
-Status can report planned, admitted, or prepared work without claiming success.
+Direct Dash operations report historical outcome separately from the current,
+non-atomic selection snapshot. Historical committed success does not mean
+the release remains live. A null selection means inspection was unavailable.
+Status exits zero when inspection succeeds, not as a claim of publication.
+Push/recovery/rollback exit nonzero for failed or unresolved results.
 
-Status exits zero when the query succeeds. Commit and rollback exit zero
-only for a recorded committed success. Rejection, expired or conflicted
-state, and unknown or unresolved outcomes exit nonzero. Revoked credentials
-still prevent access.
+Finalize/recovery/rollback mutations are sent once. After a lost response,
+observe the same identity; never silently repeat a mutation, rebase generation
+or start a new upload to hide uncertainty. Pending polls honor `Retry-After`
+and stop after a 30-second budget. Unknown results include identity and
+inspection instructions. Keep all IDs, and restore missing prerequisites
+before explicit recovery. No token/capability/retry record is written to disk.
 
-After an ambiguous commit or rollback response, the client queries status
-once. If status proves that work is planned, admitted, or prepared, or that
-rollback hasn't been created, it allows one retry with the same identity.
-It queries status once more if needed. The limit is two mutation attempts
-and two status queries, with 30 seconds per request.
-
-Recovery never creates a replacement deployment or rollback or repeats
-uploads. If status is unavailable or unresolved, the error includes the ID
-and a complete status command. Rollback also prints its identical retry
-command. Restore the missing prerequisite, inspect, and retry that operation.
-A failed connection does not prove the site is unchanged. The client writes
-no token, capability, or recovery record to disk.
 
 ## File routing and upload counts
 
@@ -1171,39 +1057,30 @@ stored content. Only missing content uploads.
 
 ## Handling failures
 
-Push failures print an error to stderr and exit `1`. Argument errors also
-exit nonzero. Dash success requires a `committed` response, a positive release
-ID, and a manifest matching the source inventory, client upload ID, and
-server-resolved CDN assets. Local success means only that the candidate was
-staged and its manifest matched the plan.
+Push failures print safe errors to stderr and exit nonzero. Only a validated
+Dash `committed`/`succeeded` publication with positive release ID, expected
+generation and the exact public/private manifest permits success. Transfer
+completion, handoff release, pending and unknown cannot print `published`.
+Safe publication `code`, `stage`, `message`, `details` and identity survive
+unchanged. Native/private diagnostics do not.
 
-Site blobs, single CDN PUTs, and individual multipart parts retry HTTP 5xx,
-connection resets, and interrupted request-body transport failures. Each
-upload gets three attempts total. The client waits 250 ms before attempt 2
-and 500 ms before attempt 3, a 500 ms cap and 750 ms total wait per failed
-upload. It closes bodies and responses before waiting.
+Byte writes retry the same daemon route at most three times, with 250/500 ms
+backoff. Source size/digests are rechecked before streaming. Authentication and
+other HTTP 4xx/local source errors do not retry. Control calls have 30-second
+deadlines; creation/completion/publication mutations do not silently allocate
+another identity or restart a provider upload. The daemon owns provider ETags,
+checksums, multipart completion and ambiguity reconciliation.
 
-Before retrying, the client reopens the source, checks its size and the
-whole-file or slice SHA-256 against the scan, then seeks back and streams
-that slice. A changed or shortened source fails without another request.
-Keep files unchanged throughout. Storage checks the streamed checksum too,
-catching changes that race the local recheck.
+Public/private missing files and multipart slices use bounded workers. Single
+assets are streamed through takeoffd, not signed provider URLs. Previously
+successful parts are not resent. Keep sources stable for the whole operation;
+daemon checksum verification also catches mutation racing the local check.
 
-Site blobs and single PUTs upload sequentially. Multipart retries keep
-their existing worker slot. The client never resends successful parts or
-starts another multipart upload for a failed part.
+For a definite prepublication transfer error, fix the cause before a new push.
+For ambiguous publication, use the printed status/recover command first,
+never a replacement push. A lost creation response cannot grant upload
+authority; the client does not blindly retry it.
 
-HTTP 4xx responses, including authentication, checksum, and validation errors,
-do not retry. Neither do local source or validation errors or missing part
-ETags. Deployment creation and multipart completion do not retry
-automatically. Commit and rollback use the status-based recovery above.
-Discovery SDK retries are separate.
-
-For a definite upload or source failure before publication, fix the cause
-and start a new push to reuse verified content. For an ambiguous publication,
-use the printed status, commit, or identical rollback command first.
-Don't start a replacement push. If deployment creation loses its response,
-the client doesn't retry. Without a deployment ID, it won't upload or commit.
 
 ### Transfer-service restarts
 
@@ -1435,7 +1312,7 @@ deployed topology.
 
 | Error or symptom | Action |
 | --- | --- |
-| Dash API key required | Set `api_key` in `~/.config/dash/credentials.toml` or export `DASH_API_TOKEN`, or use the explicit `/v0` URL for a local service. |
+| Dash API key required | Set `api_key` in `~/.config/dash/credentials.toml` or export `DASH_API_TOKEN`. No endpoint bypasses authentication. |
 | Connection refused | Check the URL and whether the endpoint is available. |
 | Site or target rejected | Check the identifier, target configuration, and token authorization. |
 | Symlink or special-file error | Replace the unsupported entry with regular files. |
@@ -1448,13 +1325,11 @@ deployed topology.
 
 The replacement protocol is specified in Dash's
 [Takeoff boundary v1](../dash/docs/takeoff-boundary.md). Dash publication,
-authenticated durable sessions, provider transfers, automatic daemon hook
-enforcement and publication outcome forwarding are implemented. The CLI/runtime
-cutover remains scheduled. Do not deploy intermediate task states.
-Earlier local TCP `/v0` examples describe the pre-cutover receiver and no longer
-work with the updated daemon: TCP exposes only `/v1`. Trusted `/v0` remains on
-the private Unix socket until its scheduled caller/state removal, never as an
-authentication fallback.
+authenticated durable sessions, provider transfers, automatic daemon hooks,
+validated outcomes and the authenticated CLI are implemented. Runtime cutover
+remains scheduled; do not deploy intermediate task states. TCP exposes only
+authenticated `/v1`. Trusted `/v0` remains on the private Unix socket solely
+until its scheduled caller/state removal, never as a client protocol or fallback.
 
 `deploy-server`/`deploy-core` own transfers, provider operations, durable upload
 sessions, resource limits and temporary cleanup. `deploy-client` sends its Dash
@@ -1630,46 +1505,6 @@ parse/real-Caddy rejection, unknown outcomes, restarts, explicit recovery and
 acknowledgement-safe cleanup. Task 01's local fixture checks trace only the
 existing path; they do not prove the new protocol or provider/cloud compatibility.
 
-### Current pre-cutover HTTP protocol
-
-Normal pushes use the Dash root's `/api/v2/websites/{site}/sync` API:
-
-1. The client generates an upload ID and sends `POST /deployments` with
-   `{manifest: {version, site, target, upload_id, files, assets: [], cdn_blobs}}`.
-   Site files include path, size, and SHA-256. CDN blobs also include content
-   type and, above 16 MiB, ordered per-part SHA-256 hex digests.
-2. The plan returns a deployment ID, missing site blobs, resolved assets,
-   and single or multipart upload descriptors. Storage PUTs use the
-   descriptor's signed headers, including the SHA-256 checksum. Dash bearer
-   credentials go only to Dash API requests, never storage PUTs.
-3. `PUT /deployments/{id}/blobs/{sha256}` streams missing site content.
-   `POST /deployments/{id}/multipart/complete` sends the plan ID, storage
-   upload ID, key, whole-file SHA-256, and ordered part numbers and ETags.
-4. `POST /deployments/{id}/commit` returns
-   `{manifest, release_id, state: "committed"}`. The six-field manifest keeps
-   the client upload ID. The positive integer release ID identifies Dash's
-   admitted release separately. The client checks the returned manifest
-   against the source inventory and planned canonical asset URLs.
-
-Before uploading, the client checks every upload descriptor, the full
-resolved CDN inventory including reused objects, and missing site blobs
-against scanned sources. If it rejects the plan, nothing transfers.
-
-Local `/v0` plans keep site, target, and file roles, with plan-scoped blobs,
-a filesystem CDN stand-in, multipart completion, and staging finalization.
-One service can hold independent site and target plans. Blob writes must
-match that plan's inventory.
-
-For read-only planning, Dash calls `POST /v0/inspect` with the same site and
-target inventory but only `SiteFile` entries. After validating the inventory
-and checking cached content, it returns `{missing_blobs: [{sha256, size}]}`.
-Inspection creates no saved plan, staging root, multipart work, or CDN objects.
-Corrupt cache content fails rather than being reused or treated as missing.
-
-`GET /v0/plans/{id}` returns `204` for an unexpired open plan in the current
-process, `410` for a registered closed or expired plan, and `404` otherwise.
-Candidate files cannot recreate a lost plan, token, accepted part, or
-completed operation.
 
 ## Reproduce local acceptance without cloud access
 
@@ -1683,7 +1518,7 @@ cargo build --workspace
 ./target/debug/takeoff push --help
 ./target/debug/takeoff releases --help
 ./target/debug/takeoff status --help
-./target/debug/takeoff commit --help
+./target/debug/takeoff recover --help
 ./target/debug/takeoff rollback --help
 ./target/debug/takeoffd --help
 ```

@@ -1,0 +1,195 @@
+use crate::{PushError, PushOptions};
+use deploy_core::{
+    boundary::{validate_upload, FileRole, UploadFile, UploadRequest},
+    transfer::{AssetUpload, PART_BYTES},
+    validate_relative_path, MAX_SITE_FILE_BYTES,
+};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::File,
+    io::{self, Read},
+    os::unix::fs::OpenOptionsExt,
+    path::{Component, Path},
+};
+
+pub(crate) fn open(path: &Path) -> io::Result<File> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("source is not regular"));
+    }
+    Ok(file)
+}
+fn wire_path(path: &Path) -> Result<String, PushError> {
+    let mut out = String::new();
+    for component in path.components() {
+        let Component::Normal(c) = component else {
+            return Err(PushError::new(path, "non-normal component"));
+        };
+        let c = c
+            .to_str()
+            .ok_or_else(|| PushError::new(path, "source path is not UTF-8"))?;
+        if !out.is_empty() {
+            out.push('/');
+        }
+        out.push_str(c);
+    }
+    validate_relative_path(&out).map_err(|e| PushError::new(path, e))?;
+    Ok(out)
+}
+fn hash(mut source: File, cdn: bool) -> io::Result<(u64, String, Vec<String>)> {
+    let multipart = cdn && source.metadata()?.len() > PART_BYTES;
+    let mut whole = Sha256::new();
+    let mut part = Sha256::new();
+    let mut parts = vec![];
+    let mut size = 0u64;
+    let mut part_bytes = 0u64;
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let n = source.read(&mut buffer[..((PART_BYTES - part_bytes) as usize).min(64 * 1024)])?;
+        if n == 0 {
+            break;
+        }
+        whole.update(&buffer[..n]);
+        if multipart {
+            part.update(&buffer[..n]);
+        }
+        size = size
+            .checked_add(n as u64)
+            .ok_or_else(|| io::Error::other("size overflow"))?;
+        part_bytes += n as u64;
+        if part_bytes == PART_BYTES {
+            if multipart {
+                parts.push(format!("{:x}", part.finalize_reset()));
+            }
+            part_bytes = 0;
+        }
+    }
+    if multipart && part_bytes > 0 {
+        parts.push(format!("{:x}", part.finalize()));
+    }
+    Ok((size, format!("{:x}", whole.finalize()), parts))
+}
+pub(crate) fn scan(directory: &Path, options: &PushOptions) -> Result<UploadRequest, PushError> {
+    for prefix in &options.cdn_prefixes {
+        validate_relative_path(prefix.strip_suffix('/').unwrap_or(prefix))
+            .map_err(|_| PushError::new(directory, "invalid literal CDN prefix"))?;
+    }
+    if options.concurrency == 0 {
+        return Err(PushError::new(directory, "concurrency must be positive"));
+    }
+    if !std::fs::symlink_metadata(directory)
+        .map_err(|e| PushError::new(directory, e))?
+        .is_dir()
+    {
+        return Err(PushError::new(
+            directory,
+            "source must be a directory, not a symlink",
+        ));
+    }
+    let mut request = UploadRequest {
+        version: 1,
+        target: options.target.clone(),
+        files: vec![],
+        cdn_blobs: vec![],
+    };
+    for entry in walkdir::WalkDir::new(directory).follow_links(false) {
+        let entry = entry.map_err(|e| PushError::new(directory, e))?;
+        if entry.file_type().is_dir() {
+            continue;
+        }
+        let relative = entry
+            .path()
+            .strip_prefix(directory)
+            .map_err(|e| PushError::new(entry.path(), e))?;
+        if !entry.file_type().is_file() {
+            return Err(PushError::new(
+                relative,
+                "symlinks and special files are not supported",
+            ));
+        }
+        let path = wire_path(relative)?;
+        // Private email input never becomes public/CDN, even for a broad CDN prefix.
+        let private = path == "_emails" || path.starts_with("_emails/");
+        let cdn = !private && options.cdn_prefixes.iter().any(|p| path.starts_with(p));
+        let source = open(entry.path()).map_err(|e| PushError::new(relative, e))?;
+        if !cdn
+            && source
+                .metadata()
+                .map_err(|e| PushError::new(relative, e))?
+                .len()
+                > MAX_SITE_FILE_BYTES
+        {
+            return Err(PushError::new(relative, "file exceeds 16 MiB and is outside every --cdn-prefix; add a matching --cdn-prefix"));
+        }
+        let (size, sha256, parts_sha256) =
+            hash(source, cdn).map_err(|e| PushError::new(relative, e))?;
+        if cdn {
+            request.cdn_blobs.push(AssetUpload {
+                content_type: mime_guess::from_path(&path)
+                    .first_raw()
+                    .unwrap_or("application/octet-stream")
+                    .into(),
+                path,
+                size,
+                sha256,
+                parts_sha256,
+            });
+        } else {
+            request.files.push(UploadFile {
+                role: if private {
+                    FileRole::Private
+                } else {
+                    FileRole::Public
+                },
+                path,
+                size,
+                sha256,
+            });
+        }
+    }
+    validate_upload(&options.site, &mut request).map_err(|e| PushError::new(directory, e))?;
+    Ok(request)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn private_inputs_and_preflight_are_local_and_role_bound() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("_emails")).unwrap();
+        std::fs::write(root.path().join("_emails/receipt.html"), "private").unwrap();
+        std::fs::write(root.path().join("index.html"), "public").unwrap();
+        let options = PushOptions {
+            site: "site".into(),
+            target: "live".into(),
+            cdn_prefixes: vec!["_emails/".into()],
+            concurrency: 4,
+        };
+        let request = scan(root.path(), &options).unwrap();
+        assert_eq!(request.files[0].role, FileRole::Private);
+        assert!(request.cdn_blobs.is_empty());
+        std::os::unix::fs::symlink("index.html", root.path().join("link")).unwrap();
+        assert!(scan(root.path(), &options).is_err());
+    }
+    #[test]
+    fn oversized_files_require_explicit_asset_scope() {
+        let root = tempfile::tempdir().unwrap();
+        File::create(root.path().join("asset"))
+            .unwrap()
+            .set_len(MAX_SITE_FILE_BYTES + 1)
+            .unwrap();
+        let mut o = PushOptions {
+            site: "site".into(),
+            target: "live".into(),
+            cdn_prefixes: vec![],
+            concurrency: 1,
+        };
+        assert!(scan(root.path(), &o).is_err());
+        o.cdn_prefixes.push("asset".into());
+        let r = scan(root.path(), &o).unwrap();
+        assert_eq!(r.cdn_blobs[0].parts_sha256.len(), 2);
+    }
+}

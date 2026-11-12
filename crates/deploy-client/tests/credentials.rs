@@ -1,215 +1,341 @@
+use deploy_core::{
+    boundary::{strict_json, StoragePolicy, UploadRequest},
+    transfer::{inventory_digest, prepare_inventory},
+};
+use serde_json::{json, Value};
 use std::{
-    io::{Read, Write},
+    io::{BufRead, BufReader, Read, Write},
     net::TcpListener,
-    process::Command,
+    process::{Command, Stdio},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc, Mutex,
+    },
     thread,
     time::{Duration, Instant},
 };
 
-fn request(
-    endpoint: impl FnOnce(&str) -> String,
-    token: Option<&str>,
-    project_url: bool,
-    explicit_url: bool,
-    dry_run: bool,
-) -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let origin = format!("http://{}", listener.local_addr().unwrap());
-    let home = tempfile::tempdir().unwrap();
-    let config = home.path().join(".config/dash");
-    std::fs::create_dir_all(&config).unwrap();
-    std::fs::write(
-        config.join("credentials.toml"),
-        format!(
-            "api_endpoint = {}\napi_key = file-token\n",
-            endpoint(&origin)
-        ),
-    )
-    .unwrap();
-    if project_url {
+const UPLOAD: &str = "00000000-0000-4000-8000-000000000001";
+const OP: &str = "00000000-0000-4000-8000-000000000002";
+struct Fixture {
+    home: tempfile::TempDir,
+    origin: String,
+    calls: Arc<Mutex<Vec<(String, Value)>>>,
+    done: Arc<AtomicBool>,
+    server: Option<thread::JoinHandle<()>>,
+    pending: mpsc::Receiver<()>,
+    release: mpsc::Sender<()>,
+}
+impl Fixture {
+    fn new(fault: &'static str) -> Self {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join(".config/dash")).unwrap();
+        std::fs::create_dir_all(home.path().join("_site/_emails")).unwrap();
+        std::fs::create_dir_all(home.path().join("_site/assets")).unwrap();
+        std::fs::write(home.path().join("_site/index.html"), "public").unwrap();
+        std::fs::write(home.path().join("_site/_emails/receipt.html"), "private").unwrap();
+        std::fs::write(home.path().join("_site/assets/file.bin"), "asset").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
         std::fs::write(
-            home.path().join("project.toml"),
-            format!(
-                "[tool.takeoff]\nurl = '{}/api/v2'\n",
-                if explicit_url {
-                    "https://unused-project.example"
-                } else {
-                    &origin
-                }
-            ),
+            home.path().join(".config/dash/credentials.toml"),
+            format!("api_endpoint = {origin}/api/v2\napi_key = file-token\n"),
         )
         .unwrap();
-    }
-    std::fs::create_dir(home.path().join("_site")).unwrap();
-    std::fs::write(home.path().join("_site/index.html"), "hello").unwrap();
-    let server = thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(15);
-        let (mut stream, _) = loop {
-            match listener.accept() {
-                Ok(connection) => break connection,
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    assert!(Instant::now() < deadline, "CLI never connected");
-                    thread::sleep(Duration::from_millis(10));
+        let done = Arc::new(AtomicBool::new(false));
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let (pending_tx, pending) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel();
+        let stopped = done.clone();
+        let requests = calls.clone();
+        let url = origin.clone();
+        let server = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(40);
+            let mut view = Value::Null;
+            let mut finalized = false;
+            while !stopped.load(Ordering::SeqCst) && Instant::now() < deadline {
+                let (socket, _) = match listener.accept() {
+                    Ok(v) => v,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                        continue;
+                    }
+                    Err(e) => panic!("{e}"),
+                };
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut reader = BufReader::new(socket);
+                let mut first = String::new();
+                reader.read_line(&mut first).unwrap();
+                let mut headers = String::new();
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = n.trim().parse::<usize>().unwrap();
+                    }
+                    headers.push_str(&line.to_ascii_lowercase());
                 }
-                Err(error) => panic!("{error}"),
+                let mut bytes = vec![0; length];
+                reader.read_exact(&mut bytes).unwrap();
+                assert!(headers.contains(if fault == "environment" {
+                    "authorization: bearer environment-token\r\n"
+                } else {
+                    "authorization: bearer file-token\r\n"
+                }));
+                assert!(!headers.contains("x-takeoff-service"));
+                assert!(!bytes.windows(10).any(|s| s == b"file-token"));
+                let payload = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                let route = first
+                    .split_whitespace()
+                    .take(2)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                requests
+                    .lock()
+                    .unwrap()
+                    .push((route.clone(), payload.clone()));
+                let mut code = 200;
+                let response = if route == "POST /v1/websites/site/uploads" {
+                    let mut request: UploadRequest = strict_json(&bytes).unwrap();
+                    assert_eq!(
+                        request
+                            .files
+                            .iter()
+                            .filter(|f| f.role == deploy_core::boundary::FileRole::Private)
+                            .count(),
+                        1
+                    );
+                    let inventory = prepare_inventory(
+                        "site",
+                        UPLOAD,
+                        &mut request,
+                        &StoragePolicy {
+                            provider_profile: "local".into(),
+                            environment: "test".into(),
+                            asset_prefix: "site/test/assets-rev/".into(),
+                            cdn_base_url: format!("{url}/provider-tripwire"),
+                            handoff_namespace: "takeoff-v1".into(),
+                        },
+                    )
+                    .unwrap();
+                    view = json!({"version":1,"upload_id":UPLOAD,"operation_id":OP,"inventory_id":inventory_digest(&inventory),"website_id":1,"target":"live","expected_generation":0,"state":"uploading","expires_at":"2099-01-01T00:00:00Z","reserved_bytes":100,"received":[],"missing_files":request.files,"inventory":inventory,"provider":[{"state":"pending"}],"publication":null,"handoff":null});
+                    code = 201;
+                    view.clone()
+                } else if route.ends_with("/plan")
+                    && route.starts_with("POST /v1/websites/site/uploads/")
+                {
+                    if fault == "bad_inventory" {
+                        view["inventory_id"] = json!("f".repeat(64));
+                    }
+                    view.clone()
+                } else if route.starts_with("PUT /v1/websites/site/uploads/") {
+                    assert!(!bytes.is_empty());
+                    code = if fault == "write_rejected" { 422 } else { 204 };
+                    Value::Null
+                } else if route.ends_with("/finalize")
+                    || route == format!("GET /v1/websites/site/uploads/{UPLOAD}")
+                {
+                    if route.ends_with("/finalize") {
+                        finalized = true;
+                        if fault == "lost" {
+                            continue;
+                        }
+                    }
+                    assert!(finalized);
+                    let result = if fault == "failed" {
+                        "failed"
+                    } else if fault == "unknown" {
+                        "unknown"
+                    } else if fault == "pending" && route.ends_with("/finalize") {
+                        "pending"
+                    } else {
+                        "succeeded"
+                    };
+                    if fault == "pending" && route.starts_with("GET ") {
+                        pending_tx.send(()).unwrap();
+                        release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                    }
+                    view["state"] = json!("held");
+                    let mut p = json!({"version":1,"operation_id":OP,"upload_id":UPLOAD,"website_id":1,"target":"live","inventory_id":view["inventory_id"],"expected_generation":0,"state":if result == "succeeded" {"committed"} else if result == "failed" {"rejected"} else {"prepared"},"result":result,"release_id":if result == "succeeded" {json!(7)} else {Value::Null},"generation":if result == "succeeded" {json!(1)} else {Value::Null},"manifest":if result == "succeeded" {view["inventory"]["manifest"].clone()} else {Value::Null},"error":if result == "failed" {json!({"code":"private_input_invalid","stage":"parse","message":"Private input could not be parsed","details":{"path":"_emails/receipt.html","reason":"invalid_template"}})} else {Value::Null},"attempt":1,"handoff":{"namespace":"takeoff-v1","upload_id":UPLOAD,"inventory_id":view["inventory_id"],"state":if result == "succeeded" || result == "failed" {"released"} else {"held"}}});
+                    if fault == "wrong_manifest" {
+                        p["manifest"]["private_files"] = json!([]);
+                    }
+                    if fault == "wrong_operation" {
+                        p["operation_id"] = json!(UPLOAD);
+                    }
+                    view["handoff"] = p["handoff"].clone();
+                    view["publication"] = p;
+                    view.clone()
+                } else if route == "POST /v1/websites/site/plan" {
+                    json!({"version":1,"added":["index.html"],"changed":[],"removed":[],"missing_bytes":6})
+                } else if route == "GET /api/v2/websites/site/sync/releases?target=live" {
+                    json!({"release_id":null,"generation":0,"releases":[]})
+                } else {
+                    panic!("unexpected route {route}");
+                };
+                let data = if code == 204 {
+                    vec![]
+                } else {
+                    serde_json::to_vec(&response).unwrap()
+                };
+                let mut socket = reader.into_inner();
+                write!(socket, "HTTP/1.1 {code} response\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nRetry-After: 0\r\n\r\n", data.len()).unwrap();
+                socket.write_all(&data).unwrap();
             }
-        };
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        let mut bytes = Vec::new();
-        let mut buffer = [0; 4096];
-        loop {
-            let n = stream.read(&mut buffer).unwrap();
-            assert_ne!(n, 0, "incomplete request");
-            bytes.extend_from_slice(&buffer[..n]);
-            if let Some(end) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
-                let headers = String::from_utf8_lossy(&bytes[..end]);
-                let length = headers
-                    .lines()
-                    .find_map(|line| {
-                        let (name, value) = line.split_once(':')?;
-                        name.eq_ignore_ascii_case("content-length")
-                            .then(|| value.trim().parse::<usize>().unwrap())
-                    })
-                    .unwrap_or(0);
-                if bytes.len() >= end + 4 + length {
-                    break;
-                }
+        });
+        Self {
+            home,
+            origin,
+            calls,
+            done,
+            server: Some(server),
+            pending,
+            release,
+        }
+    }
+    fn command(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_takeoff"));
+        command
+            .current_dir(self.home.path())
+            .env_clear()
+            .env("HOME", self.home.path())
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .args([
+                "--site",
+                "site",
+                "--url",
+                &self.origin,
+                "--concurrency",
+                "1",
+            ]);
+        command
+    }
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::SeqCst);
+        if let Some(server) = self.server.take() {
+            if !thread::panicking() {
+                server.join().unwrap();
             }
         }
-        let body = if dry_run {
-            r#"{"added":["index.html"],"changed":[],"removed":[],"missing_bytes":5}"#
-        } else {
-            r#"{"releases":[],"generation":0}"#
-        };
-        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
-        String::from_utf8(bytes).unwrap()
-    });
-    let mut command = Command::new(env!("CARGO_BIN_EXE_takeoff"));
-    command
-        .current_dir(home.path())
-        .env("HOME", home.path())
-        .env_remove("DASH_API_TOKEN");
-    if let Some(token) = token {
-        command.env("DASH_API_TOKEN", token);
     }
-    if dry_run {
-        command.args(["--dry-run", "--no-cdn"]);
-    } else {
-        command.arg("releases");
+}
+#[test]
+fn real_cli_requires_committed_publication_and_never_calls_provider_urls() {
+    for fault in [
+        "success",
+        "lost",
+        "environment",
+        "failed",
+        "unknown",
+        "bad_inventory",
+        "write_rejected",
+        "wrong_manifest",
+        "wrong_operation",
+    ] {
+        let fixture = Fixture::new(fault);
+        let mut command = fixture.command();
+        if fault == "environment" {
+            command.env("DASH_API_TOKEN", "environment-token");
+        }
+        let output = command.output().unwrap();
+        assert_eq!(
+            output.status.success(),
+            matches!(fault, "success" | "lost" | "environment"),
+            "{fault}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(!stderr.contains("file-token") && !stdout.contains("file-token"));
+        assert!(!stderr.contains("environment-token") && !stdout.contains("environment-token"));
+        if fault == "failed" {
+            for field in ["private_input_invalid", "parse", "invalid_template", OP] {
+                assert!(stderr.contains(field));
+            }
+        }
+        if fault == "unknown" {
+            assert!(
+                stderr.contains("unknown") && stderr.contains(OP) && stderr.contains("recover")
+            );
+        }
+        let calls = fixture.calls.lock().unwrap();
+        assert!(calls.iter().all(|(r, _)| r.contains("/v1/")));
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|(r, _)| r.ends_with("/uploads"))
+                .count(),
+            1
+        );
+        assert!(calls.iter().all(|(r, _)| !r.contains("provider-tripwire")));
+        if matches!(fault, "bad_inventory" | "write_rejected") {
+            assert!(!calls.iter().any(|(r, _)| r.ends_with("/finalize")));
+        }
     }
-    command.args(["--site", "example"]);
-    if explicit_url {
-        command.args(["--url", &format!("{origin}/api/v2/")]);
-    }
-    let output = command.output().unwrap();
+}
+#[test]
+fn pending_cli_does_not_exit_before_publication_succeeds() {
+    let fixture = Fixture::new("pending");
+    let mut child = fixture
+        .command()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    fixture
+        .pending
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap();
+    assert!(child.try_wait().unwrap().is_none());
+    fixture.release.send(()).unwrap();
+    let output = child.wait_with_output().unwrap();
     assert!(
         output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let stdout = String::from_utf8(output.stdout).unwrap();
-    let stderr = String::from_utf8(output.stderr).unwrap();
-    for secret in ["file-token", "environment-token"] {
-        assert!(!stdout.contains(secret) && !stderr.contains(secret));
-    }
-    if dry_run {
-        let summary: serde_json::Value = serde_json::from_str(&stdout).unwrap();
-        assert_eq!(summary["added"], serde_json::json!(["index.html"]));
-        assert_eq!(summary["missing_bytes"], 5);
-    }
-    server.join().unwrap()
 }
-
 #[test]
-fn file_credentials_authenticate_planning_and_inspection_at_api_endpoint() {
-    for dry_run in [true, false] {
-        let received = request(
-            |origin| format!("{origin}/api/v2"),
-            None,
-            false,
-            false,
-            dry_run,
-        );
-        let route = if dry_run {
-            "plan"
-        } else {
-            "releases?target=live"
-        };
-        assert!(received.starts_with(&format!(
-            "{} /api/v2/websites/example/sync/{route} HTTP/1.1\r\n",
-            if dry_run { "POST" } else { "GET" }
-        )));
-        assert!(received
-            .to_ascii_lowercase()
-            .contains("authorization: bearer file-token\r\n"));
-    }
+fn dry_run_uses_authenticated_daemon_and_has_no_upload_side_effects() {
+    let fixture = Fixture::new("success");
+    let output = fixture.command().arg("--dry-run").output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(fixture.calls.lock().unwrap().len(), 1);
+    assert_eq!(
+        fixture.calls.lock().unwrap()[0].0,
+        "POST /v1/websites/site/plan"
+    );
 }
-
 #[test]
-fn project_and_cli_urls_override_credentials_and_environment_overrides_key() {
-    for (project, explicit) in [(true, false), (false, true), (true, true)] {
-        let received = request(
-            |_| "https://unused.example/api/v2".into(),
-            Some("environment-token"),
-            project,
-            explicit,
-            false,
-        );
-        assert!(received
-            .starts_with("GET /api/v2/websites/example/sync/releases?target=live HTTP/1.1\r\n"));
-        assert!(received
-            .to_ascii_lowercase()
-            .contains("authorization: bearer environment-token\r\n"));
-        assert!(!received.contains("file-token"));
+fn missing_credentials_and_v0_are_rejected_before_network() {
+    for mode in ["missing", "empty", "v0", "invalid"] {
+        let mut fixture = Fixture::new("success");
+        std::fs::remove_file(fixture.home.path().join(".config/dash/credentials.toml")).unwrap();
+        if mode == "v0" {
+            fixture.origin.push_str("/v0");
+        }
+        if mode == "invalid" {
+            fixture.origin = "http://remote.invalid".into();
+        }
+        let mut command = fixture.command();
+        if mode != "missing" {
+            command.env("DASH_API_TOKEN", if mode == "empty" { "" } else { "token" });
+        }
+        let output = command.output().unwrap();
+        assert!(!output.status.success());
+        assert!(fixture.calls.lock().unwrap().is_empty());
     }
-}
-
-#[test]
-fn malformed_credentials_do_not_block_explicit_local_staging_or_leak_secrets() {
-    let home = tempfile::tempdir().unwrap();
-    let config = home.path().join(".config/dash");
-    std::fs::create_dir_all(&config).unwrap();
-    std::fs::write(
-        config.join("credentials.toml"),
-        "api_key = 'private-malformed-value",
-    )
-    .unwrap();
-    let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_takeoff"))
-            .current_dir(home.path())
-            .env("HOME", home.path())
-            .env_remove("DASH_API_TOKEN")
-            .args(args)
-            .output()
-            .unwrap()
-    };
-    let output = run(&["releases", "--site", "example"]);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success());
-    assert!(stderr.contains("invalid ~/.config/dash/credentials.toml"));
-    assert!(!stderr.contains("private-malformed-value"));
-    let output = run(&[
-        "releases",
-        "--site",
-        "example",
-        "--url",
-        "http://127.0.0.1/v0",
-    ]);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success());
-    assert!(stderr.contains("inspection and recovery require Dash, not /v0"));
-    let output = Command::new(env!("CARGO_BIN_EXE_takeoff"))
-        .current_dir(home.path())
-        .env("HOME", home.path())
-        .env("DASH_API_TOKEN", "environment-token")
-        .args(["releases", "--site", "example", "--url", "not-a-url"])
-        .output()
-        .unwrap();
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success());
-    assert!(stderr.contains("invalid endpoint URL"));
-    assert!(!stderr.contains("credentials.toml"));
 }

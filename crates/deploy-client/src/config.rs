@@ -18,7 +18,7 @@ pub(super) struct PushArgs {
         conflicts_with = "positional_directory"
     )]
     pub directory: Option<PathBuf>,
-    /// Dash root or API URL (default: Dash credentials file, then https://r2ware.dev)
+    /// Authenticated takeoffd origin (default: Dash credentials' public service origin)
     #[arg(long)]
     pub url: Option<String>,
     /// Existing Dash website slug (default: current working-directory basename)
@@ -35,7 +35,7 @@ pub(super) struct PushArgs {
     pub no_cdn: bool,
     #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u32).range(1..))]
     pub concurrency: u32,
-    /// Compare with Dash without creating a deployment or upload capabilities
+    /// Compare through takeoffd without creating an upload or publication
     #[arg(long)]
     pub dry_run: bool,
 }

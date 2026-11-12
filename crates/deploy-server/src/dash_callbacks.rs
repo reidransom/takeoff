@@ -98,8 +98,12 @@ fn event<'a>(
 }
 
 async fn bounded_response(request: RequestBuilder) -> Result<(StatusCode, Vec<u8>)> {
-    let mut response = request.send().await.map_err(|_| unavailable())?;
+    let response = request.send().await.map_err(|_| unavailable())?;
     let status = response.status();
+    Ok((status, bounded_response_bytes(response).await?))
+}
+
+pub(crate) async fn bounded_response_bytes(mut response: reqwest::Response) -> Result<Vec<u8>> {
     if response
         .content_length()
         .is_some_and(|n| n > MAX_PUBLICATION_RESPONSE_BYTES as u64)
@@ -113,7 +117,7 @@ async fn bounded_response(request: RequestBuilder) -> Result<(StatusCode, Vec<u8
         }
         bytes.extend_from_slice(&chunk);
     }
-    Ok((status, bytes))
+    Ok(bytes)
 }
 
 fn hook_response(status: StatusCode, bytes: &[u8], event_id: &str, stage: &str) -> Result<()> {

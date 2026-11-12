@@ -51,10 +51,10 @@ enum Command {
     Push(config::PushArgs),
     /// Inspect retained releases and the current selection/generation snapshot
     Releases(config::ConnectionArgs),
-    /// Inspect a historical deployment or rollback operation; not proof it is still selected
+    /// Observe a historical Dash publication or rollback; never performs recovery
     Status(StatusArgs),
-    /// Retry commit of the same deployment without scanning or uploading
-    Commit(CommitArgs),
+    /// Explicitly recover the same Dash publication without scanning or uploading
+    Recover(RecoverArgs),
     /// Select an explicit retained release using a generation-bound operation UUID
     Rollback(RollbackArgs),
 }
@@ -62,9 +62,11 @@ enum Command {
 #[group(required = true, multiple = false)]
 struct IdentifierArgs {
     #[arg(long)]
-    deployment: Option<uuid::Uuid>,
+    publication: Option<uuid::Uuid>,
     #[arg(long)]
     operation: Option<uuid::Uuid>,
+    #[arg(long)]
+    upload: Option<uuid::Uuid>,
 }
 #[derive(Args)]
 struct StatusArgs {
@@ -74,11 +76,15 @@ struct StatusArgs {
     identifier: IdentifierArgs,
 }
 #[derive(Args)]
-struct CommitArgs {
+struct RecoverArgs {
     #[command(flatten)]
     connection: config::ConnectionArgs,
+    #[arg(long, requires = "inventory")]
+    publication: Option<uuid::Uuid>,
     #[arg(long)]
-    deployment: uuid::Uuid,
+    upload: uuid::Uuid,
+    #[arg(long, requires = "publication")]
+    inventory: Option<String>,
 }
 #[derive(Args)]
 struct RollbackArgs {
@@ -111,20 +117,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let summary =
                     push_directory(&resolved.directory, &resolved.url, &resolved.options)?;
                 println!(
-                    "{} {} site files ({} blobs uploaded), {} cdn assets ({} multipart chunks)",
-                    if summary.published {
-                        "published"
-                    } else {
-                        "staged"
-                    },
+                    "published {} site files ({} blobs uploaded), {} cdn assets ({} multipart chunks); upload_id: {}; operation_id: {}",
                     summary.site_files,
                     summary.site_blobs_uploaded,
                     summary.cdn_assets,
-                    summary.multipart_parts
+                    summary.multipart_parts,
+                    summary.upload_id,
+                    summary.operation_id,
                 );
-                if summary.published {
-                    eprintln!("Recorded publication success; inspect `takeoff releases` with the same URL/site/target options for current selection.");
-                }
+                eprintln!("Recorded publication success; use `takeoff releases` with the Dash URL/site/target for current selection.");
             }
         }
         Command::Releases(args) => {
@@ -133,28 +134,48 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         Command::Status(args) => {
             let c = args.connection.resolve(&cwd)?;
-            let rollback = args.identifier.operation.is_some();
-            let id = args
-                .identifier
-                .operation
-                .or(args.identifier.deployment)
-                .expect("required identifier");
-            print_json(&operations::status(
-                &c.url,
-                &c.site,
-                &c.target,
-                &id.to_string(),
-                rollback,
-            )?)?;
+            if let Some(upload) = args.identifier.upload {
+                print_json(&operations::upload_status(
+                    &c.url,
+                    &c.site,
+                    &c.target,
+                    &upload.to_string(),
+                )?)?;
+            } else {
+                let rollback = args.identifier.operation.is_some();
+                let id = args
+                    .identifier
+                    .operation
+                    .or(args.identifier.publication)
+                    .expect("required identifier");
+                print_json(&operations::status(
+                    &c.url,
+                    &c.site,
+                    &c.target,
+                    &id.to_string(),
+                    rollback,
+                )?)?;
+            }
         }
-        Command::Commit(args) => {
+        Command::Recover(args) => {
             let c = args.connection.resolve(&cwd)?;
-            print_json(&operations::retry_commit(
-                &c.url,
-                &c.site,
-                &c.target,
-                &args.deployment.to_string(),
-            )?)?;
+            if let Some(publication) = args.publication {
+                print_json(&operations::recover(
+                    &c.url,
+                    &c.site,
+                    &c.target,
+                    &publication.to_string(),
+                    &args.upload.to_string(),
+                    args.inventory.as_deref().expect("required inventory"),
+                )?)?;
+            } else {
+                print_json(&operations::recover_upload(
+                    &c.url,
+                    &c.site,
+                    &c.target,
+                    &args.upload.to_string(),
+                )?)?;
+            }
         }
         Command::Rollback(args) => {
             let c = args.connection.resolve(&cwd)?;
@@ -252,7 +273,7 @@ mod tests {
             Command::Releases(_)
         ));
         assert!(matches!(
-            parse(&["status", "--deployment", id])
+            parse(&["status", "--publication", id])
                 .unwrap()
                 .into_command(),
             Command::Status(_)
@@ -264,10 +285,18 @@ mod tests {
             Command::Status(_)
         ));
         assert!(matches!(
-            parse(&["commit", "--deployment", id])
-                .unwrap()
-                .into_command(),
-            Command::Commit(_)
+            parse(&[
+                "recover",
+                "--publication",
+                id,
+                "--upload",
+                id,
+                "--inventory",
+                &"a".repeat(64)
+            ])
+            .unwrap()
+            .into_command(),
+            Command::Recover(_)
         ));
         assert!(matches!(
             parse(&["rollback", "--release", "1", "--expected-generation", "0"])
@@ -275,6 +304,27 @@ mod tests {
                 .into_command(),
             Command::Rollback(_)
         ));
+    }
+
+    #[test]
+    fn daemon_inspection_and_recovery_require_unambiguous_identity() {
+        let id = "00000000-0000-4000-8000-000000000001";
+        assert!(matches!(
+            parse(&["status", "--upload", id]).unwrap().into_command(),
+            Command::Status(_)
+        ));
+        assert!(matches!(
+            parse(&["recover", "--upload", id]).unwrap().into_command(),
+            Command::Recover(_)
+        ));
+        for values in [
+            vec!["status", "--upload", id, "--publication", id],
+            vec!["recover", "--publication", id, "--upload", id],
+            vec!["recover", "--upload", id, "--inventory", "digest"],
+            vec!["commit", "--deployment", id],
+        ] {
+            assert!(parse(&values).is_err());
+        }
     }
 
     #[test]
@@ -318,7 +368,7 @@ mod tests {
             vec!["help", "push"],
             vec!["releases", "--help"],
             vec!["status", "--help"],
-            vec!["commit", "--help"],
+            vec!["recover", "--help"],
             vec!["rollback", "--help"],
         ] {
             assert_eq!(
