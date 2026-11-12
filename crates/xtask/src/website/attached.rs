@@ -167,20 +167,31 @@ fn files_by_path(files: &[Value]) -> Result<BTreeMap<String, Value>> {
     Ok(result)
 }
 fn assert_history(before: &Value, after: &Value) -> Result<()> {
-    let mut retained = BTreeMap::new();
-    for row in array(after, "releases")? {
-        require(
-            retained.insert(number(row, "release_id")?, row).is_none(),
-            "duplicate sealed release identity",
-        )?;
-    }
-    for row in array(before, "releases")? {
-        require(
-            retained.get(&number(row, "release_id")?).copied() == Some(row),
-            "historical sealed release changed or disappeared",
-        )?;
+    for (table, identity) in [("releases", "release_id"), ("publications", "operation_id")] {
+        let retained = array(after, table)?;
+        for row in array(before, table)? {
+            require(
+                retained
+                    .iter()
+                    .filter(|current| current[identity] == row[identity])
+                    .count()
+                    == 1
+                    && retained.iter().any(|current| current == row),
+                "historical Dash publication or sealed release changed or disappeared",
+            )?;
+        }
     }
     Ok(())
+}
+
+fn canonical_assets(descriptor: &Value, expected: &Inventory) -> Result<Vec<Value>> {
+    expected.iter().filter(|(_, entry)| entry["route"] == "cdn").map(|(path, entry)| {
+        let basename = Path::new(path).file_name().and_then(|name| name.to_str())
+            .ok_or("invalid canonical asset basename")?;
+        let key = format!("{}{}-{basename}", text(&descriptor["provider"], "prefix")?, text(entry, "sha256")?);
+        let url = format!("{}/{}", text(&descriptor["provider"], "cdn_origin")?, encode(&key));
+        Ok(json!({"path":path,"key":key,"url":url,"size":entry["size"],"sha256":entry["sha256"]}))
+    }).collect()
 }
 
 fn assert_publication<'a>(
@@ -194,43 +205,41 @@ fn assert_publication<'a>(
         "publication generation race: expected exactly one increment",
     )?;
     let selection = &after["selection"];
-    let previous: BTreeSet<_> = array(before, "deployments")?
+    let previous: BTreeSet<_> = array(before, "publications")?
         .iter()
-        .map(|v| text(v, "deployment_id"))
+        .map(|value| text(value, "operation_id"))
         .collect::<Result<_>>()?;
-    let new: Vec<_> = array(after, "deployments")?
+    let new: Vec<_> = array(after, "publications")?
         .iter()
-        .filter(|v| {
-            !v["deployment_id"]
+        .filter(|value| {
+            !value["operation_id"]
                 .as_str()
                 .is_some_and(|id| previous.contains(id))
         })
         .collect();
     require(
         new.len() == 1,
-        "expected exactly one new fixture deployment (single-writer race)",
+        "expected exactly one new publication (single-writer race)",
     )?;
-    let deployment = new[0];
-    text(deployment, "deployment_id")?;
-    text(deployment, "upload_id")?;
+    let publication = new[0];
     require(
-        deployment["deployment_id"] == selection["deployment_id"]
-            && deployment["state"] == "committed"
-            && deployment["admitted_release_id"] == selection["release_id"]
+        publication["operation_id"] == selection["operation_id"]
+            && publication["state"] == "committed"
+            && publication["result"] == "succeeded"
+            && publication["release_id"] == selection["release_id"]
             && number(selection, "release_id")? > 0
-            && deployment["expected_generation"] == before["selection"]["generation"]
-            && deployment["prior_release_id"] == before["selection"]["release_id"],
-        "publication does not match inspected intent/selected admitted release",
+            && publication["generation"] == selection["generation"]
+            && publication["expected_generation"] == before["selection"]["generation"]
+            && publication["prior_release_id"] == before["selection"]["release_id"],
+        "publication does not match recorded committed outcome/selected release",
     )?;
-    let inventory = &deployment["inventory"];
-    let manifest = &inventory["manifest"];
+    let manifest = &publication["manifest"];
     require(
         manifest["version"] == 1
             && manifest["site"] == descriptor["site"]
             && manifest["target"] == "live"
-            && manifest["upload_id"]
-                .as_str()
-                .is_some_and(|s| !s.is_empty()),
+            && manifest["upload_id"] == publication["upload_id"]
+            && manifest["private_files"] == json!([]),
         "canonical manifest identity mismatch",
     )?;
     let public = public_inventory(expected, "site");
@@ -238,46 +247,15 @@ fn assert_publication<'a>(
         files_by_path(array(manifest, "files")?)? == public,
         "exact site manifest mismatch",
     )?;
-    let blobs = array(inventory, "cdn_blobs")?;
-    require(
-        files_by_path(blobs)? == public_inventory(expected, "cdn"),
-        "exact CDN inventory mismatch",
-    )?;
-    let assets = array(inventory, "assets")?;
-    check_assets(expected, assets)?;
-    for asset in assets {
-        let path = text(asset, "path")?;
-        let entry = expected.get(path).ok_or("unknown canonical asset")?;
-        let key = format!(
-            "{}{}-{}",
-            text(&descriptor["provider"], "prefix")?,
-            text(entry, "sha256")?,
-            Path::new(path)
-                .file_name()
-                .ok_or("invalid canonical asset basename")?
-                .to_str()
-                .ok_or("non-UTF8 asset basename")?
-        );
-        let url = format!(
-            "{}/{}",
-            text(&descriptor["provider"], "cdn_origin")?,
-            encode(&key)
-        );
-        require(
-            *asset
-                == json!({"path":path,"key":key,"url":url,"size":entry["size"],"sha256":entry["sha256"]}),
-            "canonical association escaped approved prefix or differs from inventory",
-        )?;
-    }
-    let urls: BTreeSet<_> = assets.iter().map(|a| a["url"].as_str().unwrap()).collect();
+    let assets = canonical_assets(descriptor, expected)?;
+    check_assets(expected, &assets)?;
+    let urls: BTreeSet<_> = assets
+        .iter()
+        .map(|asset| asset["url"].as_str().unwrap())
+        .collect();
     require(
         manifest["assets"] == json!(urls),
         "manifest canonical URLs mismatch",
-    )?;
-    require(
-        deployment["outcome"]
-            == json!({"state":"committed","release_id":selection["release_id"],"manifest":manifest}),
-        "committed outcome differs from exact canonical manifest",
     )?;
     let release = array(after, "releases")?
         .iter()
@@ -285,10 +263,10 @@ fn assert_publication<'a>(
         .ok_or("selected sealed release missing")?;
     require(
         release["manifest"] == *manifest
-            && release["candidate_id"] == manifest["upload_id"]
-            && release["upload_id"] == deployment["upload_id"]
-            && release["deployment_id"] == deployment["deployment_id"],
-        "sealed manifest or client/server upload identity does not match deployment",
+            && release["candidate_id"] == publication["upload_id"]
+            && release["upload_id"].is_null()
+            && release["operation_id"] == publication["operation_id"],
+        "sealed manifest or publication/upload identity does not match Dash outcome",
     )?;
     let snapshot = release["snapshot"]
         .as_object()
@@ -317,78 +295,22 @@ fn assert_publication<'a>(
         snapshot["release.json"]["sha256"] != expected["release.json"]["sha256"],
         "internal envelope confused with ordinary public release.json",
     )?;
-    assert_work(expected, assets, &deployment["planned_work"])?;
     assert_history(before, after)?;
-    Ok(deployment)
-}
-
-fn assert_work(expected: &Inventory, assets: &[Value], work: &Value) -> Result<()> {
-    require(
-        work["accounting"] == "planned_not_measured_wire_bytes",
-        "unknown accounting contract",
-    )?;
-    let missing = array(work, "missing_site_blobs")?;
-    let allowed: BTreeMap<_, _> = expected
-        .values()
-        .filter(|v| v["route"] == "site")
-        .map(|v| (v["sha256"].as_str().unwrap(), &v["size"]))
-        .collect();
-    let mut seen = BTreeSet::new();
-    let mut bytes = 0u64;
-    for blob in missing {
-        let sha = text(blob, "sha256")?;
-        require(
-            seen.insert(sha) && allowed.get(sha).copied() == Some(&blob["size"]),
-            "invalid planned site work",
-        )?;
-        bytes = bytes
-            .checked_add(number(blob, "size")?)
-            .ok_or("planned site bytes overflow")?;
-    }
-    require(
-        number(work, "site_bytes")? == bytes,
-        "invalid planned site bytes",
-    )?;
-    let by_key: BTreeMap<_, _> = assets
-        .iter()
-        .map(|a| (a["key"].as_str().unwrap(), a))
-        .collect();
-    let mut keys = BTreeSet::new();
-    bytes = 0;
-    for upload in array(work, "cdn_uploads")? {
-        let key = text(upload, "key")?;
-        require(keys.insert(key), "duplicate CDN work")?;
-        let asset = by_key.get(key).ok_or("unknown CDN work key")?;
-        require(
-            upload["size"] == asset["size"] && upload["sha256"] == asset["sha256"],
-            "CDN work mismatch",
-        )?;
-        let size = number(upload, "size")?;
-        let multipart = size > LIMIT as u64;
-        require(
-            upload["kind"] == if multipart { "Multipart" } else { "SinglePut" },
-            "wrong upload boundary",
-        )?;
-        let parts = if multipart {
-            json!([{"part_number":1,"offset":0,"length":LIMIT},{"part_number":2,"offset":LIMIT,"length":1}])
-        } else {
-            json!([])
-        };
-        require(upload["parts"] == parts, "wrong multipart boundary lengths")?;
-        bytes = bytes
-            .checked_add(size)
-            .ok_or("planned CDN bytes overflow")?;
-    }
-    require(
-        number(work, "cdn_bytes")? == bytes,
-        "invalid planned CDN bytes",
-    )
+    Ok(publication)
 }
 
 fn validate_origin(origin: &str) -> Result<()> {
     let url = reqwest::Url::parse(origin)?;
     require(
-        url.scheme() == "https"
+        (url.scheme() == "https"
+            || (url.scheme() == "http"
+                && url.host_str().is_some_and(|host| {
+                    host == "localhost"
+                        || host
+                            .trim_matches(&['[', ']'][..])
+                            .parse::<std::net::IpAddr>()
+                            .is_ok_and(|ip| ip.is_loopback())
+                })))
             && url.host_str().is_some()
             && url.username().is_empty()
             && url.password().is_none()
@@ -396,7 +318,7 @@ fn validate_origin(origin: &str) -> Result<()> {
             && url.fragment().is_none()
             && url.path() == "/"
             && !origin.ends_with('/'),
-        "requires trusted Dash ROOT origin, never /v0",
+        "requires trusted service root origin (loopback HTTP permitted), never /v0",
     )
 }
 fn inspector_argv(args: &Args, descriptor: &Value) -> Result<Vec<String>> {
@@ -418,9 +340,20 @@ fn inspector_argv(args: &Args, descriptor: &Value) -> Result<Vec<String>> {
         args.descriptor.display().to_string(),
     ])
 }
+fn loopback_origin(origin: &str) -> Result<bool> {
+    let url = reqwest::Url::parse(origin)?;
+    Ok(url.host_str().is_some_and(|host| {
+        host == "localhost"
+            || host
+                .trim_matches(&['[', ']'][..])
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    }))
+}
+
 fn validate_descriptor(args: &Args, descriptor: &Value) -> Result<Vec<String>> {
     require(
-        descriptor["schema"] == "dash.takeoff-e2e.fixture" && descriptor["schema_version"] == 1,
+        descriptor["schema"] == "dash.takeoff-e2e.fixture" && descriptor["schema_version"] == 2,
         "unsupported private descriptor",
     )?;
     for path in [&args.dash_root, &args.client, &args.descriptor] {
@@ -429,20 +362,64 @@ fn validate_descriptor(args: &Args, descriptor: &Value) -> Result<Vec<String>> {
             "Dash root, client and descriptor paths must be absolute, normalized and not symlinked",
         )?;
     }
+    let environment = match text(&descriptor["identity"], "config_class")? {
+        "app.config.DevConfig" => "dev",
+        "app.config.TestConfig" => "test",
+        _ => return Err("descriptor requires ordinary DevConfig or TestConfig".into()),
+    };
+    let database = text(&descriptor["identity"]["database"], "name")?;
+    if environment == "test" {
+        require(
+            database
+                .strip_prefix("dashdb_test_takeoff_boundary_")
+                .is_some_and(|suffix| {
+                    !suffix.is_empty()
+                        && suffix.len() <= 48
+                        && suffix.bytes().all(|byte| {
+                            byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_'
+                        })
+                }),
+            "TestConfig requires an explicitly owned dashdb_test_takeoff_boundary_<name> database",
+        )?;
+        for field in ["dash_origin", "daemon_origin", "site_origin"] {
+            require(
+                loopback_origin(text(descriptor, field)?)?,
+                "TestConfig endpoints must be loopback",
+            )?;
+        }
+        require(
+            loopback_origin(text(&descriptor["provider"], "cdn_origin")?)?,
+            "TestConfig CDN must be loopback",
+        )?;
+    }
     require(
         descriptor["identity"]["dash_root"]
             == args.dash_root.to_str().ok_or("non-UTF8 Dash root")?
             && descriptor["dash_origin"] == args.dash_origin
             && descriptor["identity"]["dash_origin"] == args.dash_origin
-            && descriptor["storage_environment"] == "dev"
+            && descriptor["storage_environment"] == environment
             && descriptor["target"] == "live"
             && descriptor["provider"]["prefix"]
-                == format!("{}/dev/assets-rev/", text(descriptor, "site")?)
-            && descriptor["provider"]["cdn_origin"] == "https://cdn.r2ware.dev",
-        "explicit attachment differs from owned dev descriptor",
+                == format!("{}/{environment}/assets-rev/", text(descriptor, "site")?),
+        "explicit attachment differs from owned configuration descriptor",
     )?;
     validate_origin(&args.dash_origin)?;
     validate_origin(text(descriptor, "site_origin")?)?;
+    validate_origin(text(descriptor, "daemon_origin")?)?;
+    validate_origin(text(&descriptor["provider"], "cdn_origin")?)?;
+    if let Some(path) = descriptor["ca_file"].as_str() {
+        let path = Path::new(path);
+        require(
+            path.is_absolute() && safe_path(path)? == path,
+            "CA file must be absolute and not symlinked",
+        )?;
+        reqwest::Certificate::from_pem_bundle(&fs::read(path)?)?;
+    } else {
+        require(
+            descriptor["ca_file"].is_null(),
+            "invalid descriptor CA file",
+        )?;
+    }
     for field in ["site_id", "owner_id", "target_id"] {
         require(
             number(descriptor, field)? > 0,
@@ -469,7 +446,7 @@ fn validate_inspection(
 ) -> Result<()> {
     require(
         value["schema"] == "dash.takeoff-e2e.inspection"
-            && value["schema_version"] == 1
+            && value["schema_version"] == 2
             && value["read_only"] == true
             && value["identity"] == descriptor["identity"]
             && [
@@ -489,18 +466,18 @@ fn validate_inspection(
         require(observed == expected, "inspector expected-generation race")?;
     }
     let releases = array(value, "releases")?;
-    let deployments = array(value, "deployments")?;
+    let publications = array(value, "publications")?;
     require(
-        ["release_id", "deployment_id", "public_root"]
+        ["release_id", "operation_id", "public_root"]
             .iter()
             .all(|key| value["selection"].get(*key).is_some()),
         "inspector selection observation incomplete",
     )?;
     let mut ids = BTreeSet::new();
-    for row in deployments {
+    for row in publications {
         require(
-            ids.insert(text(row, "deployment_id")?),
-            "duplicate fixture deployment identity",
+            ids.insert(text(row, "operation_id")?),
+            "duplicate fixture publication identity",
         )?;
     }
     let mut release_ids = BTreeSet::new();
@@ -518,7 +495,7 @@ fn validate_inspection(
             .find(|row| row["release_id"] == id)
             .ok_or("selected release not retained by inspector")?;
         require(
-            selected["deployment_id"] == value["selection"]["deployment_id"]
+            selected["operation_id"] == value["selection"]["operation_id"]
                 && value["selection"]["public_root"]
                     .as_str()
                     .is_some_and(|s| !s.is_empty()),
@@ -542,7 +519,8 @@ fn assert_dry(comparison: &Value, previous: &Inventory, expected: &Inventory) ->
         .map(String::as_str)
         .collect();
     require(
-        keys == BTreeSet::from(["added", "removed", "changed", "missing_bytes"])
+        keys == BTreeSet::from(["version", "added", "removed", "changed", "missing_bytes"])
+            && comparison["version"] == 1
             && ["added", "removed", "changed"]
                 .iter()
                 .all(|k| comparison[*k] == wanted[*k]),
@@ -551,38 +529,56 @@ fn assert_dry(comparison: &Value, previous: &Inventory, expected: &Inventory) ->
     number(comparison, "missing_bytes")?;
     Ok(())
 }
-fn completion(stdout: &str) -> Result<[u64; 4]> {
+#[derive(Debug, PartialEq)]
+struct Completion {
+    counts: [u64; 4],
+    upload_id: String,
+    operation_id: String,
+}
+
+fn completion(stdout: &str) -> Result<Completion> {
     let words: Vec<_> = stdout.split_whitespace().collect();
     require(
-        words.len() == 13
+        words.len() == 17
             && words[0] == "published"
             && words[2..4] == ["site", "files"]
             && words[5..7] == ["blobs", "uploaded),"]
             && words[8..10] == ["cdn", "assets"]
-            && words[11..13] == ["multipart", "chunks)"],
-        "CLI did not acknowledge published success (staged is not acceptance)",
+            && words[11..14] == ["multipart", "chunks);", "upload_id:"]
+            && words[15] == "operation_id:",
+        "CLI did not acknowledge published success with correlated identities",
     )?;
-    Ok([
-        words[1].parse()?,
-        words[4]
-            .strip_prefix('(')
-            .ok_or("missing blob count")?
-            .parse()?,
-        words[7].parse()?,
-        words[10]
-            .strip_prefix('(')
-            .ok_or("missing multipart count")?
-            .parse()?,
-    ])
-}
-fn kinds<'a>(rows: impl Iterator<Item = &'a Value>) -> Result<BTreeSet<String>> {
-    let mut result = BTreeSet::new();
-    for row in rows.filter(|d| d["state"] == "committed") {
-        for upload in array(&row["planned_work"], "cdn_uploads")? {
-            result.insert(text(upload, "kind")?.to_owned());
-        }
+    let upload_id = words[14]
+        .strip_suffix(';')
+        .ok_or("missing upload delimiter")?;
+    let operation_id = words[16];
+    for id in [upload_id, operation_id] {
+        let parsed = uuid::Uuid::parse_str(id)?;
+        require(
+            parsed.get_version_num() == 4 && parsed.to_string() == id,
+            "invalid CLI UUID v4",
+        )?;
     }
-    Ok(result)
+    require(
+        upload_id != operation_id,
+        "CLI upload and operation identities must differ",
+    )?;
+    Ok(Completion {
+        counts: [
+            words[1].parse()?,
+            words[4]
+                .strip_prefix('(')
+                .ok_or("missing blob count")?
+                .parse()?,
+            words[7].parse()?,
+            words[10]
+                .strip_prefix('(')
+                .ok_or("missing multipart count")?
+                .parse()?,
+        ],
+        upload_id: upload_id.to_owned(),
+        operation_id: operation_id.to_owned(),
+    })
 }
 
 struct Umask(libc::mode_t);
@@ -682,8 +678,8 @@ impl AttachedRun {
             inspector: None,
             pending_before: None,
             overmind: PathBuf::from("overmind"),
-            evidence: json!({"schema":"takeoff.attached-dev-evidence","schema_version":1,"status":"running","phase":"inputs","commands":[],"scenarios":[],
-                "accounting":"planned_not_measured_wire_bytes; CLI completed upload counts; not packet capture", "publication_attempted":false,
+            evidence: json!({"schema":"takeoff.attached-dev-evidence","schema_version":2,"status":"running","phase":"inputs","commands":[],"scenarios":[],
+                "accounting":"observed Dash manifests/outcomes and actual CLI completed counts; not daemon plans or packet capture", "publication_attempted":false,
                 "external_evidence":{"runtime_readiness":{"status":"deferred","verified":false},"provider_readiness":{"status":"deferred","verified":false},"provider_failure_diagnostics":{"status":"deferred","verified":false}},"limitations":DEFERRED}),
             http: Client::builder()
                 .no_proxy()
@@ -698,15 +694,19 @@ impl AttachedRun {
         fn redact(value: &Value, token: &str, descriptor: &Value) -> Value {
             match value {
                 Value::String(s) => {
-                    let safe_origin = s == "https://cdn.r2ware.dev"
-                        || ["dash_origin", "site_origin"]
+                    let safe_origin = descriptor["provider"]["cdn_origin"].as_str() == Some(s)
+                        || ["dash_origin", "daemon_origin", "site_origin"]
                             .iter()
                             .any(|k| descriptor[*k].as_str() == Some(s));
                     let canonical =
                         descriptor["provider"]["prefix"]
                             .as_str()
                             .is_some_and(|prefix| {
-                                let base = format!("https://cdn.r2ware.dev/{}", encode(prefix));
+                                let base = format!(
+                                    "{}/{}",
+                                    descriptor["provider"]["cdn_origin"].as_str().unwrap_or(""),
+                                    encode(prefix)
+                                );
                                 s.strip_prefix(&base).is_some_and(|tail| {
                                     tail.get(..64).is_some_and(|sha| {
                                         sha.as_bytes().iter().all(u8::is_ascii_hexdigit)
@@ -791,8 +791,9 @@ impl AttachedRun {
         ] {
             command.env_remove(key);
         }
+        let ca_file = self.descriptor["ca_file"].as_str().unwrap_or(CA_BUNDLE);
         for key in ["REQUESTS_CA_BUNDLE", "SSL_CERT_FILE", "AWS_CA_BUNDLE"] {
-            command.env(key, CA_BUNDLE);
+            command.env(key, ca_file);
         }
         if authenticated {
             command.env("DASH_API_TOKEN", &self.token);
@@ -854,7 +855,11 @@ impl AttachedRun {
         Ok(stdout)
     }
     fn inspect(&mut self, expected: Option<u64>) -> Result<Value> {
-        let mut argv = vec![self.overmind.display().to_string(), "run".to_owned()];
+        let mut argv = match text(&self.descriptor["identity"], "config_class")? {
+            "app.config.DevConfig" => vec![self.overmind.display().to_string(), "run".to_owned()],
+            "app.config.TestConfig" => Vec::new(),
+            _ => return Err("inspector requires ordinary DevConfig or TestConfig".into()),
+        };
         argv.extend(
             self.inspector
                 .as_ref()
@@ -883,7 +888,11 @@ impl AttachedRun {
         argv.extend_from_slice(arguments);
         argv.extend([
             "--url".into(),
-            self.args.dash_origin.clone(),
+            if verb == "push" {
+                text(&self.descriptor, "daemon_origin")?.to_owned()
+            } else {
+                self.args.dash_origin.clone()
+            },
             "--site".into(),
             text(&self.descriptor, "site")?.to_owned(),
             "--target".into(),
@@ -926,25 +935,35 @@ impl AttachedRun {
         }
         let observed = self.inspect(None)?;
         if let Some(before) = &self.pending_before {
-            let previous: BTreeSet<_> = array(before, "deployments")?
+            let previous: BTreeSet<_> = array(before, "publications")?
                 .iter()
-                .map(|d| text(d, "deployment_id"))
+                .map(|value| text(value, "operation_id"))
                 .collect::<Result<_>>()?;
-            let new: Vec<_> = array(&observed, "deployments")?
+            let new: Vec<_> = array(&observed, "publications")?
                 .iter()
-                .filter(|d| {
-                    !d["deployment_id"]
+                .filter(|value| {
+                    !value["operation_id"]
                         .as_str()
                         .is_some_and(|id| previous.contains(id))
                 })
                 .collect();
-            self.evidence["failure_observation"] = json!({"read_only":true,"new_deployment_count":new.len(),"deployment_id":if new.len()==1 { new[0]["deployment_id"].clone() } else { Value::Null },"provider_diagnostics":{"status":"deferred","verified":false,"reason":DEFERRED}});
+            self.evidence["failure_observation"] = json!({"read_only":true,"new_publication_count":new.len(),"operation_id":if new.len()==1 { new[0]["operation_id"].clone() } else { Value::Null },"provider_diagnostics":{"status":"unobserved","verified":false,"reason":DEFERRED}});
         }
         Ok(())
     }
     fn execute(&mut self) -> Result<()> {
         self.descriptor = serde_json::from_str(&private_text(&self.args.descriptor)?)?;
         let inspector = validate_descriptor(&self.args, &self.descriptor)?;
+        if let Some(path) = self.descriptor["ca_file"].as_str() {
+            let mut builder = Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(60));
+            for certificate in reqwest::Certificate::from_pem_bundle(&fs::read(path)?)? {
+                builder = builder.add_root_certificate(certificate);
+            }
+            self.http = builder.build()?;
+        }
         self.token = match std::env::var("DASH_API_TOKEN") {
             Ok(token) if !token.is_empty() => token,
             _ => private_text(Path::new(text(&self.descriptor, "token_file")?))?
@@ -962,6 +981,7 @@ impl AttachedRun {
             "target",
             "storage_environment",
             "dash_origin",
+            "daemon_origin",
             "site_origin",
         ] {
             fixture.insert(key.into(), self.descriptor[key].clone());
@@ -971,6 +991,22 @@ impl AttachedRun {
         self.evidence["client"] = json!(self.args.client);
         self.evidence["client_sha256"] = json!(digest(&fs::read(&self.args.client)?));
         self.phase("preflight")?;
+        let daemon_status = self
+            .http
+            .get(format!(
+                "{}/v1/websites/{}/uploads/00000000-0000-4000-8000-000000000001",
+                text(&self.descriptor, "daemon_origin")?,
+                text(&self.descriptor, "site")?,
+            ))
+            .send()?
+            .status()
+            .as_u16();
+        self.evidence["daemon_missing_token_status"] = json!(daemon_status);
+        self.save()?;
+        require(
+            daemon_status == 401,
+            "authenticated daemon /v1 routing unavailable: expected missing-token 401",
+        )?;
         let mut current = self.inspect(None)?;
         let listing: Value = serde_json::from_str(&self.cli("releases", &[])?)?;
         assert_listing(&listing, &current)?;
@@ -984,10 +1020,7 @@ impl AttachedRun {
             return Ok(());
         }
         let source = self.args.run_dir.join("source");
-        let mut known_site = BTreeSet::new();
-        let mut known_cdn = BTreeSet::new();
         let mut initial_a: Option<(Inventory, Vec<Value>, Value)> = None;
-        let mut dry_comparison = Value::Null;
         let mut previous_expected = Inventory::new();
         for (label, revision) in [
             ("initial-A", "A"),
@@ -1006,7 +1039,7 @@ impl AttachedRun {
             require(before == current, "fixture changed between phases")?;
             if revision == "B" {
                 self.phase("dry-run-B")?;
-                dry_comparison = serde_json::from_str(&self.cli(
+                let dry_comparison: Value = serde_json::from_str(&self.cli(
                     "push",
                     &[
                         source.display().to_string(),
@@ -1019,7 +1052,7 @@ impl AttachedRun {
                 let after = self.inspect(Some(generation(&before)?))?;
                 require(
                     before == after,
-                    "dry run changed fixture selection/deployments/sealed releases",
+                    "dry run changed fixture selection/publications/sealed releases",
                 )?;
                 let (a, assets, _) = initial_a.as_ref().ok_or("initial A missing")?;
                 let http = self.http(a, assets)?;
@@ -1043,73 +1076,32 @@ impl AttachedRun {
             )?;
             let completed = completion(&stdout)?;
             let after = self.inspect(Some(next_generation(&before)?))?;
-            let deployment = assert_publication(&self.descriptor, &expected, &before, &after)?;
-            let work = &deployment["planned_work"];
-            let missing = array(work, "missing_site_blobs")?;
-            let uploads = array(work, "cdn_uploads")?;
-            let parts: usize = uploads
+            let publication = assert_publication(&self.descriptor, &expected, &before, &after)?;
+            let assets = canonical_assets(&self.descriptor, &expected)?;
+            let unique_assets: BTreeSet<_> = assets
                 .iter()
-                .map(|u| u["parts"].as_array().map_or(0, Vec::len))
-                .sum();
+                .map(|asset| asset["url"].as_str().unwrap())
+                .collect();
             require(
-                completed
-                    == [
-                        public_inventory(&expected, "site").len() as u64,
-                        missing.len() as u64,
-                        5,
-                        parts as u64,
-                    ],
-                "CLI completion counts differ from canonical planned work",
-            )?;
-            require(
-                !missing
-                    .iter()
-                    .any(|b| known_site.contains(b["sha256"].as_str().unwrap()))
-                    && !uploads
-                        .iter()
-                        .any(|u| known_cdn.contains(u["key"].as_str().unwrap())),
-                "already verified content uploaded again",
+                completed.upload_id == text(publication, "upload_id")?
+                    && completed.operation_id == text(publication, "operation_id")?
+                    && completed.counts[0] == public_inventory(&expected, "site").len() as u64
+                    && completed.counts[2] == unique_assets.len() as u64,
+                "CLI completion differs from recorded Dash publication",
             )?;
             if label == "repeat-A" {
                 require(
-                    work["site_bytes"] == 0
-                        && work["cdn_bytes"] == 0
-                        && missing.is_empty()
-                        && uploads.is_empty(),
-                    "repeat uploaded file payload",
+                    completed.counts[1] == 0 && completed.counts[3] == 0,
+                    "repeat uploaded site payload or multipart chunks",
                 )?;
             }
-            if revision == "B" {
-                require(
-                    number(&dry_comparison, "missing_bytes")?
-                        == number(work, "site_bytes")? + number(work, "cdn_bytes")?,
-                    "dry-run missing bytes differ from actual stored plan",
-                )?;
-            }
-            if revision == "rename" {
-                require(
-                    missing
-                        .iter()
-                        .all(|b| b["sha256"] == expected["downloads.html"]["sha256"])
-                        && uploads.is_empty(),
-                    "rename uploaded reused content",
-                )?;
-            }
-            let assets = array(&deployment["inventory"], "assets")?;
-            let http = self.http(&expected, assets)?;
+            let http = self.http(&expected, &assets)?;
             require(
                 self.inspect(Some(generation(&after)?))? == after,
                 "publication/readback race",
             )?;
-            self.evidence["scenarios"].as_array_mut().unwrap().push(json!({"scenario":label,"selection":after["selection"],"deployment_id":deployment["deployment_id"],"stdout":stdout.trim(),"planned_work":work,"http":http}));
+            self.evidence["scenarios"].as_array_mut().unwrap().push(json!({"scenario":label,"selection":after["selection"],"operation_id":publication["operation_id"],"upload_id":publication["upload_id"],"manifest":publication["manifest"],"stdout":stdout.trim(),"cli_counts":completed.counts,"http":http}));
             self.save()?;
-            known_site.extend(
-                expected
-                    .values()
-                    .filter(|v| v["route"] == "site")
-                    .map(|v| v["sha256"].as_str().unwrap().to_owned()),
-            );
-            known_cdn.extend(assets.iter().map(|a| a["key"].as_str().unwrap().to_owned()));
             if initial_a.is_none() {
                 initial_a = Some((expected.clone(), assets.clone(), after["selection"].clone()));
             }
@@ -1138,7 +1130,7 @@ impl AttachedRun {
             "rollback did not select retained A",
         )?;
         require(
-            after["deployments"] == before["deployments"]
+            after["publications"] == before["publications"]
                 && after["releases"] == before["releases"],
             "rollback created upload/release work or changed sealed history",
         )?;
@@ -1147,25 +1139,7 @@ impl AttachedRun {
             self.inspect(Some(generation(&after)?))? == after,
             "rollback/readback race",
         )?;
-        self.evidence["scenarios"].as_array_mut().unwrap().push(json!({"scenario":"rollback-A","intent":intent,"selection":after["selection"],"outcome":rolled,"http":http,"new_deployments":0,"new_releases":0,"upload_payload":0,"upload_accounting":"retained selection only; unchanged fixture deployment/release observations; not packet capture"}));
-        let run_ids: BTreeSet<_> = self.evidence["scenarios"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|s| s["deployment_id"].as_str())
-            .collect();
-        let deployments = array(&after, "deployments")?;
-        let this_run = kinds(deployments.iter().filter(|d| {
-            d["deployment_id"]
-                .as_str()
-                .is_some_and(|id| run_ids.contains(id))
-        }))?;
-        let historical = kinds(deployments.iter())?;
-        self.evidence["provider_transfer_coverage"] = json!({"this_run_committed_plan_kinds":this_run,"fixture_historical_committed_plan_kinds":historical,"warm_reuse_allowed":true});
-        require(
-            historical == BTreeSet::from(["Multipart".to_owned(), "SinglePut".to_owned()]),
-            "provider single-PUT/multipart prerequisite remains unproven in this owned fixture",
-        )?;
+        self.evidence["scenarios"].as_array_mut().unwrap().push(json!({"scenario":"rollback-A","intent":intent,"selection":after["selection"],"outcome":rolled,"http":http,"new_publications":0,"new_releases":0,"upload_accounting":"retained selection only; unchanged observed Dash publications/releases; not packet capture"}));
         self.evidence["status"] = json!("passed");
         self.phase("complete")
     }

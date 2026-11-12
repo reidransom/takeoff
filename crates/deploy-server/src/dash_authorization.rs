@@ -134,6 +134,15 @@ impl Dash {
             .to_str()
             .expect("validated service identifier")
     }
+    pub async fn preflight(&self) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let response = self.client.get(self.origin.join("hello")?).send().await;
+        if !response.is_ok_and(|reply| reply.status() == reqwest::StatusCode::OK) {
+            return Err(
+                "Dash API unavailable or untrusted; check --dash-origin and --dash-ca-file".into(),
+            );
+        }
+        Ok(())
+    }
     pub fn client_header(headers: &HeaderMap) -> Result<HeaderValue> {
         if headers
             .keys()
@@ -249,15 +258,18 @@ impl Dash {
         &self,
         record: &crate::upload_sessions::Record,
     ) -> Result<Option<crate::handoff::Acknowledgement>> {
-        Ok(self.publication(record).await?.and_then(|publication| {
-            let handoff = publication.handoff;
+        let handoff = match self.publication(record).await? {
+            Some(publication) => publication.handoff,
+            None => return self.retention_ack(record).await,
+        };
+        Ok(
             (handoff.state == "released").then_some(crate::handoff::Acknowledgement {
                 namespace: handoff.namespace,
                 upload_id: handoff.upload_id,
                 inventory_id: handoff.inventory_id,
                 state: handoff.state,
-            })
-        }))
+            }),
+        )
     }
 }
 fn valid_timestamp(s: &str) -> bool {

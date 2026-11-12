@@ -36,14 +36,11 @@ fn unquote(path: &str) -> String {
 
 #[test]
 fn published_http_checks_aliases_mime_encoded_paths_privacy_and_digest() {
-    let (_, expected, _, after) = super::observation();
+    let (descriptor, expected, _, _) = super::observation();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     listener.set_nonblocking(true).unwrap();
-    let mut assets = after["deployments"][0]["inventory"]["assets"]
-        .as_array()
-        .unwrap()
-        .clone();
+    let mut assets = canonical_assets(&descriptor, &expected).unwrap();
     for asset in &mut assets {
         asset["url"] = json!(format!("{origin}/cdn/{}", asset["key"].as_str().unwrap()));
     }

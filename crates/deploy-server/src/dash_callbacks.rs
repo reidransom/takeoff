@@ -283,6 +283,49 @@ impl Dash {
         publication_response(status, &bytes, &expectation(record), true).map(Some)
     }
 
+    /// Observe closed-scope retention, never infer release from a missing operation.
+    pub async fn retention_ack(
+        &self,
+        record: &Record,
+    ) -> Result<Option<crate::handoff::Acknowledgement>> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Retention {
+            version: u64,
+            operation_id: String,
+            website_id: u64,
+            target: String,
+            handoff: deploy_core::publication::PublicationHandoff,
+        }
+        let url = self.callback_url(record, &format!("uploads/{}/retention", record.upload_id))?;
+        let (status, bytes) =
+            bounded_response(self.callback_request(Method::GET, url, None)?).await?;
+        if status != StatusCode::OK {
+            return Err(unavailable());
+        }
+        let receipt: Retention = strict_json(&bytes).map_err(|_| unavailable())?;
+        let handoff = receipt.handoff;
+        if receipt.version != 1
+            || receipt.operation_id != record.operation_id
+            || receipt.website_id != record.binding.website_id
+            || receipt.target != record.binding.target
+            || handoff.namespace != record.binding.storage_policy.handoff_namespace
+            || handoff.upload_id != record.upload_id
+            || handoff.inventory_id != record.inventory_id
+            || !matches!(handoff.state.as_str(), "held" | "released")
+        {
+            return Err(unavailable());
+        }
+        Ok(
+            (handoff.state == "released").then_some(crate::handoff::Acknowledgement {
+                namespace: handoff.namespace,
+                upload_id: handoff.upload_id,
+                inventory_id: handoff.inventory_id,
+                state: handoff.state,
+            }),
+        )
+    }
+
     pub async fn recover(&self, headers: &HeaderMap, record: &Record) -> Result<Publication> {
         #[derive(Serialize)]
         struct Recovery<'a> {

@@ -17,61 +17,42 @@ fn expected(revision: &str) -> Inventory {
 fn observation() -> (Value, Inventory, Value, Value) {
     let expected = expected("A");
     let descriptor = json!({"site":"owned","provider":{"prefix":"owned/dev/assets-rev/","cdn_origin":"https://cdn.r2ware.dev"}});
-    let assets: Vec<_> = expected.iter().filter(|(_,v)| v["route"] == "cdn").map(|(path,v)| {
-        let key = format!("owned/dev/assets-rev/{}-{}",v["sha256"].as_str().unwrap(),Path::new(path).file_name().unwrap().to_str().unwrap());
-        json!({"path":path,"size":v["size"],"sha256":v["sha256"],"url":format!("https://cdn.r2ware.dev/{key}"),"key":key})
-    }).collect();
+    let assets = canonical_assets(&descriptor, &expected).unwrap();
     let public = public_inventory(&expected, "site");
     let files: Vec<_> = public
         .iter()
-        .map(|(p, v)| json!({"path":p,"size":v["size"],"sha256":v["sha256"]}))
+        .map(|(path, entry)| json!({"path":path,"size":entry["size"],"sha256":entry["sha256"]}))
         .collect();
-    let urls: BTreeSet<_> = assets.iter().map(|a| a["url"].as_str().unwrap()).collect();
-    let manifest = json!({"version":1,"site":"owned","target":"live","upload_id":"client-candidate","files":files,"assets":urls});
+    let urls: BTreeSet<_> = assets
+        .iter()
+        .map(|asset| asset["url"].as_str().unwrap())
+        .collect();
+    let upload = "00000000-0000-4000-8000-000000000001";
+    let operation = "00000000-0000-4000-8000-000000000002";
+    let manifest = json!({"version":1,"site":"owned","target":"live","upload_id":upload,
+        "files":files,"private_files":[],"assets":urls});
     let mut snapshot: BTreeMap<_, _> = public
         .iter()
-        .map(|(p, v)| {
+        .map(|(path, entry)| {
             (
-                format!("public/{p}"),
-                json!({"size":v["size"],"sha256":v["sha256"],"mode":292}),
+                format!("public/{path}"),
+                json!({"size":entry["size"],"sha256":entry["sha256"],"mode":292}),
             )
         })
         .collect();
     snapshot.insert(
         "release.json".into(),
-        json!({"size":4,"sha256":"internal","mode":292}),
+        json!({"size":4,"sha256":"internal","mode":256}),
     );
-    let deployment = json!({"deployment_id":"deployment","upload_id":"server-upload","state":"committed","expected_generation":14,
-        "prior_release_id":5,"admitted_release_id":19,"inventory":{"manifest":manifest,"assets":assets,"cdn_blobs":assets},
-        "outcome":{"state":"committed","release_id":19,"manifest":manifest},
-        "planned_work":{"accounting":"planned_not_measured_wire_bytes","missing_site_blobs":[],"cdn_uploads":[],"site_bytes":0,"cdn_bytes":0}});
+    let publication = json!({"operation_id":operation,"upload_id":upload,"state":"committed",
+        "result":"succeeded","expected_generation":14,"generation":15,"prior_release_id":5,
+        "release_id":19,"manifest":manifest});
     let before =
-        json!({"selection":{"generation":14,"release_id":5},"deployments":[],"releases":[]});
-    let after = json!({"selection":{"generation":15,"release_id":19,"deployment_id":"deployment"},"deployments":[deployment],
-        "releases":[{"release_id":19,"manifest":manifest,"upload_id":"server-upload","candidate_id":"client-candidate","deployment_id":"deployment","snapshot":snapshot}]});
+        json!({"selection":{"generation":14,"release_id":5},"publications":[],"releases":[]});
+    let after = json!({"selection":{"generation":15,"release_id":19,"operation_id":operation},
+        "publications":[publication],"releases":[{"release_id":19,"manifest":manifest,
+        "upload_id":null,"candidate_id":upload,"operation_id":operation,"snapshot":snapshot}]});
     (descriptor, expected, before, after)
-}
-fn cold_work(expected: &Inventory, assets: &[Value]) -> Value {
-    let unique: BTreeMap<_, _> = expected
-        .values()
-        .filter(|v| v["route"] == "site")
-        .map(|v| (v["sha256"].as_str().unwrap(), v["size"].as_u64().unwrap()))
-        .collect();
-    let missing: Vec<_> = unique
-        .iter()
-        .map(|(sha, size)| json!({"sha256":sha,"size":size}))
-        .collect();
-    let unique_cdn: BTreeMap<_, _> = assets
-        .iter()
-        .map(|a| (a["key"].as_str().unwrap(), a))
-        .collect();
-    let uploads: Vec<_> = unique_cdn.values().map(|a| {
-        let multipart = a["size"].as_u64().unwrap() > LIMIT as u64;
-        json!({"key":a["key"],"size":a["size"],"sha256":a["sha256"],"kind":if multipart {"Multipart"} else {"SinglePut"},
-            "parts":if multipart {json!([{"part_number":1,"offset":0,"length":LIMIT},{"part_number":2,"offset":LIMIT,"length":1}])} else {json!([])}})
-    }).collect();
-    json!({"accounting":"planned_not_measured_wire_bytes","site_bytes":unique.values().sum::<u64>(),
-        "cdn_bytes":uploads.iter().map(|u| u["size"].as_u64().unwrap()).sum::<u64>(),"missing_site_blobs":missing,"cdn_uploads":uploads})
 }
 fn write_private(path: &Path, contents: &str) {
     fs::write(path, contents).unwrap();
@@ -93,22 +74,42 @@ fn args(root: &Path) -> Args {
     }
 }
 fn fixture(args: &Args) -> Value {
-    json!({"schema":"dash.takeoff-e2e.fixture","schema_version":1,
-        "identity":{"dash_root":args.dash_root,"dash_origin":args.dash_origin,"instance":"owned","database":{"name":"dashdb_owned"}},
-        "dash_origin":args.dash_origin,"site_origin":"https://owned.invalid","storage_environment":"dev","target":"live","site":"owned",
+    json!({"schema":"dash.takeoff-e2e.fixture","schema_version":2,
+        "identity":{"config_class":"app.config.DevConfig","storage_environment":"dev","dash_root":args.dash_root,"dash_origin":args.dash_origin,"instance":"owned","database":{"name":"dashdb_owned"}},
+        "dash_origin":args.dash_origin,"daemon_origin":"http://127.0.0.1:9417","ca_file":null,
+        "site_origin":"https://owned.invalid","storage_environment":"dev","target":"live","site":"owned",
         "site_id":1,"owner_id":2,"target_id":3,"token_file":args.dash_root.join("token"),
         "provider":{"prefix":"owned/dev/assets-rev/","cdn_origin":"https://cdn.r2ware.dev","bucket":"r2ware-public-html"},
         "inspector":{"argv":[args.dash_root.join(".venv/bin/python"),args.dash_root.join("scripts/setup_takeoff_e2e.py"),"inspect","--instance","owned","--database","dashdb_owned","--descriptor",args.descriptor]}})
 }
 fn inspection(descriptor: &Value) -> Value {
-    json!({"schema":"dash.takeoff-e2e.inspection","schema_version":1,"read_only":true,"identity":descriptor["identity"],
+    json!({"schema":"dash.takeoff-e2e.inspection","schema_version":2,"read_only":true,"identity":descriptor["identity"],
         "site":"owned","site_id":1,"target":"live","target_id":3,"storage_environment":"dev","provider_prefix":"owned/dev/assets-rev/",
-        "selection":{"release_id":null,"generation":0,"deployment_id":null,"public_root":null},"deployments":[],"releases":[]})
+        "selection":{"release_id":null,"generation":0,"operation_id":null,"public_root":null},"publications":[],"releases":[]})
 }
+fn authenticated_daemon_origin() -> &'static str {
+    static ORIGIN: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut request = [0; 4096];
+                let size = stream.read(&mut request).unwrap();
+                assert!(size > 0);
+                stream.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            }
+        });
+        origin
+    });
+    &ORIGIN
+}
+
 fn prepared(root: &Path) -> AttachedRun {
     let mut args = args(root);
     prepare_outputs(&mut args).unwrap();
-    let descriptor = fixture(&args);
+    let mut descriptor = fixture(&args);
+    descriptor["daemon_origin"] = json!(authenticated_daemon_origin());
     write_private(&args.descriptor, &descriptor.to_string());
     write_private(&root.join("token"), "private-token\n");
     script(&args.client,"test \"$1\" = releases\ntest -n \"$DASH_API_TOKEN\"\nprintf '%s\\n' '{\"release_id\":null,\"generation\":0,\"releases\":[]}'");
@@ -176,7 +177,7 @@ fn diagnostics_redact_tokens_credentials_and_unsigned_capability_paths() {
 }
 #[test]
 fn historical_content_modes_manifests_and_presence_are_immutable() {
-    let before = json!({"releases":[{"release_id":8,"snapshot":{"public/a":{"mode":292,"sha256":"old"}},"manifest":{"files":[]}}]});
+    let before = json!({"publications":[],"releases":[{"release_id":8,"snapshot":{"public/a":{"mode":292,"sha256":"old"}},"manifest":{"files":[]}}]});
     assert_history(&before, &before).unwrap();
     for pointer in [
         "/releases/0/snapshot/public~1a/mode",
@@ -187,147 +188,89 @@ fn historical_content_modes_manifests_and_presence_are_immutable() {
         *after.pointer_mut(pointer).unwrap() = json!("changed");
         assert!(assert_history(&before, &after).is_err());
     }
-    assert!(assert_history(&before, &json!({"releases":[]})).is_err());
+    assert!(assert_history(&before, &json!({"publications":[],"releases":[]})).is_err());
 }
 #[test]
-fn warm_storage_is_valid_and_competing_generation_or_deployment_fails() {
-    let (d, e, b, a) = observation();
-    assert_eq!(
-        assert_publication(&d, &e, &b, &a).unwrap()["planned_work"]["site_bytes"],
-        0
-    );
-    let mut race = a.clone();
-    race["selection"]["generation"] = json!(16);
-    assert!(assert_publication(&d, &e, &b, &race)
-        .unwrap_err()
-        .to_string()
-        .contains("generation race"));
-    let mut race = a.clone();
-    let mut competing = race["deployments"][0].clone();
-    competing["deployment_id"] = json!("other");
-    race["deployments"].as_array_mut().unwrap().push(competing);
-    assert!(assert_publication(&d, &e, &b, &race)
-        .unwrap_err()
-        .to_string()
-        .contains("single-writer race"));
+fn committed_publications_require_exact_generation_and_unique_new_operation() {
+    let (descriptor, expected, before, after) = observation();
+    assert_publication(&descriptor, &expected, &before, &after).unwrap();
     for pointer in [
-        "/deployments/0/expected_generation",
-        "/deployments/0/prior_release_id",
-        "/deployments/0/admitted_release_id",
-        "/selection/deployment_id",
+        "/selection/generation",
+        "/selection/operation_id",
+        "/publications/0/expected_generation",
+        "/publications/0/prior_release_id",
+        "/publications/0/release_id",
+        "/publications/0/result",
+        "/publications/0/state",
     ] {
-        let mut race = a.clone();
-        *race.pointer_mut(pointer).unwrap() = json!("foreign");
-        assert!(assert_publication(&d, &e, &b, &race).is_err(), "{pointer}");
+        let mut changed = after.clone();
+        *changed.pointer_mut(pointer).unwrap() = json!("foreign");
+        assert!(
+            assert_publication(&descriptor, &expected, &before, &changed).is_err(),
+            "{pointer}"
+        );
     }
-}
-#[test]
-fn client_candidate_and_server_upload_identities_are_separate() {
-    let (d, e, b, a) = observation();
-    let deployment = assert_publication(&d, &e, &b, &a).unwrap();
-    assert_ne!(
-        deployment["upload_id"],
-        deployment["inventory"]["manifest"]["upload_id"]
-    );
-    for field in ["candidate_id", "upload_id", "deployment_id"] {
-        let mut changed = a.clone();
-        changed["releases"][0][field] = json!("foreign");
-        assert!(assert_publication(&d, &e, &b, &changed)
-            .unwrap_err()
-            .to_string()
-            .contains("client/server upload identity"));
-    }
-    let mut changed = a.clone();
-    changed["deployments"][0]["inventory"]["manifest"]["upload_id"] = json!("");
-    assert!(assert_publication(&d, &e, &b, &changed)
-        .unwrap_err()
-        .to_string()
-        .contains("canonical manifest identity"));
-}
-#[test]
-fn exact_manifests_namespaces_sealed_envelopes_and_canonical_urls_are_enforced() {
-    let (d, e, b, a) = observation();
-    let mut changed = a.clone();
-    changed["deployments"][0]["inventory"]["manifest"]["files"]
+    let mut changed = after.clone();
+    let mut competing = changed["publications"][0].clone();
+    competing["operation_id"] = json!("other");
+    changed["publications"]
         .as_array_mut()
         .unwrap()
-        .pop();
-    assert!(assert_publication(&d, &e, &b, &changed)
-        .unwrap_err()
-        .to_string()
-        .contains("site manifest"));
-    let mut changed = a.clone();
-    changed["deployments"][0]["inventory"]["assets"][0]["key"] =
-        json!("foreign/dev/assets-rev/object");
-    assert!(assert_publication(&d, &e, &b, &changed).is_err());
-    let mut changed = a.clone();
-    changed["deployments"][0]["inventory"]["assets"][0]["url"] =
-        json!("https://cdn.r2ware.dev/key?signature=secret");
-    assert!(assert_publication(&d, &e, &b, &changed).is_err());
-    let mut changed = a.clone();
+        .push(competing);
+    assert!(assert_publication(&descriptor, &expected, &before, &changed).is_err());
+}
+
+#[test]
+fn retained_releases_correlate_by_publication_without_a_legacy_upload() {
+    let (descriptor, expected, before, after) = observation();
+    let publication = assert_publication(&descriptor, &expected, &before, &after).unwrap();
+    assert_eq!(
+        publication["upload_id"],
+        publication["manifest"]["upload_id"]
+    );
+    assert!(after["releases"][0]["upload_id"].is_null());
+    for field in ["candidate_id", "operation_id", "upload_id"] {
+        let mut changed = after.clone();
+        changed["releases"][0][field] = json!("foreign");
+        assert!(assert_publication(&descriptor, &expected, &before, &changed).is_err());
+    }
+}
+
+#[test]
+fn exact_manifests_and_sealed_envelopes_exclude_unobserved_transfer_plans() {
+    let (descriptor, expected, before, after) = observation();
+    for pointer in [
+        "/publications/0/manifest/files",
+        "/publications/0/manifest/private_files",
+        "/publications/0/manifest/assets",
+    ] {
+        let mut changed = after.clone();
+        *changed.pointer_mut(pointer).unwrap() = json!([]);
+        if pointer.ends_with("private_files") {
+            *changed.pointer_mut(pointer).unwrap() = json!([{"path":"secret"}]);
+        }
+        assert!(assert_publication(&descriptor, &expected, &before, &changed).is_err());
+    }
+    let mut changed = after.clone();
     changed["releases"][0]["snapshot"]["token"] = json!({"sha256":"private"});
-    assert!(assert_publication(&d, &e, &b, &changed)
-        .unwrap_err()
-        .to_string()
-        .contains("private/config"));
-    let files = a["deployments"][0]["inventory"]["manifest"]["files"]
+    assert!(assert_publication(&descriptor, &expected, &before, &changed).is_err());
+    let files = after["publications"][0]["manifest"]["files"]
         .as_array()
         .unwrap();
     let mut duplicate = files.clone();
     duplicate.push(files[0].clone());
     assert!(files_by_path(&duplicate).is_err());
+    let mut wrong_namespace = descriptor.clone();
+    wrong_namespace["provider"]["prefix"] = json!("foreign/dev/assets-rev/");
+    assert!(assert_publication(&wrong_namespace, &expected, &before, &after).is_err());
 }
+
 #[test]
-fn cold_plans_deduplicate_payload_and_enforce_exact_multipart_accounting() {
-    let (d, e, b, mut a) = observation();
-    let assets = a["deployments"][0]["inventory"]["assets"]
-        .as_array()
-        .unwrap();
-    let work = cold_work(&e, assets);
-    assert_eq!(work["cdn_uploads"].as_array().unwrap().len(), 4);
-    assert_eq!(work["missing_site_blobs"].as_array().unwrap().len(), 18);
-    a["deployments"][0]["planned_work"] = work.clone();
-    assert_publication(&d, &e, &b, &a).unwrap();
-    for pointer in ["/site_bytes", "/cdn_bytes", "/accounting"] {
-        let mut wrong = work.clone();
-        *wrong.pointer_mut(pointer).unwrap() = json!("wrong");
-        assert!(assert_work(&e, assets_from(&a), &wrong).is_err());
-    }
-    let mut wrong = work.clone();
-    let uploads = wrong["cdn_uploads"].as_array_mut().unwrap();
-    uploads
-        .iter_mut()
-        .find(|u| u["kind"] == "Multipart")
-        .unwrap()["parts"][1]["length"] = json!(2);
-    assert!(assert_work(&e, assets_from(&a), &wrong)
-        .unwrap_err()
-        .to_string()
-        .contains("boundary lengths"));
-    for field in ["missing_site_blobs", "cdn_uploads"] {
-        let mut wrong = work.clone();
-        let first = wrong[field][0].clone();
-        wrong[field].as_array_mut().unwrap().push(first);
-        assert!(assert_work(&e, assets_from(&a), &wrong).is_err());
-    }
-    let mut wrong = work.clone();
-    wrong["cdn_uploads"]
-        .as_array_mut()
-        .unwrap()
-        .iter_mut()
-        .find(|u| u["size"] == LIMIT)
-        .unwrap()["kind"] = json!("Multipart");
-    assert!(assert_work(&e, assets_from(&a), &wrong).is_err());
-}
-fn assets_from(value: &Value) -> &[Value] {
-    value["deployments"][0]["inventory"]["assets"]
-        .as_array()
-        .unwrap()
-}
-#[test]
-fn exact_dry_run_deltas_and_cli_completion_cannot_accept_staging() {
+fn dry_run_deltas_and_real_cli_summary_require_version_and_correlated_ids() {
     let a = expected("A");
     let b = expected("B");
     let mut comparison = delta(&a, &b);
+    comparison["version"] = json!(1);
     comparison["missing_bytes"] = json!(0);
     assert_dry(&comparison, &a, &b).unwrap();
     comparison["extra"] = json!(false);
@@ -335,19 +278,18 @@ fn exact_dry_run_deltas_and_cli_completion_cannot_accept_staging() {
     comparison.as_object_mut().unwrap().remove("extra");
     comparison["changed"] = json!([]);
     assert!(assert_dry(&comparison, &a, &b).is_err());
-    assert_eq!(
-        completion(
-            "published 19 site files (18 blobs uploaded), 5 cdn assets (2 multipart chunks)\n"
-        )
-        .unwrap(),
-        [19, 18, 5, 2]
-    );
-    for stdout in [
-        "staged 19 site files (18 blobs uploaded), 5 cdn assets (2 multipart chunks)",
-        "published 19",
-        "published 19 site files (18 blobs uploaded), 5 cdn assets (2 multipart chunks) extra",
+    let stdout = "published 19 site files (18 blobs uploaded), 4 cdn assets (2 multipart chunks); upload_id: 00000000-0000-4000-8000-000000000001; operation_id: 00000000-0000-4000-8000-000000000002\n";
+    let completed = completion(stdout).unwrap();
+    assert_eq!(completed.counts, [19, 18, 4, 2]);
+    assert_eq!(completed.upload_id, "00000000-0000-4000-8000-000000000001");
+    for bad in [
+        stdout.replace("published", "staged"),
+        stdout.replace("000000000002", "000000000001"),
+        stdout.replace("4000", "3000"),
+        format!("{stdout} extra"),
+        "published 19 site files (18 blobs uploaded), 4 cdn assets (2 multipart chunks)".into(),
     ] {
-        assert!(completion(stdout).is_err());
+        assert!(completion(&bad).is_err());
     }
 }
 #[test]
@@ -361,6 +303,7 @@ fn explicit_attachment_rejects_foreign_checkout_origin_environment_and_inspector
         "/identity/dash_root",
         "/identity/dash_origin",
         "/dash_origin",
+        "/daemon_origin",
         "/storage_environment",
         "/target",
         "/provider/prefix",
@@ -381,6 +324,11 @@ fn explicit_attachment_rejects_foreign_checkout_origin_environment_and_inspector
     ] {
         assert!(validate_origin(origin).is_err(), "{origin}");
     }
+    validate_origin("http://127.0.0.1:9417").unwrap();
+    validate_origin("http://[::1]:9417").unwrap();
+    let mut wrong_ca = descriptor.clone();
+    wrong_ca["ca_file"] = json!(temporary.path().join("missing.pem"));
+    assert!(validate_descriptor(&args, &wrong_ca).is_err());
     for mode in [0o600, 0o644] {
         fs::set_permissions(&args.client, fs::Permissions::from_mode(mode)).unwrap();
         assert!(validate_descriptor(&args, &descriptor).is_err());
@@ -521,7 +469,7 @@ fn failure_observation_only_inspects_and_never_retries_or_fakes_provider_evidenc
     run.inspector = Some(inspector_argv(&run.args, &run.descriptor).unwrap());
     run.pending_before = Some(inspection(&run.descriptor));
     let mut observed = inspection(&run.descriptor);
-    observed["deployments"] = json!([{"deployment_id":"owned"}]);
+    observed["publications"] = json!([{"operation_id":"owned"}]);
     write_private(
         &temporary.path().join("inspection.json"),
         &observed.to_string(),
@@ -529,10 +477,7 @@ fn failure_observation_only_inspects_and_never_retries_or_fakes_provider_evidenc
     run.evidence["error"] = json!({"message":"original failure"});
     run.failure_diagnostics().unwrap();
     assert_eq!(run.evidence["commands"].as_array().unwrap().len(), 1);
-    assert_eq!(
-        run.evidence["failure_observation"]["deployment_id"],
-        "owned"
-    );
+    assert_eq!(run.evidence["failure_observation"]["operation_id"], "owned");
     assert_eq!(
         run.evidence["failure_observation"]["provider_diagnostics"]["verified"],
         false
@@ -609,4 +554,138 @@ fn command_environment_uses_verified_ca_no_proxy_and_scoped_authentication() {
     assert!(!fs::read_to_string(&run.args.evidence)
         .unwrap()
         .contains("private-token"));
+}
+
+#[test]
+fn cli_upload_and_dash_inspection_use_distinct_owned_origins() {
+    let temporary = tempfile::tempdir().unwrap();
+    let mut run = prepared(temporary.path());
+    run.descriptor = fixture(&run.args);
+    run.token = "private-token".into();
+    script(&run.args.client, "printf '%s\\n' \"$@\"");
+    let push = run
+        .cli("push", &["source".into(), "--dry-run".into()])
+        .unwrap();
+    assert!(push.contains("http://127.0.0.1:9417"));
+    assert!(!push.contains("https://dash.invalid"));
+    let releases = run.cli("releases", &[]).unwrap();
+    assert!(releases.contains("https://dash.invalid"));
+    assert!(!releases.contains("http://127.0.0.1:9417"));
+}
+
+#[test]
+fn custom_ca_is_scoped_to_child_environment_without_host_trust_mutation() {
+    let temporary = tempfile::tempdir().unwrap();
+    let mut run = prepared(temporary.path());
+    run.descriptor = fixture(&run.args);
+    let ca = temporary.path().join("owned-ca.pem");
+    run.descriptor["ca_file"] = json!(ca);
+    let check = temporary.path().join("ca-environment");
+    script(&check, "test \"$SSL_CERT_FILE\" = \"$REQUESTS_CA_BUNDLE\"\ntest \"$AWS_CA_BUNDLE\" = \"$REQUESTS_CA_BUNDLE\"\nprintf '%s' \"$SSL_CERT_FILE\"");
+    assert_eq!(
+        run.command(&[check.display().to_string()], temporary.path(), false)
+            .unwrap(),
+        ca.display().to_string(),
+    );
+    assert!(!ca.exists());
+}
+
+#[test]
+fn preflight_rejects_an_unauthenticated_daemon_before_inspection_or_publication() {
+    let temporary = tempfile::tempdir().unwrap();
+    let mut run = prepared(temporary.path());
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut descriptor = fixture(&run.args);
+    descriptor["daemon_origin"] = json!(format!("http://{}", listener.local_addr().unwrap()));
+    write_private(&run.args.descriptor, &descriptor.to_string());
+    let worker = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = [0; 4096];
+        let size = stream.read(&mut request).unwrap();
+        let request = String::from_utf8_lossy(&request[..size]).to_ascii_lowercase();
+        assert!(request.starts_with("get /v1/websites/owned/uploads/"));
+        assert!(!request.contains("authorization:"));
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .unwrap();
+    });
+    assert!(run
+        .execute()
+        .unwrap_err()
+        .to_string()
+        .contains("missing-token 401"));
+    worker.join().unwrap();
+    assert_eq!(run.evidence["daemon_missing_token_status"], 200);
+    assert!(run.evidence["commands"].as_array().unwrap().is_empty());
+    assert_eq!(run.evidence["publication_attempted"], false);
+}
+
+#[test]
+fn ordinary_test_config_accepts_only_owned_database_and_loopback_endpoints() {
+    let temporary = tempfile::tempdir().unwrap();
+    let mut args = args(temporary.path());
+    args.dash_origin = "https://127.0.0.1:9443".into();
+    script(&args.client, "exit 0");
+    let mut descriptor = fixture(&args);
+    descriptor["identity"]["config_class"] = json!("app.config.TestConfig");
+    descriptor["identity"]["storage_environment"] = json!("test");
+    descriptor["identity"]["database"]["name"] = json!("dashdb_test_takeoff_boundary_owned");
+    descriptor["storage_environment"] = json!("test");
+    descriptor["site_origin"] = json!("https://127.0.0.1:9444");
+    descriptor["provider"]["prefix"] = json!("owned/test/assets-rev/");
+    descriptor["provider"]["cdn_origin"] = json!("https://127.0.0.1:9445");
+    descriptor["inspector"]["argv"] = json!(inspector_argv(&args, &descriptor).unwrap());
+    validate_descriptor(&args, &descriptor).unwrap();
+    for pointer in [
+        "/identity/config_class",
+        "/identity/database/name",
+        "/storage_environment",
+        "/provider/prefix",
+    ] {
+        let mut invalid = descriptor.clone();
+        *invalid.pointer_mut(pointer).unwrap() = json!("foreign");
+        assert!(validate_descriptor(&args, &invalid).is_err(), "{pointer}");
+    }
+    for pointer in ["/site_origin", "/daemon_origin", "/provider/cdn_origin"] {
+        let mut invalid = descriptor.clone();
+        *invalid.pointer_mut(pointer).unwrap() = json!("https://remote.invalid");
+        assert!(validate_descriptor(&args, &invalid).is_err(), "{pointer}");
+    }
+}
+
+#[test]
+fn test_config_preflight_launches_original_inspector_without_overmind_or_dotenv() {
+    let temporary = tempfile::tempdir().unwrap();
+    let mut run = prepared(temporary.path());
+    run.args.dash_origin = "https://127.0.0.1:9443".into();
+    let mut descriptor = fixture(&run.args);
+    descriptor["identity"]["config_class"] = json!("app.config.TestConfig");
+    descriptor["identity"]["storage_environment"] = json!("test");
+    descriptor["identity"]["database"]["name"] = json!("dashdb_test_takeoff_boundary_owned");
+    descriptor["storage_environment"] = json!("test");
+    descriptor["daemon_origin"] = json!(authenticated_daemon_origin());
+    descriptor["site_origin"] = json!("https://127.0.0.1:9444");
+    descriptor["provider"]["prefix"] = json!("owned/test/assets-rev/");
+    descriptor["provider"]["cdn_origin"] = json!("https://127.0.0.1:9445");
+    let original_argv = inspector_argv(&run.args, &descriptor).unwrap();
+    descriptor["inspector"]["argv"] = json!(original_argv);
+    write_private(&run.args.descriptor, &descriptor.to_string());
+    let mut observed = inspection(&descriptor);
+    observed["storage_environment"] = descriptor["storage_environment"].clone();
+    observed["provider_prefix"] = descriptor["provider"]["prefix"].clone();
+    write_private(
+        &temporary.path().join("inspection.json"),
+        &observed.to_string(),
+    );
+    fs::create_dir_all(temporary.path().join(".venv/bin")).unwrap();
+    script(
+        &temporary.path().join(".venv/bin/python"),
+        "test \"$1\" = \"$PWD/scripts/setup_takeoff_e2e.py\"\ntest \"$2\" = inspect\ntest \"$5\" = --database\ntest \"$6\" = dashdb_test_takeoff_boundary_owned\ntest \"${DASH_API_TOKEN-unset}\" = unset\ncat inspection.json",
+    );
+    script(&run.overmind, "touch overmind-called\nexit 9");
+    run.execute().unwrap();
+    assert_eq!(run.evidence["status"], "preflight-passed");
+    assert_eq!(run.evidence["commands"][0]["argv"], json!(original_argv));
+    assert!(!temporary.path().join("overmind-called").exists());
+    assert_eq!(run.evidence["publication_attempted"], false);
 }

@@ -98,6 +98,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 cli.limits.clone(),
             )?);
             let dash = dash_authorization::Dash::from_configuration(cli.authorization)?;
+            dash.preflight().await?;
             let sessions =
                 upload_sessions::Sessions::open(&root, cli.limits.clone(), dash.service_id())?;
             let boundary = Arc::new(authenticated_uploads::Boundary {
@@ -122,6 +123,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 cli.limits.clone(),
             )?);
             let dash = dash_authorization::Dash::from_configuration(cli.authorization)?;
+            dash.preflight().await?;
             let sessions = upload_sessions::Sessions::open(&root, cli.limits, dash.service_id())?;
             let boundary = Arc::new(authenticated_uploads::Boundary {
                 dash,
@@ -145,7 +147,12 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 async fn shutdown() {
-    let _ = tokio::signal::ctrl_c().await;
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .expect("install SIGTERM handler");
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {},
+        _ = terminate.recv() => {},
+    }
 }
 fn unix_listener(path: &Path) -> std::io::Result<tokio::net::UnixListener> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};

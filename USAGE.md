@@ -94,47 +94,29 @@ The client has no TLS-verification bypass, and the image has no
 
 ### Private daemon image
 
-`takeoffd:local` runs `/takeoffd` as UID `1001`, GID `1000`, with these default
-arguments:
+The image runs `/takeoffd` as UID `1001`, GID `1000`. It needs explicit Dash
+origin/service identity/private secret file, provider endpoint/bucket/region/
+private credentials, profile and handoff namespace in addition to its storage
+roots and listener. Supply verified CA bundles for private HTTPS. Missing or
+untrusted Dash readiness fails startup; neither a networkless receiver nor an
+unauthenticated staging service is a valid upload runtime.
 
-```text
---socket /run/takeoff/transfer.sock --root /transfer --cdn-root /cdn
-```
+For Dash deployments use its `compose/{prod,stg}/sync.yml`: dedicated read-only
+credential/CA mounts, a permissioned Unix socket, shared-readable sealed handoffs,
+and an isolated internal bridge with a credential-free TLS-SNI egress proxy.
+Only the configured Dash/provider names may leave that bridge. PostgreSQL and
+Caddy administration have no route or mount. Dash/Caddy public `/v1/*` routing
+reaches the authenticated daemon directly; Flask never proxies bytes.
 
-`/transfer` and `/cdn` are separate writable directories owned by `1001:1000`,
-with mode `0750`. The same user owns `/run/takeoff`, with mode `0700`.
-The image declares no anonymous volumes and opens no TCP port. Use separate
-named volumes to retain transfer data, CDN data, and the private Unix socket:
+The image opens no TCP port and does not repair permissions. Provision disjoint
+root/CDN/socket directories for the selected UID/GID. Do not share mutable legacy
+trees with the fresh boundary root. Keep storage across container replacement;
+the same durable session identities survive restart. SIGINT and SIGTERM drain
+active HTTP requests. A CLI URL is an authenticated HTTP origin, not a Unix path.
 
-```sh
-docker volume create takeoff-transfer
-docker volume create takeoff-cdn
-docker volume create takeoff-run
-docker run --detach --name takeoffd --network none \
-  --mount type=volume,src=takeoff-transfer,dst=/transfer \
-  --mount type=volume,src=takeoff-cdn,dst=/cdn \
-  --mount type=volume,src=takeoff-run,dst=/run/takeoff \
-  takeoffd:local
-docker logs takeoffd
-docker stop takeoffd
-docker rm takeoffd
-```
-
-New empty volumes inherit the image directories' ownership and modes.
-Existing volumes and bind mounts keep their permissions. Before starting,
-provision separate directories for UID `1001`, GID `1000`; the image won't fix
-permissions for you. Don't nest transfer, CDN, or socket directories inside
-one another. Keep the volumes when removing a container or recovering from
-a restart.
-
-`docker stop` sends `SIGINT`, which the daemon handles for graceful shutdown.
-The socket has mode `0660`, but its default `0700` parent allows only the
-owner to traverse it. Sharing GID `1000` is not enough. To share socket access,
-provision a group-readable parent as described under "Private Linux deployment
-boundary". These images don't change Dash services or deployment configuration.
-
-The client does not accept a Unix socket as a public push URL. This daemon
-handles private transfers; it cannot publish a Dash website by itself.
+The normal native launcher uses ordinary source-built `target/debug` executables;
+the scratch container needs the explicit static Linux artifact. Do not substitute
+a host-glibc dynamic binary into a scratch image.
 
 To use the binary in another image, copy it from a runtime image of the same
 architecture, for example
@@ -734,112 +716,55 @@ compatibility, public CDN behavior, or deployed topology.
 
 ### Attached native development publication
 
-`website-dev-instance` attaches to an authorized Dash Overmind instance that is
-already running. It doesn't start or stop services, create or drop databases,
-import destructive test fixtures, purge provider objects, or change the
-committed website.
+`website-dev-instance` attaches to an explicitly owned, already running Dash and
+authenticated daemon fixture. It does not provision services, reset databases,
+purge provider storage or change the committed example source.
 
-Provision the private fixture separately with Dash's existing
-`scripts/setup_takeoff_e2e.py`, following its ownership/descriptor requirements.
-The runner needs an already-running authorized development checkout, Overmind,
-the existing Dash virtualenv/inspector dependencies, a current native `takeoff`
-executable, and the development CA installed in the system trust store.
-Provisioning is never part of this command; do not provision against a
-persistent test or production database.
+Provision schema-2 ownership/descriptor files with Dash's
+`scripts/setup_takeoff_e2e.py setup`, supplying `--daemon-origin` and, when needed,
+`--ca-file`. DevConfig uses the existing Overmind environment. Ordinary TestConfig
+requires a matching local `dashdb_test_takeoff_boundary_*` database and loopback
+Dash, daemon, site and provider endpoints; its validated inspector runs directly
+with explicit configuration rather than loading a checkout dotenv.
 
-Dash integration is explicitly deferred: its sibling `just takeoff-e2e`
-launcher still names the removed Python runner and must be updated separately.
-Do not use that launcher for this native command. Dash-internal
-runtime/provider readiness imports and model/provider failure diagnostics have
-no replacement external command here; evidence records them as deferred and
-**not verified**, not as successful observations. No live attached-Dash run of
-this Rust replacement has been verified.
-
-Use the fixture's exact Dash root origin (not `/v0`), checkout and client.
-From Takeoff:
+From Dash, `just takeoff-e2e /absolute/private/fixture.json [arguments]` now runs
+the actual Cargo command from the Takeoff workspace. It preserves arguments,
+`TAKEOFF_CLIENT_BINARY`, useful nonzero status and private evidence beside the
+descriptor. The equivalent direct command, from Takeoff, is:
 
 ```sh
 cargo run --locked -p xtask -- website-dev-instance \
-  --dash-root /home/reid/src/dash \
-  --dash-origin https://r2ware.127.0.0.1.nip.io:8444 \
-  --descriptor /home/reid/src/dash/scratch/takeoff/e2e/fixture.json \
-  --client /home/reid/src/takeoff/target/debug/takeoff \
-  --run-dir /home/reid/src/takeoff/.scratch/attached-dev/run-unique \
-  --evidence /home/reid/src/takeoff/.scratch/attached-dev/evidence-unique.json
+  --dash-root /absolute/dash \
+  --dash-origin https://dash.example.invalid \
+  --descriptor /absolute/private/fixture.json \
+  --client /absolute/takeoff/target/debug/takeoff \
+  --run-dir /absolute/private/fresh-run \
+  --evidence /absolute/private/fresh-evidence.json
 ```
 
-Choose new absolute output paths for every run, including warm reruns. Add
-`--preflight-only` to perform only native read-only checks: descriptor identity,
-the existing inspector's owned configuration/retained-selection/served-pointer
-observations, and authenticated `releases` selection correlation. It generates
-no source revision and launches no push or rollback. `preflight-passed` means
-these scoped checks passed, not that deferred provider readiness or upload
-compatibility was proven. Missing or incompatible inspector/native prerequisites
-fail rather than producing substitute observations.
+The descriptor carries separate `dash_origin` and `daemon_origin`, optional
+`ca_file`, and the exact Dash-owned observational inspector invocation. Token
+and descriptor are owned regular `0600` files with nonsymlink paths. Evidence is
+atomic/fsynced `0600`, run directories `0700`, outside public sources. Tokens
+travel only in the authenticated CLI environment/headers; neither diagnostic
+redaction nor a process timeout grants retry or publication success.
 
-The descriptor and token file must be owned regular files with mode `0600` and
-no symlinks in their paths. The fresh run directory is private (`0700`), and
-evidence is atomically replaced and fsynced with mode `0600` outside public source.
+`--preflight-only` verifies authenticated daemon routing (missing-token `401`),
+real inspector identity/retained selection and authenticated CLI release listing.
+It creates no source or publication. Full runs exercise A, repeat A, dry-run B,
+B, rename and retained rollback through the real client and Dash. Observations
+correlate upload/operation UUIDs, manifests, generations, sealed history, HTTP
+bytes/digests/MIME and actual CLI transfer counts. There are no invented daemon
+plans, legacy server-upload rows or fake publication acknowledgements.
 
-The runner reads the token from the descriptor's token file or
-`DASH_API_TOKEN` and passes it only in the CLI environment. It never writes
-the token to public source, configuration, or evidence. HTTP uses verified
-HTTPS with system CA roots and hostname verification; subprocess CA variables
-name `/etc/ssl/certs/ca-certificates.crt`. The CLI uses Rustls native roots,
-including the installed development CA. Neither bypasses TLS checks. Proxy
-inheritance is disabled for HTTP and subprocesses. The existing external Dash
-inspector runs through `overmind run` from the supplied checkout; it remains
-Dash-owned Python, not an embedded Takeoff implementation.
+Only committed/succeeded output permits push success. Repeat A must upload zero
+blobs/parts; warm runs do not force artificial uploads. Retained rollback creates
+no upload/release. Mutations are launched once; unknown outcomes retain original
+identities for explicit inspection/recovery. Failure diagnosis remains read-only.
+Unobserved provider diagnostics stay explicitly unverified; attached acceptance
+does not claim packet-level accounting or real-cloud/SigV4 compatibility from a
+local checksum fixture.
 
-The sequence is A, repeat A, dry-run B, B, same-content rename, and rollback
-to retained A. Each successful push must print `published`. The read-only,
-versioned fixture inspector supplies current generations, admitted release
-and deployment IDs, canonical source associations, and missing-work plans.
-The manifest's `upload_id` identifies the client candidate and must match
-the sealed release's `candidate_id`. The inspector's deployment and release
-`upload_id` fields identify the server upload row and are matched separately.
-
-The runner compares manifests and sealed envelopes, then fetches public
-site and CDN files to check full lengths, SHA-256, and MIME. It covers encoded,
-nested, empty, and size-limit files, aliases, removed-path 404s, and separation
-of public and internal `release.json`. Normal server publication and reuse
-do not require those full-body reads.
-
-Before rollback, the runner fsyncs the generation-bound operation UUID to
-evidence. The CLI handles ambiguous outcomes with its bounded recovery
-policy. The runner launches each mutation only once, including after ambiguous
-timeouts; it does not retry pushes or add another retry policy.
-
-You can rerun against warm CAS and provider storage without deleting content.
-Repeat A must plan no site or CDN bytes and upload no blobs or parts.
-B and rename may upload only missing content.
-
-Evidence distinguishes planned bytes from measured network bytes. It matches
-CLI completion counts and separates this run's single and multipart coverage
-from earlier committed plans for the same fixture. A cold run must test a
-single PUT and the 16 MiB + 1-byte two-part upload. A warm run doesn't force
-uploads just to exercise them. Use the isolated accounting suites to check
-request and byte-count rules; the attached run doesn't replace them.
-
-Only one writer may use the fixture target during a run. The runner compares
-generations, deployments, and immutable history before and after, and checks
-inspection results around HTTP downloads. A competing selection fails the
-test. These checks detect races; they aren't a global lock or an atomic
-snapshot across HTTP requests.
-
-The JSON evidence keeps scrubbed commands, inventories, inspections, and
-per-path status, digest, and MIME results. If a step fails, it records that
-step. It excludes signed upload URLs, headers, and provider credentials.
-Keep failure evidence and the shared runtime intact. An ambiguous result
-doesn't prove failure. Inspect the recorded deployment or rollback ID and
-recover with the same identity before changing anything else.
-
-After a failure, the runner attempts one final read-only inspection and records
-whether exactly one new owned deployment can be correlated. It never retries
-mutations, completes/aborts multipart work, or activates a release during
-diagnosis. Authenticated provider HEAD/GET and model-based diagnosis remain
-Dash-side deferred evidence; no successful or simulated provider diagnostic is
-substituted when that interface is unavailable.
 
 Focused native contract tests (no Dash, provider account, or Docker required):
 
@@ -1120,22 +1045,18 @@ Local SIGKILL and restart tests do not prove power-loss safety.
 
 ### Private Linux deployment boundary
 
-Give `takeoffd` separate `--root` and `--cdn-root` directories and exactly
-one listener. Use `--listen 127.0.0.1:8788` for local `/v0` staging, or
-`--socket /run/takeoff/transfer.sock` for Dash deployments. TCP is loopback-only.
+Give takeoffd disjoint `--root` and `--cdn-root` directories and exactly one
+listener. TCP loopback is authenticated `/v1`, not `/v0` staging. Dash deployments
+use `--socket /run/takeoff/boundary.sock`, mode `0660`, with a provisioned
+`SYNC_UID:APP_GID` parent (`2750`). Unsafe/foreign/live socket entries fail;
+only a stale owned socket may be removed after acquiring the writer lock.
 
-Unix HTTP creates a `0660` socket in a real directory you provision and
-assign to the runtime UID. Unrelated users must have no access; deployments
-use mode `2750`. The daemon rejects foreign entries, nonsockets, and live
-sockets. It removes a stale socket it owns only after locking the transfer
-root. Unix mode opens no TCP listener. This transport is internal to Dash,
-not a CLI URL.
-
-Dash runs Rust under a dedicated non-root UID without network namespace
-connectivity. It has three writable mounts: transfer storage, local CDN
-cache, and the socket directory. Dash web and worker mount transfer and
-socket directories read-only and use `DW_EXTERNAL_SYNC_TRANSFER_SOCKET`.
-They keep admission, database, and Caddy control.
+Dash's configured runtime mounts handoffs read-only and retains all publication,
+SQL and Caddy control. The daemon receives only dedicated service/provider files
+and CA material. Its isolated internal bridge has no host gateway; a separate
+TLS-SNI passthrough proxy permits the configured Dash/provider destinations while
+leaving hostname/CA verification enabled. Native Overmind strips inherited
+dotenv/SQL/proxy authority but, unlike the container, shares the host network.
 
 Completed candidates give the admission group directory mode `0750` and
 file mode `0640`. Incomplete temporary and CAS inodes stay `0600`.
@@ -1326,10 +1247,10 @@ deployed topology.
 The replacement protocol is specified in Dash's
 [Takeoff boundary v1](../dash/docs/takeoff-boundary.md). Dash publication,
 authenticated durable sessions, provider transfers, automatic daemon hooks,
-validated outcomes and the authenticated CLI are implemented. Runtime cutover
-remains scheduled; do not deploy intermediate task states. TCP exposes only
-authenticated `/v1`. Trusted `/v0` remains on the private Unix socket solely
-until its scheduled caller/state removal, never as a client protocol or fallback.
+validated outcomes, the authenticated CLI and runtime/lifecycle cutover are
+implemented. Retained-state removal remains scheduled; do not deploy intermediate
+task states. TCP exposes only authenticated `/v1`; trusted private `/v0` remains
+solely for the numbered legacy-state removal, never as a client fallback.
 
 `deploy-server`/`deploy-core` own transfers, provider operations, durable upload
 sessions, resource limits and temporary cleanup. `deploy-client` sends its Dash
@@ -1430,6 +1351,17 @@ nonempty PEM trust bundle; TLS verification stays enabled. Only loopback fixture
 may use HTTP. The origin cannot contain a path, query or credentials. Unknown
 profile/namespace, malformed/denied authorization or an unavailable Dash fails
 closed; redirects and inherited HTTP proxies are disabled.
+Startup additionally requires verified access to the configured Dash `/hello`.
+Unavailable/untrusted destinations fail before readiness. SIGTERM, like SIGINT,
+stops acceptance and drains active HTTP requests.
+
+When no publication exists, service-only
+`GET /api/v2/websites/<site>/takeoff/uploads/<upload>/retention` may acknowledge
+the exact bound handoff only after Dash's site/target/principal scope closes.
+The daemon validates all receipt identities and namespace. Missing, mismatched,
+held or unavailable observations never authorize release. This acknowledgement
+does not create publication state or permit client success. Existing publication
+handoff outcomes and retained pins remain Dash-owned.
 
 `sessions/<upload_id>/record.json` stores the immutable service/user/site/target,
 generation/policy, inventory, identities, deadline and reservation, never a bearer
