@@ -3,9 +3,15 @@ mod boundary_error;
 mod collection;
 mod dash_authorization;
 mod finalize;
+mod handoff;
 mod multipart;
 mod plans;
+mod provider;
+mod provider_transfers;
+mod session_cleanup;
+mod session_recovery;
 mod storage;
+mod transfer_planning;
 mod upload_sessions;
 mod uploads;
 use axum::{
@@ -40,6 +46,8 @@ struct Cli {
     limits: plans::Limits,
     #[command(flatten)]
     authorization: dash_authorization::Configuration,
+    #[command(flatten)]
+    provider: provider::Configuration,
 }
 #[tokio::main]
 async fn main() {
@@ -75,6 +83,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     let max_manifest_bytes = cli.limits.max_manifest_bytes;
+    let provider = Arc::new(provider::Provider::from_configuration(cli.provider)?);
     match (cli.listen, cli.socket) {
         (Some(address), None) => {
             let listener = tokio::net::TcpListener::bind(address).await?;
@@ -87,14 +96,18 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let dash = dash_authorization::Dash::from_configuration(cli.authorization)?;
             let sessions =
                 upload_sessions::Sessions::open(&root, cli.limits.clone(), dash.service_id())?;
-            let boundary = Arc::new(authenticated_uploads::Boundary { dash, sessions });
+            let boundary = Arc::new(authenticated_uploads::Boundary {
+                dash,
+                sessions,
+                provider,
+            });
             let router = authenticated_uploads::router(boundary.clone(), max_manifest_bytes);
             eprintln!("listening on {}", listener.local_addr()?);
             tokio::select! {
                 result = axum::serve(listener, router)
                     .with_graceful_shutdown(shutdown()) => result?,
                 _ = state.expire_plans() => {},
-                _ = boundary.sessions.expiration_worker() => {},
+                _ = boundary.cleanup_worker() => {},
             }
         }
         (None, Some(path)) => {
@@ -106,7 +119,11 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             )?);
             let dash = dash_authorization::Dash::from_configuration(cli.authorization)?;
             let sessions = upload_sessions::Sessions::open(&root, cli.limits, dash.service_id())?;
-            let boundary = Arc::new(authenticated_uploads::Boundary { dash, sessions });
+            let boundary = Arc::new(authenticated_uploads::Boundary {
+                dash,
+                sessions,
+                provider,
+            });
             let router = app(state.clone(), max_manifest_bytes).merge(
                 authenticated_uploads::router(boundary.clone(), max_manifest_bytes),
             );
@@ -116,7 +133,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 result = axum::serve(listener, router)
                     .with_graceful_shutdown(shutdown()) => result?,
                 _ = state.expire_plans() => {},
-                _ = boundary.sessions.expiration_worker() => {},
+                _ = boundary.cleanup_worker() => {},
             }
         }
         _ => return Err("exactly one of --listen or --socket is required".into()),
@@ -214,6 +231,7 @@ mod tests {
                 cdn_root: cdn,
                 limits: plans::Limits::default(),
                 authorization: authorization(d.path()),
+                provider: provider::test_configuration(d.path()),
             })
             .await
             .unwrap_err();
@@ -233,6 +251,7 @@ mod tests {
                 cdn_root: d.path().join("cdn"),
                 limits: plans::Limits::default(),
                 authorization: authorization(d.path()),
+                provider: provider::test_configuration(d.path()),
             })
             .await
             .unwrap_err()
@@ -256,6 +275,7 @@ mod tests {
             cdn_root: d.path().join("cdn"),
             limits: plans::Limits::default(),
             authorization: authorization(d.path()),
+            provider: provider::test_configuration(d.path()),
         })
         .await
         .unwrap_err();
@@ -338,6 +358,14 @@ mod tests {
             "local",
             "--handoff-namespace",
             "takeoff-v1",
+            "--provider-endpoint",
+            "http://127.0.0.1:9",
+            "--provider-bucket",
+            "local",
+            "--provider-region",
+            "test",
+            "--provider-credentials-file",
+            "/run/provider-secret",
         ];
         assert!(Cli::try_parse_from(["takeoffd"].into_iter().chain(roots)).is_err());
         assert!(Cli::try_parse_from(

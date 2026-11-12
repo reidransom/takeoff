@@ -1,5 +1,6 @@
 //! Versioned authenticated upload messages. No credentials are serializable here.
 use crate::{
+    transfer::{validate_assets, AssetUpload},
     validate_digest, validate_relative_path, validate_site, PathError, MAX_SITE_FILE_BYTES,
 };
 use serde::{Deserialize, Serialize};
@@ -34,6 +35,8 @@ pub struct UploadRequest {
     pub version: u64,
     pub target: String,
     pub files: Vec<UploadFile>,
+    #[serde(default)]
+    pub cdn_blobs: Vec<AssetUpload>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -104,19 +107,46 @@ pub fn validate_upload(site: &str, request: &mut UploadRequest) -> Result<u64, P
     if request.version != 1 {
         return Err(PathError("unsupported version"));
     }
+    validate_assets(&request.cdn_blobs)?;
     let mut paths = BTreeSet::new();
+    let mut sizes = BTreeMap::new();
     let mut bytes = 0u64;
     for f in &request.files {
-        validate_relative_path(&f.path)?;
-        validate_digest(&f.sha256)?;
-        if f.size > MAX_SITE_FILE_BYTES || !paths.insert(f.path.as_str()) {
-            return Err(PathError("oversized or duplicate file"));
+        if f.size > MAX_SITE_FILE_BYTES {
+            return Err(PathError("oversized site file"));
         }
-        if f.role == FileRole::Public && (f.path == "_emails" || f.path.starts_with("_emails/")) {
+        if f.role == FileRole::Public && f.path.split('/').any(|part| part == "_emails") {
             return Err(PathError("private input cannot be public"));
         }
+        if f.role == FileRole::Private
+            && matches!(f.path.split('/').next(), Some("public" | "release.json"))
+        {
+            return Err(PathError("private path collides with handoff layout"));
+        }
+    }
+    for (path, size, digest) in request
+        .files
+        .iter()
+        .map(|f| (&f.path, f.size, &f.sha256))
+        .chain(
+            request
+                .cdn_blobs
+                .iter()
+                .map(|f| (&f.path, f.size, &f.sha256)),
+        )
+    {
+        validate_relative_path(path)?;
+        validate_digest(digest)?;
+        if !paths.insert(path.as_str()) {
+            return Err(PathError("duplicate path"));
+        }
+        if let Some(previous) = sizes.insert(digest, size) {
+            if previous != size {
+                return Err(PathError("conflicting hash size"));
+            }
+        }
         bytes = bytes
-            .checked_add(f.size)
+            .checked_add(size)
             .filter(|n| *n <= MAX_SAFE_INTEGER)
             .ok_or(PathError("upload too large"))?;
     }
@@ -128,6 +158,7 @@ pub fn validate_upload(site: &str, request: &mut UploadRequest) -> Result<u64, P
         }
     }
     request.files.sort_by(|a, b| a.path.cmp(&b.path));
+    request.cdn_blobs.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(bytes)
 }
 pub fn upload_manifest(site: &str, upload_id: &str, request: &UploadRequest) -> BoundaryManifest {
@@ -150,16 +181,6 @@ pub fn upload_manifest(site: &str, upload_id: &str, request: &UploadRequest) -> 
             .collect(),
         assets: vec![],
     }
-}
-pub fn inventory_id(manifest: &BoundaryManifest) -> String {
-    use sha2::{Digest, Sha256};
-    // All object keys are ASCII schema keys, all numbers safe positive integers.
-    // serde_json::Value's sorted maps therefore implement RFC 8785 for this schema.
-    let inventory = serde_json::json!({"manifest": manifest, "cdn_blobs": []});
-    format!(
-        "{:x}",
-        Sha256::digest(serde_json::to_vec(&inventory).expect("typed inventory"))
-    )
 }
 
 /// serde_json::Value alone accepts duplicate keys. Reject them at every depth

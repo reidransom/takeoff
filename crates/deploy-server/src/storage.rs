@@ -8,6 +8,8 @@ use std::{
     os::fd::{AsRawFd, FromRawFd},
     path::Path,
 };
+#[path = "handoff_storage.rs"]
+pub mod handoff;
 
 fn name(s: &str) -> io::Result<CString> {
     CString::new(s).map_err(|_| io::Error::other("NUL name"))
@@ -386,32 +388,8 @@ impl Candidate {
         id: &str,
         deadline: tokio::time::Instant,
     ) -> io::Result<()> {
-        let id = name(id)?;
-        // Persist content inodes and nested directories before the envelope
-        // becomes visible in staging; rename alone is not durability.
         share_and_sync_candidate(&self.root)?;
-        if tokio::time::Instant::now() >= deadline {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "candidate deadline expired",
-            ));
-        }
-        // No replacement, even if a completed envelope already exists.
-        if unsafe {
-            libc::renameat2(
-                self.parent.as_raw_fd(),
-                self.name.as_ptr(),
-                candidates.as_raw_fd(),
-                id.as_ptr(),
-                libc::RENAME_NOREPLACE,
-            )
-        } < 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        self.installed = true;
-        candidates.sync_all()?;
-        self.parent.sync_all()
+        self.install_candidate(candidates, id, deadline)
     }
     pub fn published(&self) -> bool {
         self.installed

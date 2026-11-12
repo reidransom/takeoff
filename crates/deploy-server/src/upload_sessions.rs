@@ -4,12 +4,13 @@ use crate::{
     plans::Limits,
     storage,
 };
+use deploy_core::transfer::{inventory_digest, prepare_inventory, Inventory};
 use deploy_core::{boundary::*, hash_reader};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     fs::File,
-    io::{Read, Write},
+    io::Write,
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -33,6 +34,9 @@ pub enum UploadState {
     Uploading,
     Cancelled,
     Expired,
+    Finalizing,
+    Held,
+    Released,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -79,6 +83,9 @@ pub struct Record {
     pub state: UploadState,
     pub reserved_bytes: u64,
     pub cleanup_complete: bool,
+    pub handoff_bytes: u64,
+    pub inventory: Inventory,
+    pub provider: Vec<crate::provider_transfers::Operation>,
 }
 pub struct Session {
     pub root: File,
@@ -86,122 +93,27 @@ pub struct Session {
     pub upload_id: String,
     pub record: RwLock<Record>,
     pub closed: watch::Sender<bool>,
-    charge: std::sync::Mutex<(u64, bool)>,
+    pub(crate) charge: std::sync::Mutex<(u64, bool)>,
 }
 pub struct Sessions {
-    root: File,
-    service_id: String,
+    pub(crate) root: File,
+    pub staging: File,
+    pub(crate) service_id: String,
     pub entries: Mutex<BTreeMap<String, Arc<Session>>>,
     pub uploads: Semaphore,
     pub limits: Limits,
 }
-fn save(root: &File, record: &Record) -> std::io::Result<()> {
+pub(crate) fn save(root: &File, record: &Record) -> std::io::Result<()> {
     let mut temporary = storage::Temporary::new(root)?;
     serde_json::to_writer(&mut temporary.file, record)?;
     temporary.file.flush()?;
     temporary.install(root, "record.json")
 }
-fn physical_bytes(root: &File) -> std::io::Result<u64> {
-    let mut bytes = 0u64;
-    for path in storage::inventory(root)? {
-        bytes = bytes
-            .checked_add(storage::read(root, &path)?.metadata()?.len())
-            .ok_or_else(|| std::io::Error::other("byte count overflow"))?;
-    }
-    Ok(bytes)
-}
 impl Sessions {
-    pub fn open(root: &File, limits: Limits, service_id: &str) -> std::io::Result<Self> {
-        let root = storage::subdirectory(root, "sessions")?;
-        let mut entries = BTreeMap::new();
-        for id in storage::directories(&root)? {
-            if !valid_uuid(&id) {
-                return Err(std::io::Error::other("invalid session directory"));
-            }
-            let directory = storage::open_directory(&root, &id)?;
-            let mut bytes = Vec::new();
-            let metadata = match storage::read(&directory, "record.json") {
-                Ok(file) => file,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    // A crash before the first metadata rename cannot have
-                    // accepted payload. Only empty/anonymous-metadata attempts
-                    // are ours to discard; all other evidence fails closed.
-                    if !storage::directories(&directory)?.is_empty()
-                        || storage::inventory(&directory)?
-                            .iter()
-                            .any(|p| !valid_uuid(p))
-                    {
-                        return Err(std::io::Error::other(
-                            "unbound session contains payload evidence",
-                        ));
-                    }
-                    storage::remove_tree(&root, &id)?;
-                    root.sync_all()?;
-                    continue;
-                }
-                Err(e) => return Err(e),
-            };
-            metadata
-                .take(limits.max_manifest_bytes as u64 + 65537)
-                .read_to_end(&mut bytes)?;
-            if bytes.len() > limits.max_manifest_bytes + 65536 {
-                return Err(std::io::Error::other("oversized session record"));
-            }
-            let mut record: Record = strict_json(&bytes).map_err(std::io::Error::other)?;
-            validate_record(&id, &mut record).map_err(std::io::Error::other)?;
-            if record.binding.service_id != service_id {
-                return Err(std::io::Error::other(
-                    "stored sessions belong to another service identity",
-                ));
-            }
-            // Account physical leftovers even if a crash interrupted cleanup or
-            // the atomic write installation. Never infer free space from state.
-            match storage::open_directory(&directory, "payload") {
-                Ok(payload) => {
-                    let reserved = record
-                        .request
-                        .files
-                        .iter()
-                        .map(|f| f.size)
-                        .sum::<u64>()
-                        .saturating_mul(2);
-                    record.reserved_bytes = record
-                        .reserved_bytes
-                        .max(reserved)
-                        .max(physical_bytes(&payload)?);
-                    record.cleanup_complete = false;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
-            }
-            save(&directory, &record)?;
-            let (closed, _) = watch::channel(
-                record.state != UploadState::Uploading || record.expires_at <= now(),
-            );
-            entries.insert(
-                id,
-                Arc::new(Session {
-                    root: directory,
-                    binding: record.binding.clone(),
-                    upload_id: record.upload_id.clone(),
-                    charge: std::sync::Mutex::new((record.reserved_bytes, record.cleanup_complete)),
-                    record: RwLock::new(record),
-                    closed,
-                }),
-            );
-        }
-        Ok(Self {
-            root,
-            service_id: service_id.into(),
-            entries: Mutex::new(entries),
-            uploads: Semaphore::new(limits.max_concurrent_uploads),
-            limits,
-        })
-    }
     pub async fn create(
         &self,
         website: &str,
-        request: UploadRequest,
+        mut request: UploadRequest,
         authorization: Authorization,
         upload_id: String,
         bytes: u64,
@@ -220,13 +132,24 @@ impl Sessions {
         {
             return Err(Error::limit());
         }
-        let manifest = upload_manifest(website, &upload_id, &request);
+        let inventory = prepare_inventory(
+            website,
+            &upload_id,
+            &mut request,
+            &authorization.storage_policy,
+        )
+        .map_err(|_| Error::invalid())?;
+        let provider = inventory
+            .cdn_blobs
+            .iter()
+            .map(|_| crate::provider_transfers::Operation::default())
+            .collect();
         let record = Record {
             version: 1,
             upload_id: upload_id.clone(),
             operation_id: uuid(),
             site_ready_event_id: uuid(),
-            inventory_id: inventory_id(&manifest),
+            inventory_id: inventory_digest(&inventory),
             binding: Binding {
                 service_id: self.service_id.clone(),
                 user_id: authorization.user_id,
@@ -244,6 +167,9 @@ impl Sessions {
             state: UploadState::Uploading,
             reserved_bytes,
             cleanup_complete: false,
+            inventory,
+            handoff_bytes: 0,
+            provider,
         };
         let root = storage::subdirectory(&self.root, &upload_id).map_err(Error::storage)?;
         // Commit identity and reservation before any payload directory or bytes.
@@ -275,53 +201,6 @@ impl Sessions {
             return Err(Error::missing());
         }
         Ok(session)
-    }
-    pub async fn close(&self, session: &Session, state: UploadState) -> Result<()> {
-        session.closed.send_replace(true);
-        let mut record = session.record.write().await;
-        if record.cleanup_complete {
-            return Ok(());
-        }
-        let mut closing = record.clone();
-        if closing.state == UploadState::Uploading {
-            closing.state = state;
-        }
-        save(&session.root, &closing).map_err(Error::storage)?;
-        *record = closing;
-        storage::remove_tree(&session.root, "payload").map_err(Error::storage)?;
-        session.root.sync_all().map_err(Error::storage)?;
-        let mut cleaned = record.clone();
-        cleaned.reserved_bytes = 0;
-        cleaned.cleanup_complete = true;
-        save(&session.root, &cleaned).map_err(Error::storage)?;
-        *session.charge.lock().unwrap() = (0, true);
-        *record = cleaned;
-        Ok(())
-    }
-    pub async fn expire(&self) {
-        let entries = self
-            .entries
-            .lock()
-            .await
-            .values()
-            .cloned()
-            .collect::<Vec<_>>();
-        for session in entries {
-            let record = session.record.read().await;
-            let needs_cleanup = !record.cleanup_complete
-                && (record.expires_at <= now() || record.state != UploadState::Uploading);
-            drop(record);
-            if needs_cleanup {
-                let _ = self.close(&session, UploadState::Expired).await;
-            }
-        }
-    }
-    pub async fn expiration_worker(&self) {
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
-        loop {
-            interval.tick().await;
-            self.expire().await;
-        }
     }
 }
 impl Session {
@@ -373,29 +252,4 @@ pub fn file_path(f: &UploadFile) -> String {
         FileRole::Public => format!("public/{}", f.path),
         FileRole::Private => format!("private/{}", f.path),
     }
-}
-fn validate_record(id: &str, record: &mut Record) -> std::result::Result<(), &'static str> {
-    let b = &record.binding;
-    if record.version != 1
-        || record.upload_id != id
-        || !valid_uuid(&record.operation_id)
-        || !valid_uuid(&record.site_ready_event_id)
-        || record.operation_id == id
-        || record.site_ready_event_id == id
-        || record.operation_id == record.site_ready_event_id
-        || b.user_id == 0
-        || b.website_id == 0
-        || b.target != record.request.target
-        || record.reserved_bytes > MAX_SAFE_INTEGER
-    {
-        return Err("invalid stored session binding");
-    }
-    let bytes =
-        validate_upload(&b.website, &mut record.request).map_err(|_| "invalid stored inventory")?;
-    if record.inventory_id != inventory_id(&upload_manifest(&b.website, id, &record.request))
-        || !record.cleanup_complete && record.reserved_bytes < bytes.saturating_mul(2)
-    {
-        return Err("invalid stored reservation or inventory");
-    }
-    Ok(())
 }

@@ -1448,9 +1448,9 @@ deployed topology.
 
 The replacement protocol is specified in Dash's
 [Takeoff boundary v1](../dash/docs/takeoff-boundary.md). Dash authorization/policy
-hooks and the daemon's authenticated, durable upload sessions are implemented.
-Provider transfer cutover, publication and the CLI migration remain scheduled;
-this is not an optional runtime mode. Do not deploy intermediate task states.
+hooks, authenticated durable sessions, provider transfer plans and sealed handoff
+retention are implemented. Publication, daemon hook enforcement and the CLI
+migration remain scheduled. Do not deploy intermediate task states.
 Earlier local TCP `/v0` examples describe the pre-cutover receiver and no longer
 work with the updated daemon: TCP exposes only `/v1`. Trusted `/v0` remains on
 the private Unix socket until its scheduled caller/state removal, never as an
@@ -1485,10 +1485,11 @@ The full canonical inventory and digest rules are in the normative contract.
 
 The implemented daemon session API is:
 
-- `POST /v1/websites/<slug>/uploads`: exact body `{version:1,target,files}`, with
-  each file `{role,path,size,sha256}` and role `public` or `private`. The daemon
-  allocates upload/operation/event UUIDs and durably reserves storage; `201` is
-  transfer admission, not publication.
+- `POST /v1/websites/<slug>/uploads`: body `{version:1,target,files,cdn_blobs?}`,
+  with each file `{role,path,size,sha256}` and role `public` or `private`.
+  Optional CDN entries are `{path,size,sha256,content_type,parts_sha256}`, without
+  client-selected provider keys/URLs. The daemon allocates upload/operation/event
+  UUIDs and reserves capacity; `201` is transfer admission, not publication.
 - `PUT /v1/websites/<slug>/uploads/<upload_id>/files/<role>/<path>`: stream only
   the declared entry with fresh Dash upload authorization; size and checksum
   must verify before atomic installation. This URL is not a bearer capability.
@@ -1499,6 +1500,38 @@ The implemented daemon session API is:
   durable cancellation, writer interruption/drain and exact temporary cleanup.
   Quota is released only after deletion is durable. Expired/closed uploads cannot
   write, even after restart. Failed cleanup retains its reservation.
+- `POST .../uploads/<upload_id>/plan`: reuse exact verified content from the same
+  owner/site/target/policy and perform exact provider HEAD/streaming GET discovery.
+  Return canonical inventory, missing files and saved provider operations.
+  Renames/deletions produce a new exact tree; reused content is independently
+  copied, not hard-linked. Provider aliases share one key/operation.
+- `PUT .../uploads/<upload_id>/assets/<asset>/single` and
+  `PUT .../uploads/<upload_id>/assets/<asset>/parts/<number>`: `<asset>` is the
+  zero-based canonical CDN-inventory index; parts are one-based exact 16 MiB
+  slices (short final slice). Spool/verify bytes before a signed provider write.
+- `POST .../uploads/<upload_id>/assets/<asset>/complete`: complete only saved
+  ordered parts/ETags/checksums, then prove the stored full-object digest.
+  Retry ambiguous completion under the same saved operation and remote ID.
+- `POST .../uploads/<upload_id>/finalize`: verify all mixed inputs/assets, install
+  and seal the immutable unserved handoff, and durably return transfer state
+  `held`. It does not yet submit site-ready or claim publication success.
+
+Every mutation freshly authorizes `upload`; GET remains observational. Transfer
+errors use the safe boundary envelope. Provider discovery failures are errors,
+not fabricated misses or successful plans. Assets at or below 16 MiB use a single
+PUT with an empty part list; larger assets declare exactly their ordered slice
+digests (maximum 10,000 parts). Private inputs cannot use CDN storage; private
+paths rooted at internal `public` or `release.json` names are reserved.
+
+Provider configuration is separate and mandatory: `--provider-endpoint`,
+`--provider-bucket`, `--provider-region`, `--provider-credentials-file`; optional
+`--provider-ca-file` adds a nonempty PEM CA bundle. The credentials file is an
+owned private no-follow JSON file with only `access_key` and `secret_key`.
+The configured opaque profile maps to this one administrator-selected S3 backend.
+Only loopback fixtures may use HTTP; HTTPS verification, redirect rejection and
+proxy isolation remain enabled. Path-style SigV4 provider requests carry only
+provider credentials. All bytes pass through bounded authenticated daemon
+spooling; no provider secret or presigned capability is given to the client.
 
 Start the daemon with `--dash-origin`, `--dash-service-id`,
 `--dash-service-secret-file`, `--provider-profile` and `--handoff-namespace` in
@@ -1513,11 +1546,28 @@ closed; redirects and inherited HTTP proxies are disabled.
 generation/policy, inventory, identities, deadline and reservation, never a bearer
 or a credential cache. Mutable files live under separate `payload/public/` and
 `payload/private/` directories within that session, not the served tree or final
-handoff. Reserve twice the declared payload bytes to cover installed bytes plus
-one serialized replacement writer; configured pending, byte, stream and TTL limits
-apply. Restart counts physical cleanup leftovers conservatively. The normative
-contract documents exact responses/errors and the later sealed-handoff ownership
-transition. Tasks 04/06 extend these same records, not another coordinator.
+handoff. Reserve twice all declared input bytes (including CDN assets); reserve
+exact handoff metadata before construction. Configured pending, byte, stream and
+TTL limits apply. Provider intent UUIDs precede initiation/PUT/completion effects;
+returned remote multipart IDs are durable before part writes. Failed/ambiguous
+effects keep evidence and occupied quota. Known IDs resume without initiation.
+An initiation with no received remote ID stays unresolved and charged rather
+than inventing a replacement or pretending abort succeeded. Cancellation is
+durable before provider abort/cleanup. Never delete completed provider objects:
+Dash may retain publication references.
+
+Finalization pins `finalizing` work under the session's `handoff-work`, then
+installs exact mixed `staging/<upload_id>` with files `0440` and directories
+`0550` before recording `held`. Its root is temporarily owner-only during
+cross-parent rename; it is sealed/synced before any Dash consumption. Public
+files live below `public/`; private bodies retain their paths beside it.
+Held trees are never rewritten, expired or aborted. Only an exact bound Dash
+`handoff.state: released` acknowledgement permits durable release then deletion.
+The cleanup worker uses service-only, observational publication-status reads;
+404, unknown/held, mismatched or unavailable results never authorize removal.
+Deletion failures stay charged and retry from durable `released` after restart.
+There is no client acknowledgement/deletion override. Task 06 extends these same
+records for hooks/publication rather than introducing another coordinator.
 
 
 Daemon-to-Dash calls use `/api/v2/websites/<slug>/takeoff`:

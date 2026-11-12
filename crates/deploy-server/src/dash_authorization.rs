@@ -245,6 +245,66 @@ impl Dash {
         }
         Ok(())
     }
+    pub async fn handoff_ack(
+        &self,
+        record: &crate::upload_sessions::Record,
+    ) -> Result<Option<crate::handoff::Acknowledgement>> {
+        let url = self
+            .origin
+            .join(&format!(
+                "api/v2/websites/{}/takeoff/publications/{}",
+                record.binding.website, record.operation_id
+            ))
+            .map_err(|_| Error::unavailable())?;
+        let mut response = self
+            .client
+            .get(url)
+            .header("x-takeoff-service-id", self.service_id.clone())
+            .header(
+                "x-takeoff-service-authorization",
+                self.service_authorization.clone(),
+            )
+            .send()
+            .await
+            .map_err(|_| Error::unavailable())?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if response.status() != StatusCode::OK {
+            return Err(Error::unavailable());
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| Error::unavailable())? {
+            if chunk.len() > 65536usize.saturating_sub(bytes.len()) {
+                return Err(Error::unavailable());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let value: serde_json::Value = strict_json(&bytes).map_err(|_| Error::unavailable())?;
+        if value["version"] != 1
+            || value["operation_id"] != record.operation_id
+            || value["upload_id"] != record.upload_id
+            || value["inventory_id"] != record.inventory_id
+            || value["website_id"] != record.binding.website_id
+            || value["target"] != record.binding.target
+            || value["expected_generation"] != record.binding.expected_generation
+        {
+            return Err(Error::conflict("identity_conflict"));
+        }
+        let ack: crate::handoff::Acknowledgement =
+            serde_json::from_value(value["handoff"].clone()).map_err(|_| Error::unavailable())?;
+        if ack.namespace != record.binding.storage_policy.handoff_namespace
+            || ack.upload_id != record.upload_id
+            || ack.inventory_id != record.inventory_id
+        {
+            return Err(Error::conflict("identity_conflict"));
+        }
+        match ack.state.as_str() {
+            "released" => Ok(Some(ack)),
+            "held" => Ok(None),
+            _ => Err(Error::unavailable()),
+        }
+    }
 }
 fn valid_timestamp(s: &str) -> bool {
     // Informational only: never used as a grant, deadline or authorization cache.

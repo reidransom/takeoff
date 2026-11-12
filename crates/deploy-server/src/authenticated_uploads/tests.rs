@@ -18,6 +18,8 @@ struct Policy {
     profile: Mutex<String>,
     fault: Mutex<Option<(StatusCode, String)>>,
     seen: Mutex<Vec<(HeaderMap, Value)>>,
+    publication: Mutex<Option<Value>>,
+    ack_reads: AtomicU64,
 }
 struct Fixture {
     directory: tempfile::TempDir,
@@ -33,6 +35,10 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         self.server.abort();
         self._dash.abort();
+        let root = storage::directory(self.directory.path()).unwrap();
+        for name in ["staging", "sessions"] {
+            let _ = storage::handoff::remove_sealed_tree(&root, name);
+        }
     }
 }
 async fn authorize(
@@ -66,6 +72,19 @@ async fn authorize(
     };
     Json(json!({"version":1,"user_id":user_id,"website_id":if site == "example" {3}else{4},"website":site,"target":body["target"],"action":body["action"],"upload_id":body["upload_id"],"expected_generation":policy.generation.load(Ordering::SeqCst),"token_expires_at":"2026-11-12T21:02:03.123456Z","storage_policy":{"provider_profile":policy.profile.lock().unwrap().clone(),"environment":"test","asset_prefix":format!("{site}/test/assets-rev/"),"cdn_base_url":"http://127.0.0.1:9","handoff_namespace":"takeoff-v1"}})).into_response()
 }
+async fn publication(State(policy): State<Arc<Policy>>, headers: HeaderMap) -> Response {
+    assert!(!headers.contains_key("authorization"));
+    assert_eq!(headers["x-takeoff-service-id"], "test-daemon");
+    assert_eq!(
+        headers["x-takeoff-service-authorization"],
+        format!("Bearer {SECRET}")
+    );
+    policy.ack_reads.fetch_add(1, Ordering::SeqCst);
+    match policy.publication.lock().unwrap().clone() {
+        Some(value) => Json(value).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
 impl Fixture {
     async fn new(limits: crate::plans::Limits) -> Self {
         let directory = tempfile::tempdir().unwrap();
@@ -75,11 +94,17 @@ impl Fixture {
             profile: Mutex::new("local".into()),
             fault: Mutex::new(None),
             seen: Mutex::new(vec![]),
+            publication: Mutex::new(None),
+            ack_reads: AtomicU64::new(0),
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let dash_origin = format!("http://{}", listener.local_addr().unwrap());
         let app = Router::new()
             .route("/api/v2/websites/{site}/takeoff/authorize", post(authorize))
+            .route(
+                "/api/v2/websites/{site}/takeoff/publications/{operation}",
+                axum::routing::get(publication),
+            )
             .with_state(policy.clone());
         let dash = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let root = storage::directory(directory.path()).unwrap();
@@ -95,6 +120,12 @@ impl Fixture {
             )
             .unwrap(),
             sessions,
+            provider: Arc::new(
+                crate::provider::Provider::from_configuration(crate::provider::test_configuration(
+                    directory.path(),
+                ))
+                .unwrap(),
+            ),
         });
         let (origin, server) = serve(boundary.clone()).await;
         Self {
@@ -141,6 +172,7 @@ impl Fixture {
             )
             .unwrap(),
             sessions,
+            provider: self.boundary.provider.clone(),
         });
         (self.origin, self.server) = serve(self.boundary.clone()).await;
     }
@@ -462,7 +494,7 @@ async fn durable_reservations_hold_until_failed_cleanup_completes() {
         std::fs::read(outside.join("protected")).unwrap(),
         b"protected"
     );
-    f.boundary.sessions.expire().await;
+    f.boundary.cleanup_once().await;
     assert!(!payload.exists());
     let session = f.boundary.sessions.get("example", id).await.unwrap();
     assert_eq!(session.record.read().await.reserved_bytes, 0);
@@ -561,7 +593,7 @@ async fn restart_does_not_revive_expired_sessions_and_get_is_observational() {
         "upload_expired",
     )
     .await;
-    f.boundary.sessions.expire().await;
+    f.boundary.cleanup_once().await;
     assert!(!f
         .directory
         .path()
@@ -650,3 +682,5 @@ async fn framework_rejections_are_safe_versioned_errors_and_v0_is_unreachable() 
     .await;
     assert!(f.boundary.sessions.entries.lock().await.is_empty());
 }
+
+mod transfer_tests;

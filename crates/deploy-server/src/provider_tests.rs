@@ -1,0 +1,473 @@
+use super::signing::escape;
+use super::*;
+use axum::{
+    body::{to_bytes, Body as AxumBody},
+    extract::{Request, State},
+    response::Response as AxumResponse,
+    Router,
+};
+use deploy_core::transfer::PART_BYTES;
+use std::{
+    collections::BTreeMap,
+    fs::File,
+    io::{Seek, Write},
+    os::unix::fs::PermissionsExt,
+    sync::{Arc, Mutex},
+};
+
+#[derive(Clone, Copy, Default)]
+enum Fault {
+    #[default]
+    None,
+    Redirect,
+    Checksum,
+    EmbeddedError,
+    OversizedXml,
+}
+#[derive(Clone)]
+struct Object {
+    bytes: Vec<u8>,
+    digest: String,
+    content_type: String,
+}
+#[derive(Default)]
+struct FixtureState {
+    object: Option<Object>,
+    pending: Option<(String, String)>,
+    parts: BTreeMap<u32, Vec<u8>>,
+    requests: usize,
+    fault: Fault,
+}
+const ACCESS: &str = "SYNTHETIC_ACCESS";
+const SECRET: &str = "synthetic-secret-never-a-client-capability";
+const ID: &str = "opaque/+&=?";
+fn response(status: u16, headers: &[(&str, &str)], body: impl Into<AxumBody>) -> AxumResponse {
+    let mut builder = AxumResponse::builder().status(status);
+    for (key, value) in headers {
+        builder = builder.header(*key, *value);
+    }
+    builder.body(body.into()).unwrap()
+}
+async fn handle(State(shared): State<Arc<Mutex<FixtureState>>>, request: Request) -> AxumResponse {
+    let (parts, body) = request.into_parts();
+    let body = to_bytes(body, PART_BYTES as usize + 65536).await.unwrap();
+    let url = Url::parse(&format!(
+        "http://{}{}",
+        parts.headers["host"].to_str().unwrap(),
+        parts.uri
+    ))
+    .unwrap();
+    assert_eq!(url.path(), "/bucket/assets/blob.bin");
+    assert!(!url.as_str().contains(ACCESS));
+    assert!(!url.as_str().contains(SECRET));
+    assert!(!parts.headers.contains_key("cookie"));
+    assert!(!parts
+        .headers
+        .keys()
+        .any(|key| key.as_str().starts_with("x-takeoff")));
+    let authorization = parts.headers["authorization"].to_str().unwrap();
+    assert!(authorization.starts_with(&format!("AWS4-HMAC-SHA256 Credential={ACCESS}/")));
+    let signed = authorization
+        .split("SignedHeaders=")
+        .nth(1)
+        .unwrap()
+        .split(',')
+        .next()
+        .unwrap();
+    let mut headers = HeaderMap::new();
+    for name in signed.split(';') {
+        headers.insert(
+            axum::http::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+            parts.headers[name].clone(),
+        );
+    }
+    assert_eq!(parts.headers["x-amz-content-sha256"], hash(&body));
+    let signing = Signing {
+        access_key: ACCESS.into(),
+        secret_key: SECRET.into(),
+        region: "test-region".into(),
+    };
+    signing
+        .sign_at(
+            &parts.method,
+            &url,
+            &mut headers,
+            &hash(&body),
+            parts.headers["x-amz-date"].to_str().unwrap(),
+        )
+        .unwrap();
+    assert_eq!(headers["authorization"], parts.headers["authorization"]);
+    let query = url.query_pairs().into_owned().collect::<BTreeMap<_, _>>();
+    let mut state = shared.lock().unwrap();
+    state.requests += 1;
+    if matches!(state.fault, Fault::Redirect) {
+        return response(
+            307,
+            &[("location", "/do-not-follow")],
+            "provider private diagnostic",
+        );
+    }
+    match (parts.method.as_str(), query.get("uploadId")) {
+        ("HEAD" | "GET", _) => {
+            let Some(object) = state.object.as_ref() else {
+                return response(404, &[], "");
+            };
+            response(
+                200,
+                &[
+                    ("content-length", &object.bytes.len().to_string()),
+                    ("content-type", &object.content_type),
+                    ("x-amz-meta-sha256", &object.digest),
+                ],
+                if parts.method == Method::HEAD {
+                    Vec::new()
+                } else {
+                    object.bytes.clone()
+                },
+            )
+        }
+        ("PUT", None) => {
+            assert!(signed.contains("content-type"));
+            assert!(signed.contains("x-amz-meta-sha256"));
+            assert!(signed.contains("x-amz-checksum-sha256"));
+            let digest = hash(&body);
+            let expected = checksum(&digest).unwrap();
+            assert_eq!(parts.headers["x-amz-checksum-sha256"], expected);
+            assert_eq!(parts.headers["x-amz-meta-sha256"], digest);
+            state.object = Some(Object {
+                bytes: body.to_vec(),
+                digest,
+                content_type: parts.headers["content-type"].to_str().unwrap().into(),
+            });
+            response(
+                200,
+                &[(
+                    "x-amz-checksum-sha256",
+                    if matches!(state.fault, Fault::Checksum) {
+                        "wrong"
+                    } else {
+                        &expected
+                    },
+                )],
+                "",
+            )
+        }
+        ("POST", None) => {
+            assert_eq!(url.query(), Some("uploads="));
+            assert_eq!(parts.headers["x-amz-checksum-algorithm"], "SHA256");
+            state.pending = Some((
+                parts.headers["content-type"].to_str().unwrap().into(),
+                parts.headers["x-amz-meta-sha256"].to_str().unwrap().into(),
+            ));
+            if matches!(state.fault, Fault::OversizedXml) {
+                return response(200, &[], "x".repeat(65537));
+            }
+            response(200, &[], format!("<InitiateMultipartUploadResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Bucket>bucket</Bucket><Key>assets/blob.bin</Key><UploadId>{}</UploadId></InitiateMultipartUploadResult>", escape(ID)))
+        }
+        (method, Some(id)) => {
+            assert_eq!(id, ID);
+            assert!(url
+                .query()
+                .unwrap()
+                .contains("uploadId=opaque%2F%2B%26%3D%3F"));
+            match method {
+                "PUT" => {
+                    let number: u32 = query["partNumber"].parse().unwrap();
+                    let expected = checksum(&hash(&body)).unwrap();
+                    assert_eq!(parts.headers["x-amz-checksum-sha256"], expected);
+                    assert!(signed.contains("x-amz-checksum-sha256"));
+                    state.parts.insert(number, body.to_vec());
+                    response(
+                        200,
+                        &[
+                            ("etag", &format!("\"part-{number}\"")),
+                            (
+                                "x-amz-checksum-sha256",
+                                if matches!(state.fault, Fault::Checksum) {
+                                    "wrong"
+                                } else {
+                                    &expected
+                                },
+                            ),
+                        ],
+                        "",
+                    )
+                }
+                "POST" => {
+                    if matches!(state.fault, Fault::EmbeddedError) {
+                        return response(
+                            200,
+                            &[],
+                            "<Error><Code>SecretUpstreamDiagnostic</Code></Error>",
+                        );
+                    }
+                    let document = std::str::from_utf8(&body).unwrap();
+                    let mut bytes = Vec::new();
+                    for (number, part) in &state.parts {
+                        assert!(document.contains(&format!("<PartNumber>{number}</PartNumber><ETag>&quot;part-{number}&quot;</ETag><ChecksumSHA256>{}</ChecksumSHA256>", checksum(&hash(part)).unwrap())));
+                        bytes.extend_from_slice(part);
+                    }
+                    let (content_type, digest) = state.pending.take().unwrap();
+                    state.object = Some(Object {
+                        bytes,
+                        digest,
+                        content_type,
+                    });
+                    response(200, &[], "<CompleteMultipartUploadResult><Bucket>bucket</Bucket><Key>assets/blob.bin</Key><ETag>&quot;composite-1&quot;</ETag></CompleteMultipartUploadResult>")
+                }
+                "DELETE" => {
+                    state.pending = None;
+                    state.parts.clear();
+                    response(204, &[], "")
+                }
+                _ => panic!("unexpected provider operation"),
+            }
+        }
+        _ => panic!("unexpected provider request"),
+    }
+}
+struct Fixture {
+    provider: Provider,
+    shared: Arc<Mutex<FixtureState>>,
+    task: tokio::task::JoinHandle<()>,
+    _directory: tempfile::TempDir,
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+impl Fixture {
+    async fn new() -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/", listener.local_addr().unwrap());
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("credentials.json");
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&serde_json::json!({"access_key":ACCESS,"secret_key":SECRET}))
+                .unwrap(),
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let provider = Provider::from_configuration(configuration(endpoint, path)).unwrap();
+        let shared = Arc::new(Mutex::new(FixtureState::default()));
+        let app = Router::new().fallback(handle).with_state(shared.clone());
+        let task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        Self {
+            provider,
+            shared,
+            task,
+            _directory: directory,
+        }
+    }
+}
+fn configuration(endpoint: String, path: PathBuf) -> Configuration {
+    Configuration {
+        provider_endpoint: endpoint,
+        provider_bucket: "bucket".into(),
+        provider_region: "test-region".into(),
+        provider_credentials_file: path,
+        provider_ca_file: None,
+    }
+}
+fn blob(bytes: &[u8]) -> CdnBlob {
+    CdnBlob {
+        path: "asset.bin".into(),
+        key: "assets/blob.bin".into(),
+        url: "https://cdn.invalid/assets/blob.bin".into(),
+        size: bytes.len() as u64,
+        sha256: hash(bytes),
+        content_type: "application/octet-stream".into(),
+        parts_sha256: bytes.chunks(PART_BYTES as usize).map(hash).collect(),
+    }
+}
+fn spool(bytes: &[u8]) -> File {
+    let mut file = tempfile::tempfile().unwrap();
+    file.write_all(bytes).unwrap();
+    file.rewind().unwrap();
+    file
+}
+#[tokio::test]
+async fn single_upload_requires_exact_metadata_and_streamed_full_digest() {
+    let fixture = Fixture::new().await;
+    let blob = blob(b"abc");
+    assert!(!fixture.provider.verify(&blob).await.unwrap());
+    fixture.provider.put(&blob, spool(b"abc")).await.unwrap();
+    assert!(fixture.provider.verify(&blob).await.unwrap());
+    fixture
+        .shared
+        .lock()
+        .unwrap()
+        .object
+        .as_mut()
+        .unwrap()
+        .bytes = b"xyz".to_vec();
+    assert_eq!(
+        fixture.provider.verify(&blob).await.unwrap_err().body.code,
+        "integrity_failed"
+    );
+    fixture
+        .shared
+        .lock()
+        .unwrap()
+        .object
+        .as_mut()
+        .unwrap()
+        .content_type = "text/plain".into();
+    assert_eq!(
+        fixture.provider.verify(&blob).await.unwrap_err().body.code,
+        "integrity_failed"
+    );
+}
+#[tokio::test]
+async fn multipart_binds_id_part_number_length_digest_and_completion() {
+    let fixture = Fixture::new().await;
+    let mut bytes = vec![b'a'; PART_BYTES as usize];
+    bytes.extend_from_slice(b"tail");
+    let blob = blob(&bytes);
+    let id = fixture.provider.initiate(&blob).await.unwrap();
+    assert_eq!(id, ID);
+    let mut etags = Vec::new();
+    for (index, bytes) in bytes.chunks(PART_BYTES as usize).enumerate() {
+        etags.push(
+            fixture
+                .provider
+                .part(
+                    &blob,
+                    &id,
+                    index as u32 + 1,
+                    spool(bytes),
+                    bytes.len() as u64,
+                    &blob.parts_sha256[index],
+                )
+                .await
+                .unwrap(),
+        );
+    }
+    fixture.provider.complete(&blob, &id, &etags).await.unwrap();
+    assert!(fixture.provider.verify(&blob).await.unwrap());
+    let requests = fixture.shared.lock().unwrap().requests;
+    for (number, length, digest) in [
+        (0, 4, hash(b"tail")),
+        (2, 3, hash(b"tail")),
+        (2, 4, hash(b"wrong")),
+    ] {
+        assert_eq!(
+            fixture
+                .provider
+                .part(&blob, &id, number, spool(b"tail"), length, &digest)
+                .await
+                .unwrap_err()
+                .body
+                .code,
+            "integrity_failed"
+        );
+    }
+    assert_eq!(fixture.shared.lock().unwrap().requests, requests);
+}
+#[tokio::test]
+async fn failures_are_safe_and_do_not_follow_redirects() {
+    let fixture = Fixture::new().await;
+    let blob = blob(b"abc");
+    assert_eq!(
+        fixture
+            .provider
+            .put(&blob, spool(b"bad"))
+            .await
+            .unwrap_err()
+            .body
+            .code,
+        "integrity_failed"
+    );
+    assert_eq!(fixture.shared.lock().unwrap().requests, 0);
+    fixture.shared.lock().unwrap().fault = Fault::Redirect;
+    let error = fixture.provider.verify(&blob).await.unwrap_err();
+    assert_eq!(error.body.code, "provider_unavailable");
+    assert!(!format!("{error:?}").contains("private diagnostic"));
+    assert_eq!(fixture.shared.lock().unwrap().requests, 1);
+    fixture.shared.lock().unwrap().fault = Fault::Checksum;
+    assert_eq!(
+        fixture
+            .provider
+            .put(&blob, spool(b"abc"))
+            .await
+            .unwrap_err()
+            .body
+            .code,
+        "integrity_failed"
+    );
+    let id = fixture.provider.initiate(&blob).await.unwrap();
+    assert_eq!(
+        fixture
+            .provider
+            .part(&blob, &id, 1, spool(b"abc"), 3, &blob.sha256)
+            .await
+            .unwrap_err()
+            .body
+            .code,
+        "integrity_failed"
+    );
+    fixture.shared.lock().unwrap().fault = Fault::EmbeddedError;
+    let error = fixture
+        .provider
+        .complete(&blob, &id, &["\"part-1\"".into()])
+        .await
+        .unwrap_err();
+    assert_eq!(error.body.code, "provider_unavailable");
+    assert!(!format!("{error:?}").contains("SecretUpstreamDiagnostic"));
+    fixture.shared.lock().unwrap().fault = Fault::OversizedXml;
+    assert_eq!(
+        fixture
+            .provider
+            .initiate(&blob)
+            .await
+            .unwrap_err()
+            .body
+            .code,
+        "provider_unavailable"
+    );
+    fixture.shared.lock().unwrap().fault = Fault::None;
+    fixture.provider.abort(&blob, &id).await.unwrap();
+    assert!(fixture.shared.lock().unwrap().pending.is_none());
+}
+#[test]
+fn administrator_configuration_rejects_unsafe_sources_and_endpoints() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("credentials");
+    std::fs::write(
+        &path,
+        format!("{{\"access_key\":\"{ACCESS}\",\"secret_key\":\"{SECRET}\"}}"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    for endpoint in [
+        "http://provider.invalid/",
+        "https://user:password@provider.invalid/",
+        "https://provider.invalid/?token=secret",
+        "https://provider.invalid/#fragment",
+        "https://provider.invalid/prefix",
+    ] {
+        assert!(
+            Provider::from_configuration(configuration(endpoint.into(), path.clone())).is_err()
+        );
+    }
+    let mut config = configuration("https://provider.invalid/".into(), path.clone());
+    let ca = directory.path().join("empty-ca");
+    std::fs::write(&ca, b"").unwrap();
+    config.provider_ca_file = Some(ca);
+    assert!(Provider::from_configuration(config).is_err());
+    let link = directory.path().join("link");
+    std::os::unix::fs::symlink(&path, &link).unwrap();
+    assert!(
+        Provider::from_configuration(configuration("https://provider.invalid/".into(), link))
+            .is_err()
+    );
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(
+        Provider::from_configuration(configuration("https://provider.invalid/".into(), path))
+            .is_err()
+    );
+}

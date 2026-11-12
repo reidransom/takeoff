@@ -3,6 +3,9 @@ pub mod boundary;
 mod boundary_tests;
 mod protocol;
 pub use protocol::*;
+pub mod transfer;
+#[cfg(test)]
+mod transfer_tests;
 
 use std::fmt;
 

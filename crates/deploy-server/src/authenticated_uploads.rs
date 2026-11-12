@@ -20,6 +20,7 @@ use std::sync::Arc;
 pub struct Boundary {
     pub dash: Dash,
     pub sessions: Sessions,
+    pub provider: Arc<crate::provider::Provider>,
 }
 impl Boundary {
     /// Every request, including future publication submission, obtains a fresh
@@ -48,6 +49,26 @@ pub fn router(state: Arc<Boundary>, max_manifest_bytes: usize) -> Router {
         .route(
             "/v1/websites/{website}/uploads/{id}/files/{role}/{*path}",
             axum::routing::put(write),
+        )
+        .route(
+            "/v1/websites/{website}/uploads/{id}/plan",
+            post(crate::transfer_planning::plan),
+        )
+        .route(
+            "/v1/websites/{website}/uploads/{id}/finalize",
+            post(crate::handoff::finalize),
+        )
+        .route(
+            "/v1/websites/{website}/uploads/{id}/assets/{asset}/single",
+            axum::routing::put(crate::provider_transfers::single),
+        )
+        .route(
+            "/v1/websites/{website}/uploads/{id}/assets/{asset}/parts/{number}",
+            axum::routing::put(crate::provider_transfers::part),
+        )
+        .route(
+            "/v1/websites/{website}/uploads/{id}/assets/{asset}/complete",
+            post(crate::provider_transfers::complete),
         )
         .fallback(|| async { Error::missing() })
         .layer(axum::extract::DefaultBodyLimit::max(max_manifest_bytes))
@@ -126,9 +147,16 @@ async fn abort(
         .authorize_bound(&headers, &session, Action::Upload)
         .await?;
     // Revocation and cleanup outlive a disconnected caller, never its token.
-    tokio::spawn(async move { state.sessions.close(&session, UploadState::Cancelled).await })
-        .await
-        .map_err(Error::storage)??;
+    tokio::spawn(async move {
+        state
+            .sessions
+            .begin_close(&session, UploadState::Cancelled)
+            .await?;
+        crate::provider_transfers::cleanup(&state, &session).await?;
+        state.sessions.close(&session, UploadState::Cancelled).await
+    })
+    .await
+    .map_err(Error::storage)??;
     Ok(StatusCode::NO_CONTENT)
 }
 async fn write(
@@ -170,7 +198,14 @@ async fn write(
         .map_err(Error::storage)?;
     Ok(StatusCode::NO_CONTENT)
 }
-fn view(session: &Session, record: &Record) -> Result<serde_json::Value> {
+pub(crate) fn view(session: &Session, record: &Record) -> Result<serde_json::Value> {
+    let received = session.received(record)?;
+    let missing = record
+        .request
+        .files
+        .iter()
+        .filter(|f| !received.contains(f))
+        .collect::<Vec<_>>();
     let state =
         if record.state == UploadState::Uploading && record.expires_at <= upload_sessions::now() {
             UploadState::Expired
@@ -181,7 +216,11 @@ fn view(session: &Session, record: &Record) -> Result<serde_json::Value> {
         serde_json::json!({"version":1,"upload_id":record.upload_id,"operation_id":record.operation_id,"inventory_id":record.inventory_id,
         "website_id":record.binding.website_id,"target":record.binding.target,"expected_generation":record.binding.expected_generation,
         "state":state,"expires_at":timestamp(record.expires_at),"reserved_bytes":record.reserved_bytes,
-        "received":session.received(record)?}),
+        "received":received,
+        "missing_files":missing,
+        "inventory":record.inventory,
+        "provider":record.provider,
+        "handoff":if matches!(record.state,UploadState::Held | UploadState::Released) { Some(serde_json::json!({"namespace":record.binding.storage_policy.handoff_namespace,"upload_id":record.upload_id,"inventory_id":record.inventory_id,"state":if record.state == UploadState::Held {"held"}else{"released"}})) }else{None}}),
     )
 }
 fn timestamp(seconds: u64) -> String {
