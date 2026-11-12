@@ -950,11 +950,11 @@ A source file called `release.json` is ordinary public content, not metadata.
 
 ## Updating your files
 
-Edit, add, rename, or remove source files, then push again. The new release
-or local candidate contains exactly that push's site-file inventory. Removed
-files disappear from the new inventory, while older releases and candidates
-stay unchanged. Renaming a site file without changing its bytes can reuse
-stored content. Only missing content uploads.
+Edit, add, rename, or remove source files, then push again. The new publication
+contains exactly that push's public/private inventory. Removed files disappear
+from the new inventory, while retained releases stay unchanged. Verified payload
+from eligible daemon sessions can be reused; reuse copies bytes independently
+and never changes a retained handoff or release.
 
 ## Source requirements
 
@@ -997,39 +997,42 @@ authority; the client does not blindly retry it.
 
 ### Transfer-service restarts
 
-Private transfer plans and capabilities live in process memory. They don't
-resume after restart. Dash checks the stored deployment binding against the
-private plan registry. Confirmed plan loss closes a still-planned deployment
-with HTTP `409` and `transfer_lost`. A timeout or unavailable service does not
-prove plan loss. Start a new push to reuse verified blobs.
+Upload sessions are durable, not process-local capabilities. The daemon reloads
+`sessions/<upload_id>/record.json` with the original upload, publication operation,
+inventory, hook identities, owner, target, policy, deadline and provider evidence.
+Restart neither allocates a replacement identity nor revives expired writes.
+Dash owns publication records, retained releases and recovery; it does not check
+a private plan registry.
 
-Files on disk cannot restore old blob URLs, local CDN tokens, or multipart
-capabilities. Admitted, activating, and committed Dash work keeps its stored
-publication state when Rust restarts.
+Keep the printed upload/operation IDs. Inspect with fresh credentials and use
+the same upload's recovery command for an ambiguous publication. Status is
+observational: an unavailable service, lost response or unknown outcome is not
+permission to start a replacement push or delete evidence. Publication mutations
+require fresh user authorization; no bearer token is saved for restart.
 
-Only one private service may own a transfer root. Startup removes abandoned
-`work/` contents without following links. Blob streams use anonymous temporary
-inodes, so a crash leaves no reusable partial blob. Startup preserves verified
-CAS and every visible `staging/` envelope. Those files can be evidence for an
-unresolved publication even when the private plan is gone. Rust neither
-chooses the active release nor collects these roots.
+Only one service may own a transfer root. It acquires an exclusive root lock
+before loading sessions and retains ownership through shutdown. Startup checks
+session identities and accounts actual payload, spool, unfinished handoff and
+visible staging bytes; it refuses unsafe evidence rather than treating occupied
+storage as free. Anonymous temporary inodes do not become accepted partial files.
+Existing verified payload is checked before reuse. Provider intent and remote
+multipart IDs survive restart; ambiguous provider effects stay unresolved and
+charged, never silently replaced.
 
-To install a blob, Rust checks its size and SHA-256, syncs the inode,
-creates an immutable CAS link without replacement, and syncs its parent.
-It also syncs any new ancestor directories.
+Finalization records `finalizing` durably before building the exact public/private
+envelope under that session's `handoff-work/`. It verifies the copied files and
+internal manifest, seals and syncs the tree, installs it without replacement at
+`staging/<upload_id>`, then durably records `held`. If installation became visible
+before recording held, an authenticated retry validates and syncs that same tree;
+it does not overwrite it. Held handoffs survive expiry, cancellation and restart.
 
-Finalization copies verified CAS content into a separate work envelope.
-It installs and syncs the exact `public/` files, then internal `release.json`.
-It validates the envelope again, syncs files and directories bottom-up,
-renames without replacement into `staging/`, and syncs both source and
-destination directories. Only then does it record completion in memory or
-return success.
-
-If a directory sync fails after the envelope becomes visible, a retry in
-the same process validates and syncs it again rather than replacing it.
-A visible rename alone does not guarantee survival after power loss.
-Provision the roots durably before startup and use storage that honors syncs.
-Local SIGKILL and restart tests do not prove power-loss safety.
+Only Dash's matching, bound `released` acknowledgement permits handoff deletion.
+Deletion failures retain durable ownership and charges for retry. Verified
+session payload may remain charged and reusable until its original deadline;
+retained Dash releases, private revisions and rollback pins are never daemon
+cleanup targets. A visible rename alone does not prove power-loss durability:
+provision durable roots and storage that honors syncs. Restart tests do not prove
+physical power-loss safety.
 
 ### Private Linux deployment boundary
 
@@ -1046,10 +1049,10 @@ TLS-SNI passthrough proxy permits the configured Dash/provider destinations whil
 leaving hostname/CA verification enabled. Native Overmind strips inherited
 dotenv/SQL/proxy authority but, unlike the container, shares the host network.
 
-Completed candidates give the admission group directory mode `0750` and
-file mode `0640`. Incomplete temporary and CAS inodes stay `0600`.
-Startup doesn't repair permissions recursively. Migrate existing storage
-with writers stopped before using it.
+Sealed handoffs give the admission group directory mode `0550` and file mode
+`0440`; in-progress payload and temporary inodes remain private. Startup does not
+repair arbitrary existing trees or import old CAS/plan storage. Stop writers and
+follow the coordinated migration procedure before selecting a fresh boundary root.
 
 Caddy has a separate non-root UID, read-only site mounts, and group-readable
 sealed public files. Internal `release.json` stays owner-only at `0400`;
@@ -1097,24 +1100,19 @@ same admitted commit, or keeps the intent unresolved and blocks unsafe work.
 Restore an unavailable edge, disabled target, or corrupt or missing candidate.
 Deleting the evidence is not recovery.
 
-A committed result records past success, not current selection. Repeating
-an old commit after a newer publication won't reactivate it. A lost response
-proves neither success nor failure. Keep the printed ID and use status,
-commit, or the identical rollback command. Inspect current selection
-separately to find what is live.
+A committed result records past success, not current selection. Inspecting or
+recovering an old committed operation after a newer publication will not
+reactivate it. A lost response proves neither success nor failure. Keep the
+printed upload/operation ID and use its status/recover command; retry a rollback
+only with its original identity. Inspect current selection separately.
 
-Dash's Linux failure tests are in `testdb/test_external_sync_client.py`.
-They use the CLI, Rust, Dash HTTP, disposable PostgreSQL, loopback S3, and
-Caddy fixtures from the repeat-publication tests. They interrupt CAS,
-candidate creation, admission, activation, and outcome recording. Cases
-cover separate and combined process restarts, cleanup ownership after lost
-acknowledgements, competing publication, rollback, and retention, and exact
-file deletions in the next served release.
-
-Caddy validation or load rejection keeps the previous selection until the
-same deployment can finish. These tests need no cloud credentials.
-They check process restarts, not physical power loss, real providers, or
-deployed topology.
+Use the owned local acceptance fixture linked below to exercise the real
+authenticated client, daemon, Dash, PostgreSQL, provider fixture and Caddy.
+Check exact public/private files, immutable retained history, publication outcome,
+restart/recovery and rollback, without substituting transfer completion for
+publication success. An unresolved activation or unavailable edge must retain
+its evidence and block conflicting work. Local fixtures do not establish physical
+power-loss safety, real-provider behavior or deployed topology.
 
 | Error or symptom | Action |
 | --- | --- |
