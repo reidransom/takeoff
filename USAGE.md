@@ -97,7 +97,7 @@ The client has no TLS-verification bypass, and the image has no
 The image runs `/takeoffd` as UID `1001`, GID `1000`. It needs explicit Dash
 origin/service identity/private secret file, provider endpoint/bucket/region/
 private credentials, profile and handoff namespace in addition to its storage
-roots and listener. Supply verified CA bundles for private HTTPS. Missing or
+root and listener. Supply verified CA bundles for private HTTPS. Missing or
 untrusted Dash readiness fails startup; neither a networkless receiver nor an
 unauthenticated staging service is a valid upload runtime.
 
@@ -108,8 +108,8 @@ Only the configured Dash/provider names may leave that bridge. PostgreSQL and
 Caddy administration have no route or mount. Dash/Caddy public `/v1/*` routing
 reaches the authenticated daemon directly; Flask never proxies bytes.
 
-The image opens no TCP port and does not repair permissions. Provision disjoint
-root/CDN/socket directories for the selected UID/GID. Do not share mutable legacy
+The image opens no TCP port and does not repair permissions. Provision separate
+upload-root/socket directories for the selected UID/GID. Do not share mutable legacy
 trees with the fresh boundary root. Keep storage across container replacement;
 the same durable session identities survive restart. SIGINT and SIGTERM drain
 active HTTP requests. A CLI URL is an authenticated HTTP origin, not a Unix path.
@@ -1036,8 +1036,9 @@ physical power-loss safety.
 
 ### Private Linux deployment boundary
 
-Give takeoffd disjoint `--root` and `--cdn-root` directories and exactly one
-listener. TCP loopback is authenticated `/v1`, not `/v0` staging. Dash deployments
+Give takeoffd a private upload-session/handoff `--root` directory and exactly one
+listener, with its socket directory outside that root. Both transports expose
+authenticated `/v1`, not `/v0` staging. Dash deployments
 use `--socket /run/takeoff/boundary.sock`, mode `0660`, with a provisioned
 `SYNC_UID:APP_GID` parent (`2750`). Unsafe/foreign/live socket entries fail;
 only a stale owned socket may be removed after acquiring the writer lock.

@@ -33,11 +33,9 @@ struct Cli {
     socket: Option<PathBuf>,
     #[arg(
         long,
-        help = "Private CAS and candidate storage root (use a fresh root for cutover)"
+        help = "Private upload session and sealed handoff storage root (use a fresh root for cutover)"
     )]
     root: PathBuf,
-    #[arg(long)]
-    cdn_root: PathBuf,
     #[command(flatten)]
     limits: limits::Limits,
     #[command(flatten)]
@@ -61,12 +59,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     }
     cli.limits.validate()?;
     let root = storage::directory(&cli.root)?;
-    let _cdn = storage::directory(&cli.cdn_root)?;
     let root_path = cli.root.canonicalize()?;
-    let cdn_path = cli.cdn_root.canonicalize()?;
-    if root_path.starts_with(&cdn_path) || cdn_path.starts_with(&root_path) {
-        return Err("root and cdn-root must be disjoint directories".into());
-    }
     if let Some(path) = &cli.socket {
         if !path.is_absolute() {
             return Err("socket path must be absolute".into());
@@ -75,8 +68,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             .parent()
             .ok_or("socket requires a parent directory")?
             .canonicalize()?;
-        if parent.starts_with(&root_path) || parent.starts_with(&cdn_path) {
-            return Err("socket directory must be outside storage roots".into());
+        if parent.starts_with(&root_path) {
+            return Err("socket directory must be outside storage root".into());
         }
     }
     storage::lock_transfer_root(&root)?;
@@ -188,29 +181,8 @@ mod tests {
         }
     }
     #[tokio::test]
-    async fn rejects_overlapping_roots_and_legacy_content() {
+    async fn rejects_legacy_content() {
         let d = tempfile::tempdir().unwrap();
-        for (root, cdn) in [
-            (d.path().join("same"), d.path().join("same")),
-            (d.path().join("ancestor"), d.path().join("ancestor/cdn")),
-            (d.path().join("reverse/root"), d.path().join("reverse")),
-        ] {
-            let error = run(Cli {
-                listen: Some("127.0.0.1:0".parse().unwrap()),
-                socket: None,
-                root,
-                cdn_root: cdn,
-                limits: limits::Limits::default(),
-                authorization: authorization(d.path()),
-                provider: provider::test_configuration(d.path()),
-            })
-            .await
-            .unwrap_err();
-            assert_eq!(
-                error.to_string(),
-                "root and cdn-root must be disjoint directories"
-            );
-        }
         let root = d.path().join("legacy");
         std::fs::create_dir(&root).unwrap();
         std::fs::write(root.join("release.json"), b"old metadata").unwrap();
@@ -219,7 +191,6 @@ mod tests {
                 listen: Some("127.0.0.1:0".parse().unwrap()),
                 socket: None,
                 root: root.clone(),
-                cdn_root: d.path().join("cdn"),
                 limits: limits::Limits::default(),
                 authorization: authorization(d.path()),
                 provider: provider::test_configuration(d.path()),
@@ -243,7 +214,6 @@ mod tests {
             listen: None,
             socket: Some(root.join("private.sock")),
             root: root.clone(),
-            cdn_root: d.path().join("cdn"),
             limits: limits::Limits::default(),
             authorization: authorization(d.path()),
             provider: provider::test_configuration(d.path()),
@@ -252,7 +222,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(
             error.to_string(),
-            "socket directory must be outside storage roots"
+            "socket directory must be outside storage root"
         );
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
     }
@@ -289,8 +259,6 @@ mod tests {
         let roots = [
             "--root",
             "/transfer",
-            "--cdn-root",
-            "/cdn",
             "--dash-origin",
             "http://127.0.0.1:9",
             "--dash-service-id",

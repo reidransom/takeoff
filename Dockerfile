@@ -38,11 +38,11 @@ RUN --mount=type=cache,id=takeoff-registry,target=/usr/local/cargo/registry,shar
     && readelf --program-headers --dynamic /out/takeoff /out/takeoffd > /out/elf.txt \
     && ! grep -E 'INTERP|NEEDED' /out/elf.txt
 RUN mkdir -p /runtime/client/work \
-        /runtime/daemon/transfer /runtime/daemon/cdn /runtime/daemon/run/takeoff \
+        /runtime/daemon/transfer /runtime/daemon/run/takeoff \
     && chown 65532:65532 /runtime/client/work \
     && chmod 0755 /runtime/client/work \
-    && chown 1001:1000 /runtime/daemon/transfer /runtime/daemon/cdn /runtime/daemon/run/takeoff \
-    && chmod 0750 /runtime/daemon/transfer /runtime/daemon/cdn \
+    && chown 1001:1000 /runtime/daemon/transfer /runtime/daemon/run/takeoff \
+    && chmod 0750 /runtime/daemon/transfer \
     && chmod 0700 /runtime/daemon/run/takeoff
 
 FROM scratch AS takeoff
@@ -59,4 +59,4 @@ COPY --from=release /runtime/daemon/ /
 USER 1001:1000
 STOPSIGNAL SIGINT
 ENTRYPOINT ["/takeoffd"]
-CMD ["--socket", "/run/takeoff/transfer.sock", "--root", "/transfer", "--cdn-root", "/cdn"]
+CMD ["--socket", "/run/takeoff/transfer.sock", "--root", "/transfer"]
