@@ -54,7 +54,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python3 tools/package_binaries.py --version "$RELEASE_TAG" \
+          sh tools/run_image_tool.sh "takeoff-test:$IMAGE_TAG" package-binaries --version "$RELEASE_TAG" \
             --client-image "takeoff:$IMAGE_TAG" --daemon-image "takeoffd:$IMAGE_TAG" \
             --output-dir binary-release-assets
       - name: Upload and finalize Forgejo binary release

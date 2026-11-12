@@ -27,7 +27,7 @@ fn require(ok: bool, message: impl Into<String>) -> Result<()> {
 }
 
 // Inherit the CLI environment, including remote daemon/context/TLS settings.
-fn docker(args: &[&str], timeout: u64, check: bool) -> Result<Output> {
+pub(super) fn docker(args: &[&str], timeout: u64, check: bool) -> Result<Output> {
     let mut child = Command::new("docker")
         .args(args)
         .stdout(Stdio::piped())

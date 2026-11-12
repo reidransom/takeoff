@@ -177,7 +177,7 @@ Register an isolated runner with the label in repository variable
 `DOCKER_RUNNER`, which defaults to `takeoff-docker`. Its job environment needs
 Docker CLI and daemon access, Bash, and Node compatible with the
 checkout action's Node 20 runtime. Host Python 3 remains temporarily required
-by standalone release packaging/publication, not by image smoke. A remote
+by standalone release publication, not by image smoke or packaging. A remote
 `DOCKER_HOST` works too.
 Don't use the generic `docker` label. It can select a shared runner without
 Docker installed, or a prod runner. Docker access is privileged, so keep this
@@ -323,15 +323,17 @@ To package locally, build all three targets with `--platform linux/amd64` and
 run the image smoke test above. Use a fresh output directory:
 
 ```sh
-python3 tools/package_binaries.py --version v1.2.3 \
+sh tools/run_image_tool.sh takeoff-test:local package-binaries --version v1.2.3 \
   --client-image takeoff:local --daemon-image takeoffd:local \
   --output-dir binary-release-assets
 ```
 
-Packaging checks image platforms and produces two reproducible archives and
-`SHA256SUMS`. It removes only the temporary extraction containers it creates.
-It needs no Dash access, host binaries, or running runtime container.
-Docker builds exclude `tools/` and the package output directory.
+The source-built native tool resolves both images to immutable Linux/amd64 IDs
+and produces two reproducible archives and `SHA256SUMS`. It validates ELF headers,
+preserves executable bytes, and normalizes archive metadata. Reproducibility is
+between equivalent inputs to this tool, not the former Python compressor.
+It removes only its owned, never-started extraction containers and needs no Dash
+access or host Rust. Docker builds exclude `tools/` and the package output directory.
 
 To upload as an administrator, supply the Forgejo origin and API URL,
 `owner/repo`, existing tag, full commit, and package directory. Pass an
@@ -374,17 +376,21 @@ The API uses Forgejo's
 tag, and attachment endpoints. Private draft downloads use the restricted
 release token described above.
 
-These tests use a local API fixture, not real tags, releases, or external requests:
+Run the publisher's local API fixture tests and the native packaging tests:
 
 ```sh
 python3 -m unittest discover -s tools -p 'test_*release.py'
-python3 -m unittest discover -s tools -p 'test_package_binaries.py'
+cargo test --locked -p xtask package_binaries::tests
 ```
 
 They check multipart bytes, draft publication, recovery after partial uploads,
 published reruns, conflicting assets, tag and commit checks, and redirects
 that must not leak credentials. Passing them does not prove that a Forgejo
 runner or remote publication is configured. Test those with a real dispatch.
+
+Packaging tests use synthetic ELF payloads, real archives/checksums, temporary
+directories, and an in-memory Docker boundary, without a daemon. They cover
+determinism, metadata, validation refusals, and owned-only failure cleanup.
 
 
 ## Push a directory to Dash
