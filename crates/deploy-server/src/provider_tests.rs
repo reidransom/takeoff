@@ -11,7 +11,6 @@ use std::{
     collections::BTreeMap,
     fs::File,
     io::{Seek, Write},
-    os::unix::fs::PermissionsExt,
     sync::{Arc, Mutex},
 };
 
@@ -230,7 +229,6 @@ struct Fixture {
     provider: Provider,
     shared: Arc<Mutex<FixtureState>>,
     task: tokio::task::JoinHandle<()>,
-    _directory: tempfile::TempDir,
 }
 impl Drop for Fixture {
     fn drop(&mut self) {
@@ -241,16 +239,7 @@ impl Fixture {
     async fn new() -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}/", listener.local_addr().unwrap());
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("credentials.json");
-        std::fs::write(
-            &path,
-            serde_json::to_vec(&serde_json::json!({"access_key":ACCESS,"secret_key":SECRET}))
-                .unwrap(),
-        )
-        .unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let provider = Provider::from_configuration(configuration(endpoint, path)).unwrap();
+        let provider = Provider::from_environment(configuration(endpoint), environment).unwrap();
         let shared = Arc::new(Mutex::new(FixtureState::default()));
         let app = Router::new().fallback(handle).with_state(shared.clone());
         let task = tokio::spawn(async move {
@@ -260,16 +249,14 @@ impl Fixture {
             provider,
             shared,
             task,
-            _directory: directory,
         }
     }
 }
-fn configuration(endpoint: String, path: PathBuf) -> Configuration {
+fn configuration(endpoint: String) -> Configuration {
     Configuration {
         provider_endpoint: endpoint,
         provider_bucket: "bucket".into(),
         provider_region: "test-region".into(),
-        provider_credentials_file: path,
         provider_ca_file: None,
     }
 }
@@ -433,16 +420,16 @@ async fn failures_are_safe_and_do_not_follow_redirects() {
     fixture.provider.abort(&blob, &id).await.unwrap();
     assert!(fixture.shared.lock().unwrap().pending.is_none());
 }
+fn environment(name: &str) -> std::result::Result<String, std::env::VarError> {
+    match name {
+        "TAKEOFF_PROVIDER_ACCESS_KEY" => Ok(ACCESS.into()),
+        "TAKEOFF_PROVIDER_SECRET_KEY" => Ok(SECRET.into()),
+        _ => Err(std::env::VarError::NotPresent),
+    }
+}
+
 #[test]
-fn administrator_configuration_rejects_unsafe_sources_and_endpoints() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("credentials");
-    std::fs::write(
-        &path,
-        format!("{{\"access_key\":\"{ACCESS}\",\"secret_key\":\"{SECRET}\"}}"),
-    )
-    .unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+fn administrator_configuration_rejects_unsafe_endpoints() {
     for endpoint in [
         "http://provider.invalid/",
         "https://user:password@provider.invalid/",
@@ -450,24 +437,34 @@ fn administrator_configuration_rejects_unsafe_sources_and_endpoints() {
         "https://provider.invalid/#fragment",
         "https://provider.invalid/prefix",
     ] {
-        assert!(
-            Provider::from_configuration(configuration(endpoint.into(), path.clone())).is_err()
-        );
+        assert!(Provider::from_environment(configuration(endpoint.into()), environment).is_err());
     }
-    let mut config = configuration("https://provider.invalid/".into(), path.clone());
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = configuration("https://provider.invalid/".into());
     let ca = directory.path().join("empty-ca");
     std::fs::write(&ca, b"").unwrap();
     config.provider_ca_file = Some(ca);
-    assert!(Provider::from_configuration(config).is_err());
-    let link = directory.path().join("link");
-    std::os::unix::fs::symlink(&path, &link).unwrap();
-    assert!(
-        Provider::from_configuration(configuration("https://provider.invalid/".into(), link))
-            .is_err()
-    );
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-    assert!(
-        Provider::from_configuration(configuration("https://provider.invalid/".into(), path))
-            .is_err()
-    );
+    assert!(Provider::from_environment(config, environment).is_err());
+}
+
+#[test]
+fn provider_environment_rejects_missing_and_invalid_secrets_without_disclosure() {
+    use std::os::unix::ffi::OsStringExt;
+    for key in ["TAKEOFF_PROVIDER_ACCESS_KEY", "TAKEOFF_PROVIDER_SECRET_KEY"] {
+        for value in [
+            Err(std::env::VarError::NotPresent),
+            Err(std::env::VarError::NotUnicode(std::ffi::OsString::from_vec(vec![255]))),
+            Ok(String::new()),
+            Ok("private invalid value".into()),
+            Ok("x".repeat(1025)),
+        ] {
+            let result = Provider::from_environment(
+                configuration("https://provider.invalid/".into()),
+                |name| if name == key { value.clone() } else { environment(name) },
+            );
+            let error = result.err().expect("invalid secret must fail");
+            assert_eq!(error.to_string(), "invalid or unavailable provider configuration");
+        }
+    }
+    assert!(Provider::from_environment(configuration("https://provider.invalid/".into()), environment).is_ok());
 }

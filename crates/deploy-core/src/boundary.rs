@@ -41,7 +41,6 @@ pub struct UploadRequest {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StoragePolicy {
-    pub provider_profile: String,
     pub environment: String,
     pub asset_prefix: String,
     pub cdn_base_url: String,

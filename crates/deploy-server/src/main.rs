@@ -85,7 +85,6 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 &root,
                 &sites,
                 cli.limits.clone(),
-                dash.service_id(),
             )?;
             let boundary = Arc::new(authenticated_uploads::Boundary {
                 dash,
@@ -104,7 +103,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let dash = dash_authorization::Dash::from_configuration(cli.authorization)?;
             dash.preflight().await?;
             let sessions =
-                upload_sessions::Sessions::open(&root, &sites, cli.limits, dash.service_id())?;
+                upload_sessions::Sessions::open(&root, &sites, cli.limits)?;
             let boundary = Arc::new(authenticated_uploads::Boundary {
                 dash,
                 sessions,
@@ -173,15 +172,9 @@ fn unix_listener(path: &Path) -> std::io::Result<tokio::net::UnixListener> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn authorization(directory: &Path) -> dash_authorization::Configuration {
-        let secret = directory.join("service-secret");
-        std::fs::write(&secret, b"synthetic-service-secret-at-least-32-bytes").unwrap();
-        std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
+    fn authorization() -> dash_authorization::Configuration {
         dash_authorization::Configuration {
             dash_origin: "http://127.0.0.1:9".into(),
-            dash_service_id: "takeoff-test".into(),
-            dash_service_secret_file: secret,
-            provider_profile: "default".into(),
             dash_ca_file: None,
         }
     }
@@ -198,8 +191,8 @@ mod tests {
                 root: root.clone(),
                 sites_root: d.path().join("sites"),
                 limits: limits::Limits::default(),
-                authorization: authorization(d.path()),
-                provider: provider::test_configuration(d.path()),
+                authorization: authorization(),
+                provider: provider::test_configuration(),
             })
             .await
             .unwrap_err()
@@ -222,8 +215,8 @@ mod tests {
             root: root.clone(),
             sites_root: d.path().join("sites"),
             limits: limits::Limits::default(),
-            authorization: authorization(d.path()),
-            provider: provider::test_configuration(d.path()),
+            authorization: authorization(),
+            provider: provider::test_configuration(),
         })
         .await
         .unwrap_err();
@@ -268,12 +261,6 @@ mod tests {
             "/transfer",
             "--dash-origin",
             "http://127.0.0.1:9",
-            "--dash-service-id",
-            "daemon",
-            "--dash-service-secret-file",
-            "/run/secret",
-            "--provider-profile",
-            "local",
             "--sites-root",
             "/sites",
             "--provider-endpoint",
@@ -282,8 +269,6 @@ mod tests {
             "local",
             "--provider-region",
             "test",
-            "--provider-credentials-file",
-            "/run/provider-secret",
         ];
         assert!(Cli::try_parse_from(["takeoffd"].into_iter().chain(roots)).is_err());
         assert!(Cli::try_parse_from(
@@ -304,6 +289,20 @@ mod tests {
                 .chain(roots)
         )
         .is_ok());
+        for flag in [
+            "--dash-service-secret-file",
+            "--provider-credentials-file",
+            "--dash-service-secret",
+            "--provider-access-key",
+            "--provider-secret-key",
+        ] {
+            assert!(Cli::try_parse_from(
+                ["takeoffd", "--socket", "/run/private.sock", flag, "unused"]
+                    .into_iter()
+                    .chain(roots)
+            )
+            .is_err());
+        }
     }
 }
 

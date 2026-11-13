@@ -2,11 +2,8 @@ use crate::boundary_error::{Error, Result};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use deploy_core::transfer::CdnBlob;
 use reqwest::{redirect::Policy, Body, Client, Method, Response, Url};
-use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
-    io::Read,
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::PathBuf,
     time::Duration,
 };
@@ -25,14 +22,9 @@ pub struct Configuration {
     pub provider_bucket: String,
     #[arg(long)]
     pub provider_region: String,
-    /// Private owned JSON file containing access_key and secret_key.
-    #[arg(long)]
-    pub provider_credentials_file: PathBuf,
     #[arg(long)]
     pub provider_ca_file: Option<PathBuf>,
 }
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Credentials {
     access_key: String,
     secret_key: String,
@@ -71,26 +63,25 @@ impl Provider {
     pub fn from_configuration(
         config: Configuration,
     ) -> std::result::Result<Self, Box<dyn std::error::Error>> {
-        Self::configure(config).map_err(|_| "invalid or unavailable provider configuration".into())
+        Self::from_environment(config, |name| std::env::var(name))
     }
-    fn configure(config: Configuration) -> std::result::Result<Self, Box<dyn std::error::Error>> {
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&config.provider_credentials_file)?;
-        let metadata = file.metadata()?;
-        if !metadata.is_file()
-            || metadata.uid() != unsafe { libc::geteuid() }
-            || metadata.mode() & 0o077 != 0
-        {
-            return Err("private owned credentials required".into());
-        }
-        let mut bytes = Vec::new();
-        file.take(8193).read_to_end(&mut bytes)?;
-        if bytes.len() > 8192 {
-            return Err("oversized credentials".into());
-        }
-        let credentials: Credentials = serde_json::from_slice(&bytes)?;
+    pub(crate) fn from_environment(
+        config: Configuration,
+        environment: impl Fn(&str) -> std::result::Result<String, std::env::VarError>,
+    ) -> std::result::Result<Self, Box<dyn std::error::Error>> {
+        Self::configure(config, environment)
+            .map_err(|_| "invalid or unavailable provider configuration".into())
+    }
+    fn configure(
+        config: Configuration,
+        environment: impl Fn(&str) -> std::result::Result<String, std::env::VarError>,
+    ) -> std::result::Result<Self, Box<dyn std::error::Error>> {
+        let credentials = Credentials {
+            access_key: environment("TAKEOFF_PROVIDER_ACCESS_KEY")
+                .map_err(|_| "missing or invalid provider access key")?,
+            secret_key: environment("TAKEOFF_PROVIDER_SECRET_KEY")
+                .map_err(|_| "missing or invalid provider secret key")?,
+        };
         if credentials.access_key.is_empty()
             || credentials.access_key.len() > 128
             || !credentials
@@ -276,16 +267,20 @@ impl Provider {
 mod tests;
 
 #[cfg(test)]
-pub fn test_configuration(directory: &std::path::Path) -> Configuration {
-    use std::os::unix::fs::PermissionsExt;
-    let path = directory.join("provider-credentials.json");
-    std::fs::write(&path, br#"{"access_key":"SYNTHETIC_TEST_ACCESS","secret_key":"synthetic-test-secret-not-a-client-token"}"#).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+pub fn test_configuration() -> Configuration {
     Configuration {
         provider_endpoint: "http://127.0.0.1:9".into(),
         provider_bucket: "synthetic-test-bucket".into(),
         provider_region: "synthetic-test-region".into(),
-        provider_credentials_file: path,
         provider_ca_file: None,
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_environment(name: &str) -> std::result::Result<String, std::env::VarError> {
+    match name {
+        "TAKEOFF_PROVIDER_ACCESS_KEY" => Ok("SYNTHETIC_TEST_ACCESS".into()),
+        "TAKEOFF_PROVIDER_SECRET_KEY" => Ok("synthetic-test-secret-not-a-client-token".into()),
+        _ => Err(std::env::VarError::NotPresent),
     }
 }

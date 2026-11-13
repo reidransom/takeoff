@@ -16,7 +16,6 @@ const SECRET: &str = "synthetic-service-secret-longer-than-32-characters";
 struct Policy {
     denied: AtomicBool,
     generation: AtomicU64,
-    profile: Mutex<String>,
     fault: Mutex<Option<(StatusCode, String)>>,
     seen: Mutex<Vec<(HeaderMap, Value)>>,
     publication: Mutex<Option<Value>>,
@@ -48,7 +47,7 @@ async fn authorize(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    assert_eq!(headers["x-dash-service-id"], "test-daemon");
+    assert!(!headers.contains_key("x-dash-service-id"));
     assert_eq!(
         headers["x-dash-service-authorization"],
         format!("Bearer {SECRET}")
@@ -71,11 +70,11 @@ async fn authorize(
     } else {
         1
     };
-    Json(json!({"version":1,"user_id":user_id,"website_id":if site == "example" {3}else{4},"website":site,"target":body["target"],"action":body["action"],"deploy_id":body["deploy_id"],"expected_generation":policy.generation.load(Ordering::SeqCst),"token_expires_at":"2026-11-12T21:02:03.123456Z","storage_policy":{"provider_profile":policy.profile.lock().unwrap().clone(),"environment":"test","asset_prefix":format!("{site}/test/assets-rev/"),"cdn_base_url":"http://127.0.0.1:9"}})).into_response()
+    Json(json!({"version":1,"user_id":user_id,"website_id":if site == "example" {3}else{4},"website":site,"target":body["target"],"action":body["action"],"deploy_id":body["deploy_id"],"expected_generation":policy.generation.load(Ordering::SeqCst),"token_expires_at":"2026-11-12T21:02:03.123456Z","storage_policy":{"environment":"test","asset_prefix":format!("{site}/test/assets-rev/"),"cdn_base_url":"http://127.0.0.1:9"}})).into_response()
 }
 async fn publication(State(policy): State<Arc<Policy>>, headers: HeaderMap) -> Response {
     assert!(!headers.contains_key("authorization"));
-    assert_eq!(headers["x-dash-service-id"], "test-daemon");
+    assert!(!headers.contains_key("x-dash-service-id"));
     assert_eq!(
         headers["x-dash-service-authorization"],
         format!("Bearer {SECRET}")
@@ -97,7 +96,6 @@ impl Fixture {
         let policy = Arc::new(Policy {
             denied: AtomicBool::new(false),
             generation: AtomicU64::new(0),
-            profile: Mutex::new("local".into()),
             fault: Mutex::new(None),
             seen: Mutex::new(vec![]),
             publication: Mutex::new(None),
@@ -118,14 +116,15 @@ impl Fixture {
         let sites = storage::directory(&directory.path().join("sites")).unwrap();
         storage::subdirectory(&sites, "example").unwrap();
         storage::subdirectory(&sites, "other").unwrap();
-        let sessions = Sessions::open(&root, &sites, limits, "test-daemon").unwrap();
+        let sessions = Sessions::open(&root, &sites, limits).unwrap();
         let boundary = Arc::new(Boundary {
-            dash: Dash::new(&dash_origin, "test-daemon", SECRET, "local", None).unwrap(),
+            dash: Dash::new(&dash_origin, SECRET, None).unwrap(),
             sessions,
             provider: Arc::new(
-                crate::provider::Provider::from_configuration(crate::provider::test_configuration(
-                    directory.path(),
-                ))
+                crate::provider::Provider::from_environment(
+                    crate::provider::test_configuration(),
+                    crate::provider::test_environment,
+                )
                 .unwrap(),
             ),
         });
@@ -165,11 +164,10 @@ impl Fixture {
             &root,
             &self.boundary.sessions.sites,
             self.boundary.sessions.limits.clone(),
-            "test-daemon",
         )
         .unwrap();
         self.boundary = Arc::new(Boundary {
-            dash: Dash::new(&self.dash_origin, "test-daemon", SECRET, "local", None).unwrap(),
+            dash: Dash::new(&self.dash_origin, SECRET, None).unwrap(),
             sessions,
             provider: self.boundary.provider.clone(),
         });
@@ -418,19 +416,6 @@ async fn rejects_untrusted_headers_and_malformed_or_unavailable_authorizer() {
         .await;
     }
     *f.policy.fault.lock().unwrap() = None;
-    *f.policy.profile.lock().unwrap() = "unknown-profile".into();
-    code(
-        f.client
-            .post(f.url(""))
-            .bearer_auth("owner-token")
-            .json(&request())
-            .send()
-            .await
-            .unwrap(),
-        StatusCode::SERVICE_UNAVAILABLE,
-        "authorization_unavailable",
-    )
-    .await;
     f._dash.abort();
     code(
         f.client
@@ -483,7 +468,6 @@ async fn durable_reservations_hold_until_failed_cleanup_completes() {
         &root,
         &f.boundary.sessions.sites,
         f.boundary.sessions.limits.clone(),
-        "test-daemon"
     )
     .is_err());
     std::fs::remove_file(&payload).unwrap();
@@ -616,9 +600,8 @@ async fn restart_does_not_revive_expired_sessions_and_get_is_observational() {
         &root,
         &f.boundary.sessions.sites,
         Default::default(),
-        "different-daemon"
     )
-    .is_err());
+    .is_ok());
 }
 
 #[tokio::test]
@@ -742,4 +725,30 @@ async fn unix_listener_rejects_every_legacy_endpoint() {
     }
     assert!(f.boundary.sessions.entries.lock().await.is_empty());
     server.abort();
+}
+
+#[tokio::test]
+async fn persisted_bindings_contain_only_authorization_scope_and_storage_policy() {
+    let f = Fixture::new(Default::default()).await;
+    let created = f.create().await;
+    let id = created["upload_id"].as_str().unwrap();
+    let session = f.boundary.sessions.get("example", id).await.unwrap();
+    let record = session.record.read().await;
+    let binding = serde_json::to_value(&record.binding).unwrap();
+    assert_eq!(
+        binding.as_object().unwrap().keys().map(String::as_str).collect::<Vec<_>>(),
+        vec!["expected_generation", "storage_policy", "target", "user_id", "website", "website_id"]
+    );
+    assert_eq!(
+        binding["storage_policy"].as_object().unwrap().keys().map(String::as_str).collect::<Vec<_>>(),
+        vec!["asset_prefix", "cdn_base_url", "environment"]
+    );
+    let root = storage::directory(f.directory.path()).unwrap();
+    for (pointer, field) in [("/binding", "service_id"), ("/binding/storage_policy", "provider_profile")] {
+        let mut obsolete = serde_json::to_value(&*record).unwrap();
+        obsolete.pointer_mut(pointer).unwrap()[field] = json!("obsolete");
+        let path = f.directory.path().join(format!("sessions/{id}/record.json"));
+        std::fs::write(&path, serde_json::to_vec(&obsolete).unwrap()).unwrap();
+        assert!(Sessions::open(&root, &f.boundary.sessions.sites, Default::default()).is_err());
+    }
 }

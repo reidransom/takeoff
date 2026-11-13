@@ -94,18 +94,13 @@ fn account(directory: &File, sites: &File, record: &mut Record) -> io::Result<()
     Ok(())
 }
 impl Sessions {
-    pub fn open(root: &File, sites: &File, limits: Limits, service_id: &str) -> io::Result<Self> {
+    pub fn open(root: &File, sites: &File, limits: Limits) -> io::Result<Self> {
         let root = storage::subdirectory(root, "sessions")?;
         let mut entries = BTreeMap::new();
         for id in storage::directories(&root)? {
             let Some((directory, mut record)) = load(&root, &id, &limits)? else {
                 continue;
             };
-            if record.binding.service_id != service_id {
-                return Err(io::Error::other(
-                    "stored sessions belong to another service identity",
-                ));
-            }
             account(&directory, sites, &mut record)?;
             save(&directory, &record)?;
             let (closed, _) = watch::channel(
@@ -128,7 +123,6 @@ impl Sessions {
         Ok(Self {
             root,
             sites: sites.try_clone()?,
-            service_id: service_id.into(),
             entries: Mutex::new(entries),
             uploads: Semaphore::new(limits.max_concurrent_uploads),
             limits,

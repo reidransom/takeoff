@@ -46,7 +46,6 @@ pub struct Binding {
     pub target: String,
     pub expected_generation: u64,
     pub storage_policy: StoragePolicy,
-    pub service_id: String,
 }
 impl Binding {
     pub fn check(&self, a: &Authorization, action: Action) -> Result<()> {
@@ -103,7 +102,6 @@ pub struct Session {
 pub struct Sessions {
     pub(crate) root: File,
     pub sites: File,
-    pub(crate) service_id: String,
     pub entries: Mutex<BTreeMap<String, Arc<Session>>>,
     pub uploads: Semaphore,
     pub limits: Limits,
@@ -158,7 +156,6 @@ impl Sessions {
             manifest_id: manifest_digest(&inventory.manifest),
             build_identity: crate::build_paths::allocate(&self.sites, website, &upload_id)?,
             binding: Binding {
-                service_id: self.service_id.clone(),
                 user_id: authorization.user_id,
                 website_id: authorization.website_id,
                 website: website.into(),

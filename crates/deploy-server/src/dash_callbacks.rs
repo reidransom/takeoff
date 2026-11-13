@@ -122,8 +122,7 @@ fn publication_response(
 
 impl Dash {
     fn publication_url(&self, record: &Record, suffix: &str) -> Result<Url> {
-        if record.binding.service_id != self.service_id()
-            || validate_site(&record.binding.website).is_err()
+        if validate_site(&record.binding.website).is_err()
             || !canonical_uuid(&record.operation_id)
             || !canonical_uuid(&record.upload_id)
         {
@@ -146,7 +145,6 @@ impl Dash {
         let mut request = self
             .client
             .request(method, url)
-            .header("x-dash-service-id", self.service_id.clone())
             .header(
                 "x-dash-service-authorization",
                 self.service_authorization.clone(),
@@ -431,9 +429,7 @@ mod tests {
     fn configured_dash(origin: &str) -> Dash {
         Dash::new(
             origin,
-            "daemon",
             "synthetic-service-secret-at-least-32-bytes",
-            "local",
             None,
         )
         .unwrap()
@@ -461,7 +457,7 @@ mod tests {
             .unwrap();
             let request = String::from_utf8(request.await.unwrap()).unwrap();
             let head = request.to_ascii_lowercase();
-            assert!(head.contains("x-dash-service-id: daemon\r\n"));
+            assert!(!head.contains("x-dash-service-id:"));
             assert!(head.contains("x-dash-service-authorization: bearer synthetic-service-secret-at-least-32-bytes\r\n"));
             assert!(!head.contains("x-takeoff-"));
             assert_eq!(

@@ -8,7 +8,6 @@ const ID: &str = "7ce8d243-dbad-4e16-85ba-4c0ff94527f9";
 
 fn policy() -> StoragePolicy {
     StoragePolicy {
-        provider_profile: "default".into(),
         environment: "prod".into(),
         asset_prefix: "example/prod/assets-rev/".into(),
         cdn_base_url: "https://cdn.example.invalid".into(),

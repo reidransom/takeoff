@@ -86,7 +86,6 @@ pub async fn inspect(
                 .map_err(|_| Error::unavailable())?,
         )
         .header("authorization", credential)
-        .header("x-dash-service-id", &state.dash.service_id)
         .header(
             "x-dash-service-authorization",
             &state.dash.service_authorization,
@@ -109,7 +108,6 @@ pub async fn inspect(
         return Err(Error::unavailable());
     }
     let binding = Binding {
-        service_id: state.dash.service_id().into(),
         user_id: a.user_id,
         website_id: a.website_id,
         website,

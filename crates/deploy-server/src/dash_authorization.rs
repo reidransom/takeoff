@@ -3,8 +3,6 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use deploy_core::{boundary::*, validate_site};
 use reqwest::{redirect::Policy, Client, Url};
 use std::{
-    io::Read,
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::PathBuf,
     time::Duration,
 };
@@ -14,21 +12,12 @@ pub struct Configuration {
     #[arg(long)]
     pub dash_origin: String,
     #[arg(long)]
-    pub dash_service_id: String,
-    /// Owned 0600/0400 file; never pass the service secret on the command line.
-    #[arg(long)]
-    pub dash_service_secret_file: PathBuf,
-    #[arg(long)]
-    pub provider_profile: String,
-    #[arg(long)]
     pub dash_ca_file: Option<PathBuf>,
 }
 pub struct Dash {
     pub(crate) client: Client,
     pub(crate) origin: Url,
-    pub(crate) service_id: HeaderValue,
     pub(crate) service_authorization: HeaderValue,
-    profile: String,
 }
 fn name(value: &str) -> bool {
     !value.is_empty()
@@ -60,43 +49,33 @@ impl Dash {
     pub fn from_configuration(
         config: Configuration,
     ) -> std::result::Result<Self, Box<dyn std::error::Error>> {
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&config.dash_service_secret_file)?;
-        let meta = file.metadata()?;
-        if !meta.is_file() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
-            return Err("dash-service-secret-file must be a private owned regular file".into());
-        }
-        let mut secret = String::new();
-        file.take(8193).read_to_string(&mut secret)?;
-        if secret.len() > 8192 {
-            return Err("dash-service-secret-file is oversized".into());
-        }
+        Self::from_environment(config, |name| std::env::var(name))
+    }
+    fn from_environment(
+        config: Configuration,
+        environment: impl Fn(&str) -> std::result::Result<String, std::env::VarError>,
+    ) -> std::result::Result<Self, Box<dyn std::error::Error>> {
+        let secret = environment("TAKEOFF_DASH_SERVICE_SECRET")
+            .map_err(|_| "missing or invalid TAKEOFF_DASH_SERVICE_SECRET")?;
         let ca = config.dash_ca_file.map(std::fs::read).transpose()?;
         Self::new(
             &config.dash_origin,
-            &config.dash_service_id,
-            secret.trim_end_matches('\n'),
-            &config.provider_profile,
+            &secret,
             ca.as_deref(),
         )
     }
     pub fn new(
         origin: &str,
-        service: &str,
         secret: &str,
-        profile: &str,
         ca: Option<&[u8]>,
     ) -> std::result::Result<Self, Box<dyn std::error::Error>> {
         let origin = safe_url(origin)?;
         if origin.path() != "/"
-            || !name(service)
-            || !name(profile)
             || secret.len() < 32
+            || secret.len() > 8192
             || !secret.bytes().all(|b| b.is_ascii_graphic())
         {
-            return Err("invalid Dash origin, service identity, secret or provider profile".into());
+            return Err("invalid Dash origin or service secret".into());
         }
         let mut builder = Client::builder()
             .redirect(Policy::none())
@@ -117,15 +96,8 @@ impl Dash {
         Ok(Self {
             client: builder.build()?,
             origin,
-            service_id: HeaderValue::from_str(service)?,
             service_authorization,
-            profile: profile.into(),
         })
-    }
-    pub fn service_id(&self) -> &str {
-        self.service_id
-            .to_str()
-            .expect("validated service identifier")
     }
     pub async fn preflight(&self) -> std::result::Result<(), Box<dyn std::error::Error>> {
         let response = self.client.get(self.origin.join("hello")?).send().await;
@@ -193,7 +165,6 @@ impl Dash {
                     .map_err(|_| Error::unavailable())?,
             )
             .header("authorization", credential)
-            .header("x-dash-service-id", self.service_id.clone())
             .header(
                 "x-dash-service-authorization",
                 self.service_authorization.clone(),
@@ -237,7 +208,6 @@ impl Dash {
             || a.deploy_id != request.deploy_id
             || a.website != website
             || a.target != request.target
-            || p.provider_profile != self.profile
             || !name(&p.environment)
             || p.asset_prefix != format!("{website}/{}/assets-rev/", p.environment)
             || safe_url(&p.cdn_base_url).is_err()
@@ -342,18 +312,14 @@ mod tests {
         ] {
             assert!(Dash::new(
                 url,
-                "daemon",
                 "synthetic-service-secret-at-least-32-bytes",
-                "local",
                 None
             )
             .is_err());
         }
         assert!(Dash::new(
             "https://example.invalid",
-            "daemon",
             "synthetic-service-secret-at-least-32-bytes",
-            "local",
             Some(b"invalid CA")
         )
         .is_err());
@@ -381,9 +347,7 @@ mod tests {
     fn configured_dash() -> Dash {
         Dash::new(
             "https://example.invalid",
-            "daemon",
             "synthetic-service-secret-at-least-32-bytes",
-            "local",
             None,
         )
         .unwrap()
@@ -401,7 +365,7 @@ mod tests {
             "version":1,"user_id":17,"website_id":42,"website":"example",
             "target":"live","action":"upload","deploy_id":request.deploy_id,
             "expected_generation":3,"token_expires_at":null,
-            "storage_policy":{"provider_profile":"local","environment":"prod",
+            "storage_policy":{"environment":"prod",
                 "asset_prefix":"example/prod/assets-rev/","cdn_base_url":"https://cdn.example.invalid"}
         });
         let dash = configured_dash();
@@ -422,10 +386,6 @@ mod tests {
             ("/website", serde_json::json!("other")),
             ("/target", serde_json::json!("preview")),
             ("/user_id", serde_json::json!(0)),
-            (
-                "/storage_policy/provider_profile",
-                serde_json::json!("other"),
-            ),
             (
                 "/storage_policy/asset_prefix",
                 serde_json::json!("other/prod/assets-rev/"),
@@ -491,5 +451,41 @@ mod tests {
             "Bearer sensitive-token",
         );
         assert!(safe_denial(StatusCode::UNPROCESSABLE_ENTITY, unsafe_body.as_bytes()).is_none());
+    }
+}
+
+#[cfg(test)]
+mod environment_tests {
+    use super::*;
+
+    fn configuration() -> Configuration {
+        Configuration {
+            dash_origin: "http://127.0.0.1:9".into(),
+            dash_ca_file: None,
+        }
+    }
+
+    #[test]
+    fn rejects_missing_and_invalid_service_secrets_without_disclosure() {
+        use std::os::unix::ffi::OsStringExt;
+        for value in [
+            Err(std::env::VarError::NotPresent),
+            Err(std::env::VarError::NotUnicode(std::ffi::OsString::from_vec(vec![255]))),
+            Ok(String::new()),
+            Ok("short".into()),
+            Ok("synthetic-secret-at-least-32-characters\n".into()),
+            Ok("x".repeat(8193)),
+        ] {
+            let error = Dash::from_environment(configuration(), |name| {
+                assert_eq!(name, "TAKEOFF_DASH_SERVICE_SECRET");
+                value.clone()
+            }).err().expect("invalid secret must fail");
+            let message = error.to_string();
+            assert!(!message.contains("synthetic-secret"));
+            assert!(!message.contains("short"));
+        }
+        assert!(Dash::from_environment(configuration(), |_| {
+            Ok("synthetic-service-secret-at-least-32-bytes".into())
+        }).is_ok());
     }
 }

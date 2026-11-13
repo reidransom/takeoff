@@ -111,11 +111,16 @@ Dash web/worker's `./sites:/srv`, and mounts private `./sync-sessions` at
 `/transfer`. There is no separate handoff tree, namespace, retention handshake
 or copied publication root.
 
-Runtime configuration requires explicit `TAKEOFF_DASH_ORIGIN`,
-`WEBSITE_SERVICE_ID`, `WEBSITE_PROVIDER_PROFILE`, provider endpoint/bucket/region,
-private service-secret and provider-credential files, and trusted CA bundles.
-Dash uses the matching `WEBSITE_SERVICE_ID`, `WEBSITE_SERVICE_SECRET` and
-`WEBSITE_PROVIDER_PROFILE` integration settings. Secrets are supplied only at
+Runtime configuration requires explicit Dash origin, provider endpoint/bucket/region,
+and trusted CA bundles. Dash derives the origin and provider settings from its
+existing application and storage configuration. Service authentication uses only the
+service secret; authorization policies and persisted session bindings contain no
+service identifier or provider profile. Session records from the previous contract
+are rejected at startup rather than silently migrated. The daemon reads credentials only from
+`TAKEOFF_DASH_SERVICE_SECRET`, `TAKEOFF_PROVIDER_ACCESS_KEY`, and
+`TAKEOFF_PROVIDER_SECRET_KEY`; there are no credential-file or secret CLI flags.
+Dash supplies these from `DW_WEBSITE_SERVICE_SECRET`, `DW_SPACES_ACCESS_KEY_ID`,
+and `DW_SPACES_SECRET_ACCESS_KEY`, respectively. Secrets are supplied only at
 runtime, never baked into either image or passed as build arguments.
 Missing or untrusted Dash readiness fails startup; there is no unauthenticated
 receiver. Generic website API calls use `X-Dash-Service-ID` and
@@ -133,8 +138,8 @@ the selected daemon UID. Provision shared sites/build parent directories so
 that the daemon can allocate new builds, Dash can parse/retain them, and the
 edge can read only public output through the shared application GID; do not
 change ownership or recursively chmod unrelated existing sites or keys.
-Mount service/provider secret files read-only with mode `0600` for the daemon
-UID. Keep both transfer and sites storage across container replacement; durable
+Pass service/provider secrets through the daemon environment, not mounted files.
+Keep both transfer and sites storage across container replacement; durable
 session identities survive restart. SIGINT and SIGTERM drain active HTTP
 requests. A CLI URL is an authenticated HTTP origin, not a Unix path.
 
@@ -1149,7 +1154,7 @@ Public entries live below `public/`; private input uses the existing direct
 Private input is neither public nor CDN content. Keep metadata outside `public/`;
 Caddy serves only the original build's `public/`, never the mixed root. Arbitrary
 client-selected absolute paths, keys and callback destinations are forbidden.
-Provider profiles, exact revisioned asset namespaces, reuse, multipart integrity,
+Exact revisioned asset namespaces, reuse, multipart integrity,
 credentials, CA validation and resource limits otherwise retain existing behavior.
 
 Finalize verifies all files/provider results, durably writes the exact manifest,

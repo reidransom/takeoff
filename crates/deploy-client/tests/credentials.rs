@@ -117,7 +117,6 @@ impl Fixture {
                         UPLOAD,
                         &mut request,
                         &StoragePolicy {
-                            provider_profile: "local".into(),
                             environment: "test".into(),
                             asset_prefix: "site/test/assets-rev/".into(),
                             cdn_base_url: format!("{url}/provider-tripwire"),
