@@ -94,6 +94,10 @@ The client has no TLS-verification bypass, and the image has no
 
 ### Private daemon image
 
+
+The options/topology in this section describe the current executable. The
+[revised contract](#revised-generic-website-publication-contract) replaces the
+handoff namespace/mount with direct website builds in a later runtime task.
 The image runs `/takeoffd` as UID `1001`, GID `1000`. It needs explicit Dash
 origin/service identity/private secret file, provider endpoint/bucket/region/
 private credentials, profile and handoff namespace in addition to its storage
@@ -1127,199 +1131,128 @@ power-loss safety, real-provider behavior or deployed topology.
 
 ## HTTP protocol
 
-### Coordinated upload/publication boundary v1
+### Revised generic website publication contract
 
-The replacement protocol is specified in Dash's
-[Takeoff boundary v1](../dash/docs/takeoff-boundary.md). Dash publication,
-authenticated durable sessions, provider transfers, automatic daemon hooks,
-validated outcomes, the authenticated CLI and runtime/lifecycle cutover are
-implemented. Both Unix and TCP expose only authenticated `/v1`; all legacy
-`/v0` endpoints are removed, with no compatibility forwarding.
+Dash's [website publication contract](../dash/docs/takeoff-boundary.md) is the
+normative schema/layout reference. This docs-only revision **specifies** the new
+contract; the current executables still use the old receipt/copy protocol.
+Daemon, Dash, client, runtime and retained-data changes follow sequentially.
+Do not deploy intermediate task states or add aliases, selectors or feature gates.
+Both Unix and TCP retain authenticated `/v1`; there is no `/v0` fallback.
 
-`deploy-server`/`deploy-core` own transfers, provider operations, durable upload
-sessions, resource limits and temporary cleanup. `deploy-client` sends its Dash
-token in `Authorization: Bearer` on each authenticated daemon request; the daemon
-asks the configured Dash origin to authorize each new request and again before
-publication, with no positive auth cache. It cannot use PostgreSQL, Dash models,
-database locks or Caddy. Existing owner/superuser deployment permissions remain;
-collaborator roles do not gain deployment permission.
+`deploy-server`/`deploy-core` own sessions, ordering, bounded writes, file integrity,
+provider work and unfinished-transfer cleanup. `deploy-client` sends its current
+Dash token on every daemon request. The daemon asks Dash to authorize each new
+request and publication, without a positive authorization cache. It never accesses
+Dash SQL/ORM/PostgreSQL, user stores, Caddy administration, Git data or site keys.
+Existing owner/superuser deploy permissions remain; collaborators gain no new role.
 
-Dash calls use the client's current Authorization header plus a separate
-configured `X-Takeoff-Service-ID` and
-`X-Takeoff-Service-Authorization: Bearer <service-secret>`. Never accept those
-service headers from clients. Hook destinations are fixed configuration, not
-client callback URLs. Do not forward either credential to providers, follow
-credential-bearing redirects, disable TLS checks, or persist tokens for retries.
-After restart the daemon may read its bound recorded Dash outcome with service
-authentication alone, but publication/recovery mutations require fresh user
-authorization. Missing Dash authorization fails closed, not back to `/v0`.
+#### Generic Dash operations
 
-Persist an upload UUID and a separate publication `operation_id` UUID before
-finalization, one fixed site-ready event UUID, and the canonical inventory
-SHA-256 identity. Dash returns stable user/website IDs, enabled target/generation,
-an opaque provider profile, persisted storage environment, exact asset namespace,
-CDN base and opaque handoff-root namespace. It returns no database details,
-provider secret or arbitrary server path. Preserve that binding across retries;
-an ID with changed content/site/target/principal is a conflict, not a new plan.
-The full canonical inventory and digest rules are in the normative contract.
+All paths are website resources under `/api/v2/websites/<slug>`:
 
-The implemented daemon session API is:
+| Request | Contract |
+| --- | --- |
+| `POST /authorize` | `{version:1,action,target,deploy_id}`; action is `inspect`, `upload`, `publish` or `recover`. Returns stable user/website identity, canonical website slug, target/generation, token expiry and non-secret provider policy. No transfer receipt or session is created. |
+| `GET /manifest?target=<name>` | Returns `{version,website_id,target,generation,manifest}`; nullable selected mixed manifest, observational and fail-closed on degraded selection. |
+| `POST /publications` | `{version:1,operation_id,deploy_id,target,expected_generation,manifest_id,manifest}`; publishes the completed build at its original location. |
+| `GET /publications/<operation_id>` | Reads the original recorded outcome only. No repair, reauthorization grant or file-deletion acknowledgement. |
+| `POST /publications/<operation_id>/recover` | `{version:1,deploy_id,manifest_id}`; explicitly asks Dash to reconcile the original operation/generation. |
 
-- `POST /v1/websites/<slug>/uploads`: body `{version:1,target,files,cdn_blobs?}`,
-  with each file `{role,path,size,sha256}` and role `public` or `private`.
-  Optional CDN entries are `{path,size,sha256,content_type,parts_sha256}`, without
-  client-selected provider keys/URLs. The daemon allocates upload/operation/event
-  UUIDs and reserves capacity; `201` is transfer admission, not publication.
-- `PUT /v1/websites/<slug>/uploads/<upload_id>/files/<role>/<path>`: stream only
-  the declared entry with fresh Dash upload authorization; size and checksum
-  must verify before atomic installation. This URL is not a bearer capability.
-- `GET /v1/websites/<slug>/uploads/<upload_id>`: fresh Dash inspection and verified
-  progress, without cleanup or recovery. Resume uses this same ID and newly
-  supplied credentials after restart.
-- `DELETE /v1/websites/<slug>/uploads/<upload_id>`: fresh upload authorization,
-  durable cancellation, writer interruption/drain and exact temporary cleanup.
-  Quota is released only after deletion is durable. Expired/closed uploads cannot
-  write, even after restart. Failed cleanup retains its reservation.
-- `POST .../uploads/<upload_id>/plan`: reuse exact verified content from the same
-  owner/site/target/policy and perform exact provider HEAD/streaming GET discovery.
-  Return canonical inventory, missing files and saved provider operations.
-  Renames/deletions produce a new exact tree; reused content is independently
-  copied, not hard-linked. Provider aliases share one key/operation.
-- `PUT .../uploads/<upload_id>/assets/<asset>/single` and
-  `PUT .../uploads/<upload_id>/assets/<asset>/parts/<number>`: `<asset>` is the
-  zero-based canonical CDN-inventory index; parts are one-based exact 16 MiB
-  slices (short final slice). Spool/verify bytes before a signed provider write.
-- `POST .../uploads/<upload_id>/assets/<asset>/complete`: complete only saved
-  ordered parts/ETags/checksums, then prove the stored full-object digest.
-  Retry ambiguous completion under the same saved operation and remote ID.
-- `POST .../uploads/<upload_id>/finalize`: verify all mixed inputs/assets, deliver
-  the post-file batch, install/seal the immutable handoff, freshly authorize
-  `publish` and automatically submit the original site-ready event. The response
-  embeds Dash's validated `publication`; held/accepted/pending is not success.
-- `POST .../uploads/<upload_id>/recover`: freshly authorize `recover`, then ask
-  Dash to reconcile the same submitted operation. No daemon recovery algorithm.
+Daemon calls use `Authorization: Bearer <current user token>` plus the separately
+configured `X-Dash-Service-ID` and `X-Dash-Service-Authorization: Bearer <secret>`.
+The client cannot supply service headers to the daemon. Direct user status and
+recovery use current user authorization; the bound service alone can inspect only
+its existing operation, not publish or recover. Keep service-secret validation,
+token revocation/expiry and active website/target policy checks. Do not save user
+tokens for restart/retry or forward either credential to providers/redirects.
+Configured origins, provider mappings and verified CA roots remain administrator
+settings, not client fields. Only owned loopback fixtures use HTTP.
 
-Creation durably allocates fixed site/pre-file/post-file event identities before
-callbacks. Pre-site and whole-inventory pre-file batches must allow before any
-payload spooling, local reuse or provider initiation/write. Post-file runs only
-after every declared mixed input and provider object is verified; reused entries
-are covered too. A failed hook stops writes or publication and retries retain its
-exact identity/content. Only live request headers reach callbacks.
+Persist `deploy_id` (UUID v4, also the daemon transfer `upload_id`) and a separate
+UUID v4 `operation_id` before publication. Allocate no event UUIDs for Dash.
+The immutable binding includes service/user/website/target, deploy/operation IDs,
+manifest digest and original expected generation. Never rebase it on resume.
+An identical original request returns its recorded outcome; changed identity or
+content conflicts, and cross-website/unknown operation IDs are indistinguishable.
+A replay of historical success cannot select that old build again.
 
-Upload mutations freshly authorize `upload`; final submission separately checks
-`publish`. GET freshly authorizes `inspect`, then service-reads the exact original
-publication without saving, cleaning or repairing anything. Recovery authorizes
-the principal and delegates original-generation reconciliation to Dash rather
-than rejecting an operation's own already-selected generation locally.
-Transfer errors use the safe boundary envelope. Provider discovery failures are errors,
-not fabricated misses or successful plans. Assets at or below 16 MiB use a single
-PUT with an empty part list; larger assets declare exactly their ordered slice
-digests (maximum 10,000 parts). Private inputs cannot use CDN storage; private
-paths rooted at internal `public` or `release.json` names are reserved.
+The generic manifest has exactly `{version:1,site,target,deploy_id,files,
+private_files,assets}`. File entries are `{path,size,sha256}` sorted by UTF-8 path
+bytes; private/empty arrays remain present and assets are distinct sorted scoped
+URLs. `manifest_id` is lowercase SHA-256 of RFC 8785 canonical JSON of that manifest
+alone, not the daemon's provider inventory or multipart plan. `release.json` in the
+completed build contains the same manifest. Dash does not need raw provider plans,
+pre/post upload events, per-file approvals, coverage receipts or callback URLs.
 
-Provider configuration is separate and mandatory: `--provider-endpoint`,
-`--provider-bucket`, `--provider-region`, `--provider-credentials-file`; optional
-`--provider-ca-file` adds a nonempty PEM CA bundle. The credentials file is an
-owned private no-follow JSON file with only `access_key` and `secret_key`.
-The configured opaque profile maps to this one administrator-selected S3 backend.
-Only loopback fixtures may use HTTP; HTTPS verification, redirect rejection and
-proxy isolation remain enabled. Path-style SigV4 provider requests carry only
-provider credentials. All bytes pass through bounded authenticated daemon
-spooling; no provider secret or presigned capability is given to the client.
+#### Direct build writes and completion
 
-Start the daemon with `--dash-origin`, `--dash-service-id`,
-`--dash-service-secret-file`, `--provider-profile` and `--handoff-namespace` in
-addition to its existing roots/listener/limits. The secret file must be owned and
-private (`0600` or `0400`), not a symlink. Optional `--dash-ca-file` supplies a
-nonempty PEM trust bundle; TLS verification stays enabled. Only loopback fixtures
-may use HTTP. The origin cannot contain a path, query or credentials. Unknown
-profile/namespace, malformed/denied authorization or an unavailable Dash fails
-closed; redirects and inherited HTTP proxies are disabled.
-Startup additionally requires verified access to the configured Dash `/hello`.
-Unavailable/untrusted destinations fail before readiness. SIGTERM, like SIGINT,
-stops acceptance and drains active HTTP requests.
+Configure a sites-root mount of the same storage Dash uses; mount paths may differ.
+Resolve only the canonical authorized website slug and validated deploy UUID:
 
-When no publication exists, service-only
-`GET /api/v2/websites/<site>/takeoff/uploads/<upload>/retention` may acknowledge
-the exact bound handoff only after Dash's site/target/principal scope closes.
-The daemon validates all receipt identities and namespace. Missing, mismatched,
-held or unavailable observations never authorize release. This acknowledgement
-does not create publication state or permit client success. Existing publication
-handoff outcomes and retained pins remain Dash-owned.
+```text
+<configured-sites-root>/<website>/builds/<deploy_id>/
+    release.json
+    public/index.html
+    _emails/receipt.html
+```
 
-`sessions/<upload_id>/record.json` stores the immutable service/user/site/target,
-generation/policy, inventory, identities, deadline and reservation, never a bearer
-or a credential cache. Mutable files live under separate `payload/public/` and
-`payload/private/` directories within that session, not the served tree or final
-handoff. Reserve twice all declared input bytes (including CDN assets); reserve
-exact handoff metadata before construction. Configured pending, byte, stream and
-TTL limits apply. Provider intent UUIDs precede initiation/PUT/completion effects;
-returned remote multipart IDs are durable before part writes. Failed/ambiguous
-effects keep evidence and occupied quota. Known IDs resume without initiation.
-An initiation with no received remote ID stays unresolved and charged rather
-than inventing a replacement or pretending abort succeeded. Cancellation is
-durable before provider abort/cleanup. Never delete completed provider objects:
-Dash may retain publication references.
+Create each build exclusively before transfer. An existing directory cannot be
+overwritten as a new deploy; original authenticated unfinished-session resume is
+not a new allocation. Upload only declared files with bounded, descriptor-relative
+no-follow writes, size/checksum checks and no mutable hard links into older builds.
+Temporary streaming inodes are allowed, not a second full payload tree that must
+be copied at finalization. The second deploy cannot alter the first or live site.
 
-Finalization pins `finalizing` work under the session's `handoff-work`, then
-installs exact mixed `staging/<upload_id>` with files `0440` and directories
-`0550` before recording `held`. Its root is temporarily owner-only during
-cross-parent rename; it is sealed/synced before any Dash consumption. Public
-files live below `public/`; private bodies retain their paths beside it.
-Held trees are never rewritten, expired or aborted. Only an exact bound Dash
-`handoff.state: released` acknowledgement permits durable release then deletion.
-The cleanup worker uses service-only, observational publication-status reads;
-404, unknown/held, mismatched or unavailable results never authorize removal.
-Deletion failures stay charged and retry from durable `released` after restart.
-There is no client acknowledgement/deletion override. Saved submission intent
-survives restarts without a bearer; service-only inspection reconciles release.
+Public entries live below `public/`; private input uses the existing direct
+`_emails/<alias>.html`/`.mjml` parser, including UTF-8/template/size/count rules.
+Private input is neither public nor CDN content. Keep metadata outside `public/`;
+Caddy serves only the original build's `public/`, never the mixed root. Arbitrary
+client-selected absolute paths, keys and callback destinations are forbidden.
+Provider profiles, exact revisioned asset namespaces, reuse, multipart integrity,
+credentials, CA validation and resource limits otherwise retain existing behavior.
 
+Finalize verifies all files/provider results, durably writes the exact manifest,
+drains writers, seals the build and persists completion before calling Dash.
+No later write/reopen is allowed, even after publication failure or restart.
+Dash independently validates/parses and publishes **that same build**. It may store
+private revisions and application metadata but does not copy a handoff/admission/
+public-only release tree. `release_id` remains a Dash retained-publication record,
+not the storage-directory identity.
 
-Daemon-to-Dash calls use `/api/v2/websites/<slug>/takeoff`:
+Dash owns completed-build retention/cleanup and rollback from that boundary.
+The daemon can expire/cancel its own unfinished transfer and clean session metadata,
+but cannot delete completed builds after success, failure, timeout or restart.
+No held/released acknowledgement, retention endpoint or service-status response
+authorizes deletion. Dash protects live/loaded/unresolved/rollback references and
+preserves existing retention policies. Existing publication/rollback IDs, old
+retained-root associations and private revisions survive receipt removal.
 
-1. `POST /authorize` with action `inspect`, `upload`, `publish` or `recover`;
-   receive only that authorized scope and storage policy.
-2. `POST /events` with versioned `site.pre_upload`, `files.pre_upload` and
-   `files.post_upload` messages. A pre-hook rejects before writes; post-file
-   acknowledges verified transfer, including reused content, not public serving.
-   Batch by inventory entries, not chunks. Persist event IDs/decisions without
-   Authorization headers.
-3. Finalize the complete public/private envelope at the configured shared root's
-   `staging/<upload_id>`, sync it, drain writers and make it immutable. Private
-   `_emails` inputs are not public files or CDN assets. Call `POST /site-ready`
-   with the exact binding, canonical inventory and handoff namespace; never
-   send an absolute path or a client-chosen URL.
-4. Dash validates/copies/parses the whole tree, admits private revisions and a
-   public-only release, and runs existing symlink/Caddy publication synchronously.
-   If the response is lost, or an identical request is still running (`202`),
-   read `GET /publications/<operation_id>`. It only inspects; it cannot repair.
-   Explicit `POST /publications/<operation_id>/recover` uses fresh authorization
-   and the same upload/digest. Duplicate site-ready never implicitly retries a
-   failed attempt or reactivates an old committed release.
-5. Delete only that temporary handoff after Dash durably reports its matching
-   `handoff.state: released`. Admission may release temporary input before
-   activation succeeds. Hold inputs across cleanup, expiry and restart when an
-   attempted callback's result/acknowledgement is unknown. Retained Dash releases,
-   private revisions and rollback pins are not daemon cleanup targets.
+#### Publication results and failures
 
-Finalize/status responses embed Dash's outcome as `publication`, separately
-from upload progress. Validate returned IDs, digest and manifest. Print `published`
-and exit zero **only** for `state: committed`, `result: succeeded`; staged,
-admitted, acknowledged or pending is never success. Preserve safe
-`error.{code,stage,message,details}` through CLI output, with nonzero exit for
-definite publication failure. A timeout is `unknown`, not fabricated failure,
-and includes the original ID and status/recover command. Each control call is
-bounded to 30 seconds; pending polls honor `Retry-After` and stop after 30 seconds
-with a nonzero pending/unknown result. Do not create another upload/publication
-to resolve uncertainty. A historical committed response must not reselect itself
-after a newer publication. Dash continues to own recovery and retained rollback.
+Finalize/status expose Dash's `publication` separately from transfer progress.
+Its exact fields are `version,operation_id,deploy_id,website_id,target,manifest_id,
+expected_generation,state,result,release_id,generation,manifest,error,attempt`.
+Validate identity/digest/manifest; print `published` and exit zero only for matching
+`state: committed`, `result: succeeded`. Upload completion, validated registration,
+HTTP `202` or queued work is not success. Pending responses identify the generic
+status resource and polling delay; bounded waits may exit nonzero pending/unknown,
+never invent a successful result.
 
-Executable boundary coverage includes invalid/revoked credentials and cross-site
-binding, private-input rejection and unserved bodies, hook ordering,
-duplicates/conflicts, delayed publication, parse/validation/symlink/real-Caddy
-rejection, unknown outcomes, actual Dash and daemon restarts, original-ID recovery
-and acknowledgement-safe cleanup. All coordination uses APIs/hooks; the daemon
-has no Dash database credentials, SQL dependency or Caddy administration.
+Preserve safe `error.{code,stage,message,details}` through CLI output and exit
+nonzero on parse, validation, symlink or Caddy failure. Dash confirms prior serving
+before claiming a clean failure; uncertain restoration/commit is `unknown`.
+Lost responses retain the original IDs for observational status and explicit
+recovery, not a replacement upload/publication. GET/list/status cannot repair,
+collect or reload Caddy. Dash alone reconciles records, original build files,
+pointers, generation and loaded Caddy configuration without overwriting newer work.
+
+The normative contract supplies publication success, private parse rejection,
+identity-conflict and unknown-outcome examples, plus the acceptance-suite mapping.
+Current hook/copy/acknowledgement tests must migrate to behavior assertions for
+direct writes, unchanged file identity, private HTTP nonexposure, no completed-build
+deletion and real CLI failure propagation. Existing-path local verification is
+baseline evidence only, not proof of the new runtime.
 
 
 ## Reproduce local acceptance without cloud access
