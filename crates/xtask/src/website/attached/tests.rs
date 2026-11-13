@@ -27,9 +27,9 @@ fn observation() -> (Value, Inventory, Value, Value) {
         .iter()
         .map(|asset| asset["url"].as_str().unwrap())
         .collect();
-    let upload = "00000000-0000-4000-8000-000000000001";
+    let deploy = "00000000-0000-4000-8000-000000000001";
     let operation = "00000000-0000-4000-8000-000000000002";
-    let manifest = json!({"version":1,"site":"owned","target":"live","upload_id":upload,
+    let manifest = json!({"version":1,"site":"owned","target":"live","deploy_id":deploy,
         "files":files,"private_files":[],"assets":urls});
     let mut snapshot: BTreeMap<_, _> = public
         .iter()
@@ -44,14 +44,16 @@ fn observation() -> (Value, Inventory, Value, Value) {
         "release.json".into(),
         json!({"size":4,"sha256":"internal","mode":256}),
     );
-    let publication = json!({"operation_id":operation,"upload_id":upload,"state":"committed",
+    let manifest_id = digest(&serde_json::to_vec(&manifest).unwrap());
+    let root = format!("/srv/owned/builds/{deploy}");
+    let publication = json!({"operation_id":operation,"deploy_id":deploy,"manifest_id":manifest_id,"state":"committed",
         "result":"succeeded","expected_generation":14,"generation":15,"prior_release_id":5,
         "release_id":19,"manifest":manifest});
     let before =
         json!({"selection":{"generation":14,"release_id":5},"publications":[],"releases":[]});
-    let after = json!({"selection":{"generation":15,"release_id":19,"operation_id":operation},
+    let after = json!({"selection":{"generation":15,"release_id":19,"operation_id":operation,"public_root":format!("{root}/public")},
         "publications":[publication],"releases":[{"release_id":19,"manifest":manifest,
-        "upload_id":null,"candidate_id":upload,"operation_id":operation,"snapshot":snapshot}]});
+        "build_manifest":manifest,"deploy_id":deploy,"operation_id":operation,"root":root,"snapshot":snapshot}]});
     (descriptor, expected, before, after)
 }
 fn write_private(path: &Path, contents: &str) {
@@ -197,11 +199,14 @@ fn committed_publications_require_exact_generation_and_unique_new_operation() {
     for pointer in [
         "/selection/generation",
         "/selection/operation_id",
+        "/selection/public_root",
         "/publications/0/expected_generation",
         "/publications/0/prior_release_id",
         "/publications/0/release_id",
         "/publications/0/result",
         "/publications/0/state",
+        "/publications/0/manifest_id",
+        "/publications/0/manifest/deploy_id",
     ] {
         let mut changed = after.clone();
         *changed.pointer_mut(pointer).unwrap() = json!("foreign");
@@ -221,15 +226,15 @@ fn committed_publications_require_exact_generation_and_unique_new_operation() {
 }
 
 #[test]
-fn retained_releases_correlate_by_publication_without_a_legacy_upload() {
+fn retained_builds_correlate_original_deploy_manifest_and_publication() {
     let (descriptor, expected, before, after) = observation();
     let publication = assert_publication(&descriptor, &expected, &before, &after).unwrap();
     assert_eq!(
-        publication["upload_id"],
-        publication["manifest"]["upload_id"]
+        publication["deploy_id"],
+        publication["manifest"]["deploy_id"]
     );
-    assert!(after["releases"][0]["upload_id"].is_null());
-    for field in ["candidate_id", "operation_id", "upload_id"] {
+    assert!(after["releases"][0].get("upload_id").is_none());
+    for field in ["deploy_id", "operation_id", "build_manifest", "root"] {
         let mut changed = after.clone();
         changed["releases"][0][field] = json!("foreign");
         assert!(assert_publication(&descriptor, &expected, &before, &changed).is_err());
@@ -237,7 +242,7 @@ fn retained_releases_correlate_by_publication_without_a_legacy_upload() {
 }
 
 #[test]
-fn exact_manifests_and_sealed_envelopes_exclude_unobserved_transfer_plans() {
+fn exact_manifests_and_completed_builds_exclude_unobserved_transfer_plans() {
     let (descriptor, expected, before, after) = observation();
     for pointer in [
         "/publications/0/manifest/files",
@@ -249,6 +254,11 @@ fn exact_manifests_and_sealed_envelopes_exclude_unobserved_transfer_plans() {
         if pointer.ends_with("private_files") {
             *changed.pointer_mut(pointer).unwrap() = json!([{"path":"secret"}]);
         }
+        let changed_manifest = changed["publications"][0]["manifest"].clone();
+        changed["publications"][0]["manifest_id"] =
+            json!(digest(&serde_json::to_vec(&changed_manifest).unwrap()));
+        changed["releases"][0]["manifest"] = changed_manifest.clone();
+        changed["releases"][0]["build_manifest"] = changed_manifest;
         assert!(assert_publication(&descriptor, &expected, &before, &changed).is_err());
     }
     let mut changed = after.clone();
@@ -278,12 +288,13 @@ fn dry_run_deltas_and_real_cli_summary_require_version_and_correlated_ids() {
     comparison.as_object_mut().unwrap().remove("extra");
     comparison["changed"] = json!([]);
     assert!(assert_dry(&comparison, &a, &b).is_err());
-    let stdout = "published 19 site files (18 blobs uploaded), 4 cdn assets (2 multipart chunks); upload_id: 00000000-0000-4000-8000-000000000001; operation_id: 00000000-0000-4000-8000-000000000002\n";
+    let stdout = "published 19 site files (18 blobs uploaded), 4 cdn assets (2 multipart chunks); deploy_id: 00000000-0000-4000-8000-000000000001; operation_id: 00000000-0000-4000-8000-000000000002\n";
     let completed = completion(stdout).unwrap();
     assert_eq!(completed.counts, [19, 18, 4, 2]);
-    assert_eq!(completed.upload_id, "00000000-0000-4000-8000-000000000001");
+    assert_eq!(completed.deploy_id, "00000000-0000-4000-8000-000000000001");
     for bad in [
         stdout.replace("published", "staged"),
+        stdout.replace("deploy_id:", "upload_id:"),
         stdout.replace("000000000002", "000000000001"),
         stdout.replace("4000", "3000"),
         format!("{stdout} extra"),

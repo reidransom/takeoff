@@ -79,12 +79,20 @@ struct StatusArgs {
 struct RecoverArgs {
     #[command(flatten)]
     connection: config::ConnectionArgs,
-    #[arg(long, requires = "inventory")]
+    #[arg(long, requires_all = ["deploy", "manifest"])]
     publication: Option<uuid::Uuid>,
-    #[arg(long)]
-    upload: uuid::Uuid,
+    /// Recover through takeoffd using the original transfer identity
+    #[arg(
+        long,
+        required_unless_present = "publication",
+        conflicts_with = "publication"
+    )]
+    upload: Option<uuid::Uuid>,
+    /// Original completed build identity for direct Dash recovery
     #[arg(long, requires = "publication")]
-    inventory: Option<String>,
+    deploy: Option<uuid::Uuid>,
+    #[arg(long, requires = "publication")]
+    manifest: Option<String>,
 }
 #[derive(Args)]
 struct RollbackArgs {
@@ -117,7 +125,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let summary =
                     push_directory(&resolved.directory, &resolved.url, &resolved.options)?;
                 println!(
-                    "published {} site files ({} blobs uploaded), {} cdn assets ({} multipart chunks); upload_id: {}; operation_id: {}",
+                    "published {} site files ({} blobs uploaded), {} cdn assets ({} multipart chunks); deploy_id: {}; operation_id: {}",
                     summary.site_files,
                     summary.site_blobs_uploaded,
                     summary.cdn_assets,
@@ -165,15 +173,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     &c.site,
                     &c.target,
                     &publication.to_string(),
-                    &args.upload.to_string(),
-                    args.inventory.as_deref().expect("required inventory"),
+                    &args.deploy.expect("required deploy").to_string(),
+                    args.manifest.as_deref().expect("required manifest"),
                 )?)?;
             } else {
                 print_json(&operations::recover_upload(
                     &c.url,
                     &c.site,
                     &c.target,
-                    &args.upload.to_string(),
+                    &args.upload.expect("required upload").to_string(),
                 )?)?;
             }
         }
@@ -289,9 +297,9 @@ mod tests {
                 "recover",
                 "--publication",
                 id,
-                "--upload",
+                "--deploy",
                 id,
-                "--inventory",
+                "--manifest",
                 &"a".repeat(64)
             ])
             .unwrap()
@@ -320,7 +328,7 @@ mod tests {
         for values in [
             vec!["status", "--upload", id, "--publication", id],
             vec!["recover", "--publication", id, "--upload", id],
-            vec!["recover", "--upload", id, "--inventory", "digest"],
+            vec!["recover", "--upload", id, "--manifest", "digest"],
             vec!["commit", "--deployment", id],
         ] {
             assert!(parse(&values).is_err());

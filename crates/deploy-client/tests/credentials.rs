@@ -1,6 +1,6 @@
 use deploy_core::{
     boundary::{strict_json, StoragePolicy, UploadRequest},
-    transfer::{inventory_digest, prepare_inventory},
+    transfer::{inventory_digest, manifest_digest, prepare_inventory},
 };
 use serde_json::{json, Value};
 use std::{
@@ -124,7 +124,7 @@ impl Fixture {
                         },
                     )
                     .unwrap();
-                    view = json!({"version":1,"upload_id":UPLOAD,"operation_id":OP,"inventory_id":inventory_digest(&inventory),"website_id":1,"target":"live","expected_generation":0,"state":"uploading","expires_at":"2099-01-01T00:00:00Z","reserved_bytes":100,"received":[],"missing_files":request.files,"inventory":inventory,"provider":[{"state":"pending"}],"publication":null,"handoff":null});
+                    view = json!({"version":1,"upload_id":UPLOAD,"operation_id":OP,"inventory_id":inventory_digest(&inventory),"manifest_id":manifest_digest(&inventory.manifest),"website_id":1,"target":"live","expected_generation":0,"state":"uploading","expires_at":"2099-01-01T00:00:00Z","reserved_bytes":100,"received":[],"missing_files":request.files,"inventory":inventory,"provider":[{"state":"pending"}],"publication":null});
                     code = 201;
                     view.clone()
                 } else if route.ends_with("/plan")
@@ -132,6 +132,9 @@ impl Fixture {
                 {
                     if fault == "bad_inventory" {
                         view["inventory_id"] = json!("f".repeat(64));
+                    }
+                    if fault == "bad_manifest_id" {
+                        view["manifest_id"] = json!("f".repeat(64));
                     }
                     view.clone()
                 } else if route.starts_with("PUT /v1/websites/site/uploads/") {
@@ -161,15 +164,17 @@ impl Fixture {
                         pending_tx.send(()).unwrap();
                         release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
                     }
-                    view["state"] = json!("held");
-                    let mut p = json!({"version":1,"operation_id":OP,"upload_id":UPLOAD,"website_id":1,"target":"live","inventory_id":view["inventory_id"],"expected_generation":0,"state":if result == "succeeded" {"committed"} else if result == "failed" {"rejected"} else {"prepared"},"result":result,"release_id":if result == "succeeded" {json!(7)} else {Value::Null},"generation":if result == "succeeded" {json!(1)} else {Value::Null},"manifest":if result == "succeeded" {view["inventory"]["manifest"].clone()} else {Value::Null},"error":if result == "failed" {json!({"code":"private_input_invalid","stage":"parse","message":"Private input could not be parsed","details":{"path":"_emails/receipt.html","reason":"invalid_template"}})} else {Value::Null},"attempt":1,"handoff":{"namespace":"takeoff-v1","upload_id":UPLOAD,"inventory_id":view["inventory_id"],"state":if result == "succeeded" || result == "failed" {"released"} else {"held"}}});
+                    view["state"] = json!("completed");
+                    let mut p = json!({"version":1,"operation_id":OP,"deploy_id":UPLOAD,"website_id":1,"target":"live","manifest_id":view["manifest_id"],"expected_generation":0,"state":if result == "succeeded" {"committed"} else if result == "failed" {"rejected"} else {"prepared"},"result":result,"release_id":if result == "succeeded" {json!(7)} else {Value::Null},"generation":if result == "succeeded" {json!(1)} else {Value::Null},"manifest":view["inventory"]["manifest"],"error":if result == "failed" {json!({"code":"private_input_invalid","stage":"parse","message":"Private input could not be parsed","details":{"path":"_emails/receipt.html","reason":"invalid_template"}})} else {Value::Null},"attempt":1});
                     if fault == "wrong_manifest" {
                         p["manifest"]["private_files"] = json!([]);
                     }
                     if fault == "wrong_operation" {
                         p["operation_id"] = json!(UPLOAD);
                     }
-                    view["handoff"] = p["handoff"].clone();
+                    if fault == "premature_publication" {
+                        view["state"] = json!("finalizing");
+                    }
                     view["publication"] = p;
                     view.clone()
                 } else if route == "POST /v1/websites/site/plan" {
@@ -236,6 +241,8 @@ fn real_cli_requires_committed_publication_and_never_calls_provider_urls() {
         "failed",
         "unknown",
         "bad_inventory",
+        "bad_manifest_id",
+        "premature_publication",
         "write_rejected",
         "wrong_manifest",
         "wrong_operation",
@@ -276,7 +283,10 @@ fn real_cli_requires_committed_publication_and_never_calls_provider_urls() {
             1
         );
         assert!(calls.iter().all(|(r, _)| !r.contains("provider-tripwire")));
-        if matches!(fault, "bad_inventory" | "write_rejected") {
+        if matches!(
+            fault,
+            "bad_inventory" | "bad_manifest_id" | "write_rejected"
+        ) {
             assert!(!calls.iter().any(|(r, _)| r.ends_with("/finalize")));
         }
     }

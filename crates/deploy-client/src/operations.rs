@@ -100,12 +100,12 @@ fn publication_status(
     target: &str,
     id: &str,
 ) -> Result<Publication, PushError> {
-    let publication = endpoint::json(endpoint.get(client, &format!("takeoff/publications/{id}")))?;
+    let publication = endpoint::json(endpoint.get(client, &format!("publications/{id}")))?;
     validate_publication(&publication, endpoint.site, target, id)?;
     Ok(publication)
 }
-fn unknown(endpoint: &Endpoint<'_>, id: &str) -> PushError {
-    PushError::new("Dash", format!("unknown publication outcome; operation_id: {id}; inspect: takeoff status --publication {id} {}", endpoint.options))
+fn unknown(endpoint: &Endpoint<'_>, target: &str, id: &str) -> PushError {
+    PushError::new("Dash", format!("unknown publication outcome; operation_id: {id}; inspect: takeoff status --publication {id} {} --target {}; explicit recover requires the original deploy and manifest IDs", endpoint.options, endpoint::shell_quote(target)))
 }
 pub fn status(
     url: &str,
@@ -123,7 +123,7 @@ pub fn status(
     } else {
         serde_json::to_value(
             publication_status(&client, &endpoint, target, id)
-                .map_err(|_| unknown(&endpoint, id))?,
+                .map_err(|_| unknown(&endpoint, target, id))?,
         )
         .expect("publication JSON")
     };
@@ -142,38 +142,38 @@ pub fn recover(
     site: &str,
     target: &str,
     id: &str,
-    upload_id: &str,
-    inventory_id: &str,
+    deploy_id: &str,
+    manifest_id: &str,
 ) -> Result<OperationResult, PushError> {
     identifier(id)?;
-    identifier(upload_id)?;
-    validate_digest(inventory_id).map_err(|e| PushError::new("Dash", e))?;
+    identifier(deploy_id)?;
+    validate_digest(manifest_id).map_err(|e| PushError::new("Dash", e))?;
     let token = crate::credentials::token().map_err(|e| PushError::new("credentials", e))?;
     let endpoint = Endpoint::dash(url, site, &token)?;
     let client = endpoint::client()?;
-    // Inspect first so a wrong supplied upload/digest can never trigger recovery.
+    // Inspect first so a wrong supplied build/digest can never trigger recovery.
     let original = publication_status(&client, &endpoint, target, id)?;
-    if original.deploy_id != upload_id || original.manifest_id != inventory_id {
+    if original.deploy_id != deploy_id || original.manifest_id != manifest_id {
         return Err(PushError::new("Dash", "recovery identity mismatch"));
     }
     let reply = endpoint::json::<Publication>(
         endpoint
-            .post(&client, &format!("takeoff/publications/{id}/recover"))
-            .json(&json!({"version":1,"upload_id":upload_id,"inventory_id":inventory_id})),
+            .post(&client, &format!("publications/{id}/recover"))
+            .json(&json!({"version":1,"deploy_id":deploy_id,"manifest_id":manifest_id})),
     );
     let publication = match reply {
         Ok(publication) => publication,
         Err(_) => publication_status(&client, &endpoint, target, id)
-            .map_err(|_| unknown(&endpoint, id))?,
+            .map_err(|_| unknown(&endpoint, target, id))?,
     };
     validate_publication(&publication, site, target, id)?;
-    if publication.deploy_id != upload_id
-        || publication.manifest_id != inventory_id
+    if publication.deploy_id != deploy_id
+        || publication.manifest_id != manifest_id
         || publication.expected_generation != original.expected_generation
         || publication.website_id != original.website_id
         || publication.manifest != original.manifest
     {
-        return Err(unknown(&endpoint, id));
+        return Err(unknown(&endpoint, target, id));
     }
     outcomes::require_success(&publication)?;
     Ok(result(

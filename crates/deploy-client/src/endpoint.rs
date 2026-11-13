@@ -167,8 +167,8 @@ mod tests {
         assert_eq!(
             Endpoint::dash("https://example.test/api/v2", "site", "token")
                 .unwrap()
-                .route("takeoff/selection"),
-            "https://example.test/api/v2/websites/site/takeoff/selection"
+                .route("manifest"),
+            "https://example.test/api/v2/websites/site/manifest"
         );
     }
 }

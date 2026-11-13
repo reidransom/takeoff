@@ -21,6 +21,7 @@ pub(crate) struct View {
     pub upload_id: String,
     pub operation_id: String,
     pub inventory_id: String,
+    pub manifest_id: String,
     pub website_id: u64,
     pub target: String,
     pub expected_generation: u64,
@@ -42,27 +43,9 @@ impl View {
         original: Option<&Self>,
         source: Option<(&str, &UploadRequest)>,
     ) -> Result<(), PushError> {
+        self.validate_identity()?;
+        self.validate_inventory()?;
         let invalid = || PushError::new("takeoffd", "inconsistent upload response");
-        if self.version != 1
-            || !canonical_uuid(&self.upload_id)
-            || !canonical_uuid(&self.operation_id)
-            || self.upload_id == self.operation_id
-            || self.website_id == 0
-            || self.website_id > MAX_SAFE_INTEGER
-            || self.expected_generation > MAX_SAFE_INTEGER
-            || self.reserved_bytes > MAX_SAFE_INTEGER
-            || self.expires_at.is_empty()
-            || !matches!(
-                self.state.as_str(),
-                "uploading" | "cancelled" | "expired" | "finalizing" | "held" | "released"
-            )
-            || inventory_digest(&self.inventory) != self.inventory_id
-            || self.inventory.manifest.deploy_id != self.upload_id
-            || self.inventory.manifest.target != self.target
-            || self.provider.len() != self.inventory.cdn_blobs.len()
-        {
-            return Err(invalid());
-        }
         if let Some(old) = original {
             if self.upload_id != old.upload_id
                 || self.operation_id != old.operation_id
@@ -71,6 +54,7 @@ impl View {
                 || self.expected_generation != old.expected_generation
                 || self.inventory != old.inventory
                 || self.inventory_id != old.inventory_id
+                || self.manifest_id != old.manifest_id
             {
                 return Err(invalid());
             }
@@ -114,13 +98,46 @@ impl View {
         }
         Ok(())
     }
+    fn validate_identity(&self) -> Result<(), PushError> {
+        if self.version != 1
+            || !canonical_uuid(&self.upload_id)
+            || !canonical_uuid(&self.operation_id)
+            || self.upload_id == self.operation_id
+            || self.website_id == 0
+            || self.website_id > MAX_SAFE_INTEGER
+            || self.expected_generation > MAX_SAFE_INTEGER
+            || self.reserved_bytes > MAX_SAFE_INTEGER
+        {
+            return Err(PushError::new("takeoffd", "invalid upload identity"));
+        }
+        Ok(())
+    }
+    fn validate_inventory(&self) -> Result<(), PushError> {
+        if self.expires_at.is_empty()
+            || !matches!(
+                self.state.as_str(),
+                "uploading" | "cancelled" | "expired" | "finalizing" | "completed"
+            )
+            || inventory_digest(&self.inventory) != self.inventory_id
+            || manifest_digest(&self.inventory.manifest) != self.manifest_id
+            || self.inventory.manifest.deploy_id != self.upload_id
+            || self.inventory.manifest.target != self.target
+            || self.provider.len() != self.inventory.cdn_blobs.len()
+        {
+            return Err(PushError::new("takeoffd", "invalid upload inventory"));
+        }
+        Ok(())
+    }
     pub fn validate_publication(&self, p: &Publication) -> Result<(), PushError> {
+        if self.state != "completed" {
+            return Err(PushError::new("takeoffd", "publication before completion"));
+        }
         p.validate(&PublicationExpectation {
             operation_id: &self.operation_id,
             deploy_id: &self.upload_id,
             website_id: self.website_id,
             target: &self.target,
-            manifest_id: &manifest_digest(&self.inventory.manifest),
+            manifest_id: &self.manifest_id,
             expected_generation: self.expected_generation,
             manifest: &self.inventory.manifest,
         })
@@ -137,10 +154,10 @@ pub(crate) fn push(
     let initial: View = endpoint::json(endpoint.post(&client, "uploads").json(request))?;
     initial.validate(None, Some((endpoint.site, request)))?;
     eprintln!(
-        "upload_id: {}; operation_id: {}; inventory_id: {}; {}",
+        "upload_id: {}; operation_id: {}; manifest_id: {}; {}",
         initial.upload_id,
         initial.operation_id,
-        initial.inventory_id,
+        initial.manifest_id,
         outcomes::hint(&endpoint.options, &initial)
     );
     let plan: View = endpoint::json(endpoint.post(&client, &initial.route("/plan")))?;

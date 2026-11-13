@@ -9,6 +9,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod publication;
+use publication::{assert_publication, canonical_assets};
+
 #[cfg(test)]
 mod tests;
 
@@ -177,126 +180,11 @@ fn assert_history(before: &Value, after: &Value) -> Result<()> {
                     .count()
                     == 1
                     && retained.iter().any(|current| current == row),
-                "historical Dash publication or sealed release changed or disappeared",
+                "historical Dash publication or completed build changed or disappeared",
             )?;
         }
     }
     Ok(())
-}
-
-fn canonical_assets(descriptor: &Value, expected: &Inventory) -> Result<Vec<Value>> {
-    expected.iter().filter(|(_, entry)| entry["route"] == "cdn").map(|(path, entry)| {
-        let basename = Path::new(path).file_name().and_then(|name| name.to_str())
-            .ok_or("invalid canonical asset basename")?;
-        let key = format!("{}{}-{basename}", text(&descriptor["provider"], "prefix")?, text(entry, "sha256")?);
-        let url = format!("{}/{}", text(&descriptor["provider"], "cdn_origin")?, encode(&key));
-        Ok(json!({"path":path,"key":key,"url":url,"size":entry["size"],"sha256":entry["sha256"]}))
-    }).collect()
-}
-
-fn assert_publication<'a>(
-    descriptor: &Value,
-    expected: &Inventory,
-    before: &Value,
-    after: &'a Value,
-) -> Result<&'a Value> {
-    require(
-        generation(after)? == next_generation(before)?,
-        "publication generation race: expected exactly one increment",
-    )?;
-    let selection = &after["selection"];
-    let previous: BTreeSet<_> = array(before, "publications")?
-        .iter()
-        .map(|value| text(value, "operation_id"))
-        .collect::<Result<_>>()?;
-    let new: Vec<_> = array(after, "publications")?
-        .iter()
-        .filter(|value| {
-            !value["operation_id"]
-                .as_str()
-                .is_some_and(|id| previous.contains(id))
-        })
-        .collect();
-    require(
-        new.len() == 1,
-        "expected exactly one new publication (single-writer race)",
-    )?;
-    let publication = new[0];
-    require(
-        publication["operation_id"] == selection["operation_id"]
-            && publication["state"] == "committed"
-            && publication["result"] == "succeeded"
-            && publication["release_id"] == selection["release_id"]
-            && number(selection, "release_id")? > 0
-            && publication["generation"] == selection["generation"]
-            && publication["expected_generation"] == before["selection"]["generation"]
-            && publication["prior_release_id"] == before["selection"]["release_id"],
-        "publication does not match recorded committed outcome/selected release",
-    )?;
-    let manifest = &publication["manifest"];
-    require(
-        manifest["version"] == 1
-            && manifest["site"] == descriptor["site"]
-            && manifest["target"] == "live"
-            && manifest["upload_id"] == publication["upload_id"]
-            && manifest["private_files"] == json!([]),
-        "canonical manifest identity mismatch",
-    )?;
-    let public = public_inventory(expected, "site");
-    require(
-        files_by_path(array(manifest, "files")?)? == public,
-        "exact site manifest mismatch",
-    )?;
-    let assets = canonical_assets(descriptor, expected)?;
-    check_assets(expected, &assets)?;
-    let urls: BTreeSet<_> = assets
-        .iter()
-        .map(|asset| asset["url"].as_str().unwrap())
-        .collect();
-    require(
-        manifest["assets"] == json!(urls),
-        "manifest canonical URLs mismatch",
-    )?;
-    let release = array(after, "releases")?
-        .iter()
-        .find(|r| r["release_id"] == selection["release_id"])
-        .ok_or("selected sealed release missing")?;
-    require(
-        release["manifest"] == *manifest
-            && release["candidate_id"] == publication["upload_id"]
-            && release["upload_id"].is_null()
-            && release["operation_id"] == publication["operation_id"],
-        "sealed manifest or publication/upload identity does not match Dash outcome",
-    )?;
-    let snapshot = release["snapshot"]
-        .as_object()
-        .ok_or("sealed snapshot missing")?;
-    let wanted: BTreeSet<_> = public
-        .keys()
-        .map(|p| format!("public/{p}"))
-        .chain(std::iter::once("release.json".to_owned()))
-        .collect();
-    require(
-        snapshot.keys().cloned().collect::<BTreeSet<_>>() == wanted,
-        "private/config bytes leaked into sealed envelope",
-    )?;
-    let actual: BTreeMap<_, _> = snapshot
-        .iter()
-        .filter_map(|(p, v)| {
-            p.strip_prefix("public/")
-                .map(|p| (p.to_owned(), json!({"size":v["size"],"sha256":v["sha256"]})))
-        })
-        .collect();
-    require(
-        actual == public,
-        "sealed public tree differs from deterministic inventory",
-    )?;
-    require(
-        snapshot["release.json"]["sha256"] != expected["release.json"]["sha256"],
-        "internal envelope confused with ordinary public release.json",
-    )?;
-    assert_history(before, after)?;
-    Ok(publication)
 }
 
 fn validate_origin(origin: &str) -> Result<()> {
@@ -532,7 +420,7 @@ fn assert_dry(comparison: &Value, previous: &Inventory, expected: &Inventory) ->
 #[derive(Debug, PartialEq)]
 struct Completion {
     counts: [u64; 4],
-    upload_id: String,
+    deploy_id: String,
     operation_id: String,
 }
 
@@ -544,15 +432,15 @@ fn completion(stdout: &str) -> Result<Completion> {
             && words[2..4] == ["site", "files"]
             && words[5..7] == ["blobs", "uploaded),"]
             && words[8..10] == ["cdn", "assets"]
-            && words[11..14] == ["multipart", "chunks);", "upload_id:"]
+            && words[11..14] == ["multipart", "chunks);", "deploy_id:"]
             && words[15] == "operation_id:",
         "CLI did not acknowledge published success with correlated identities",
     )?;
-    let upload_id = words[14]
+    let deploy_id = words[14]
         .strip_suffix(';')
-        .ok_or("missing upload delimiter")?;
+        .ok_or("missing deploy delimiter")?;
     let operation_id = words[16];
-    for id in [upload_id, operation_id] {
+    for id in [deploy_id, operation_id] {
         let parsed = uuid::Uuid::parse_str(id)?;
         require(
             parsed.get_version_num() == 4 && parsed.to_string() == id,
@@ -560,8 +448,8 @@ fn completion(stdout: &str) -> Result<Completion> {
         )?;
     }
     require(
-        upload_id != operation_id,
-        "CLI upload and operation identities must differ",
+        deploy_id != operation_id,
+        "CLI deploy and operation identities must differ",
     )?;
     Ok(Completion {
         counts: [
@@ -576,7 +464,7 @@ fn completion(stdout: &str) -> Result<Completion> {
                 .ok_or("missing multipart count")?
                 .parse()?,
         ],
-        upload_id: upload_id.to_owned(),
+        deploy_id: deploy_id.to_owned(),
         operation_id: operation_id.to_owned(),
     })
 }
@@ -1052,7 +940,7 @@ impl AttachedRun {
                 let after = self.inspect(Some(generation(&before)?))?;
                 require(
                     before == after,
-                    "dry run changed fixture selection/publications/sealed releases",
+                    "dry run changed fixture selection/publications/completed builds",
                 )?;
                 let (a, assets, _) = initial_a.as_ref().ok_or("initial A missing")?;
                 let http = self.http(a, assets)?;
@@ -1083,7 +971,7 @@ impl AttachedRun {
                 .map(|asset| asset["url"].as_str().unwrap())
                 .collect();
             require(
-                completed.upload_id == text(publication, "upload_id")?
+                completed.deploy_id == text(publication, "deploy_id")?
                     && completed.operation_id == text(publication, "operation_id")?
                     && completed.counts[0] == public_inventory(&expected, "site").len() as u64
                     && completed.counts[2] == unique_assets.len() as u64,
@@ -1100,7 +988,7 @@ impl AttachedRun {
                 self.inspect(Some(generation(&after)?))? == after,
                 "publication/readback race",
             )?;
-            self.evidence["scenarios"].as_array_mut().unwrap().push(json!({"scenario":label,"selection":after["selection"],"operation_id":publication["operation_id"],"upload_id":publication["upload_id"],"manifest":publication["manifest"],"stdout":stdout.trim(),"cli_counts":completed.counts,"http":http}));
+            self.evidence["scenarios"].as_array_mut().unwrap().push(json!({"scenario":label,"selection":after["selection"],"operation_id":publication["operation_id"],"deploy_id":publication["deploy_id"],"manifest_id":publication["manifest_id"],"manifest":publication["manifest"],"stdout":stdout.trim(),"cli_counts":completed.counts,"http":http}));
             self.save()?;
             if initial_a.is_none() {
                 initial_a = Some((expected.clone(), assets.clone(), after["selection"].clone()));
@@ -1132,7 +1020,7 @@ impl AttachedRun {
         require(
             after["publications"] == before["publications"]
                 && after["releases"] == before["releases"],
-            "rollback created upload/release work or changed sealed history",
+            "rollback created deploy/build work or changed retained history",
         )?;
         let http = self.http(&a, &assets)?;
         require(

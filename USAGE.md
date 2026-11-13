@@ -884,7 +884,7 @@ takeoff recover --url "$TAKEOFF_ORIGIN" --site my-site --upload "$UPLOAD_ID"
 
 The printed commands retain origin, website, target and upload ID. GET status
 never changes publication. Recovery authorizes a mutation, then delegates to
-Dash's existing implementation with the original operation/inventory/generation.
+Dash's existing implementation with the original operation/build/manifest/generation.
 It cannot resume unfinished transfers or allocate a replacement publication.
 Recovery follows pending results boundedly and succeeds only for Dash success.
 
@@ -893,7 +893,7 @@ Direct Dash inspection/recovery and retained rollback use the Dash origin:
 ```sh
 takeoff status --url "$DASH_ORIGIN" --site my-site --publication "$OPERATION_ID"
 takeoff recover --url "$DASH_ORIGIN" --site my-site --publication "$OPERATION_ID" \
-  --upload "$UPLOAD_ID" --inventory "$INVENTORY_ID"
+  --deploy "$DEPLOY_ID" --manifest "$MANIFEST_ID"
 takeoff releases --url "$DASH_ORIGIN" --site my-site
 takeoff rollback --url "$DASH_ORIGIN" --site my-site --release 123 --expected-generation 7
 takeoff status --url "$DASH_ORIGIN" --site my-site --operation "$ROLLBACK_OPERATION_ID"
@@ -911,6 +911,19 @@ or start a new upload to hide uncertainty. Pending polls honor `Retry-After`
 and stop after a 30-second budget. Unknown results include identity and
 inspection instructions. Keep all IDs, and restore missing prerequisites
 before explicit recovery. No token/capability/retry record is written to disk.
+
+The daemon's `completed` state means the original
+`sites/<website>/builds/<upload_id>` is sealed, not that publication succeeded.
+The client validates its separate `manifest_id` (canonical mixed manifest hash),
+the original operation/build binding and final committed generation. It accepts
+neither transfer completion nor a queued/pending publication as success. Public
+and private inputs remain in that same retained build; only `public/` is served.
+Status and direct recovery use generic website `publications/<operation_id>`
+resources; recovery sends `deploy_id` and `manifest_id`, never transfer receipts
+or an upload inventory digest. `--deploy` is that build ID (equal to the daemon's
+`upload_id`); `--manifest` is printed before upload work. There is no retention
+acknowledgement. Direct recovery requires all three original publication/build/
+manifest IDs; daemon recovery needs only the original upload locator.
 
 
 ## File routing and upload counts

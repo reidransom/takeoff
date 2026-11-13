@@ -138,7 +138,7 @@ mod tests {
         };
         let digest = inventory_digest(&inventory);
         serde_json::from_value(json!({
-            "version":1,"upload_id":upload,"operation_id":operation,"inventory_id":digest,"website_id":1,"target":"live","expected_generation":0,"state":"held","expires_at":"2099-01-01T00:00:00Z","reserved_bytes":0,"received":[],"missing_files":[],"inventory":inventory,"provider":[],"handoff":null,
+            "version":1,"upload_id":upload,"operation_id":operation,"inventory_id":digest,"manifest_id":deploy_core::transfer::manifest_digest(&inventory.manifest),"website_id":1,"target":"live","expected_generation":0,"state":"completed","expires_at":"2099-01-01T00:00:00Z","reserved_bytes":0,"received":[],"missing_files":[],"inventory":inventory,"provider":[],
             "publication":{"version":1,"operation_id":operation,"deploy_id":upload,"website_id":1,"target":"live","manifest_id":deploy_core::transfer::manifest_digest(&inventory.manifest),"expected_generation":0,"state":if result=="succeeded" {"committed"} else {"prepared"},"result":result,
             "release_id":if result=="succeeded" {json!(1)}else{json!(null)},"generation":if result=="succeeded" {json!(1)}else{json!(null)},
             "manifest":inventory.manifest,"error":null,"attempt":1}
@@ -201,5 +201,28 @@ mod tests {
             |_| panic!("invalid response")
         )
         .is_err());
+    }
+    #[test]
+    fn completion_and_acceptance_never_replace_publication_success() {
+        let original = view("pending");
+        let mut completed = view("pending");
+        completed.publication = None;
+        let error = follow(
+            "site",
+            &original,
+            (completed, Duration::ZERO),
+            DEADLINE,
+            |_| panic!("no publication to follow"),
+            |_| panic!("no publication to follow"),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("unknown"));
+        assert!(error.to_string().contains(&original.operation_id));
+        let mut premature = view("succeeded");
+        premature.state = "finalizing".into();
+        assert!(premature.validate(Some(&original), None).is_err());
+        let mut changed = view("succeeded");
+        changed.manifest_id = "f".repeat(64);
+        assert!(changed.validate(Some(&original), None).is_err());
     }
 }
