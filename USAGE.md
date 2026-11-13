@@ -94,26 +94,49 @@ The client has no TLS-verification bypass, and the image has no
 
 ### Private daemon image
 
+The daemon writes directly into shared website storage through
+`--sites-root /sites`, separately from private unfinished-transfer storage at
+`--root /transfer`.
+Each deployment occupies `<website>/builds/<deploy_id>` in that shared root.
+Dash parses and publishes this same public/private build in place and owns its
+retention; the daemon never removes a completed build as temporary transfer data.
 
-The daemon writes directly into the shared sites storage via `--sites-root`,
-separate from its private unfinished-transfer `--root`. The image runs `/takeoffd`
-as UID `1001`, GID `1000` and requires explicit Dash origin/service identity/private
-secret file, provider endpoint/bucket/region/private credentials and profile.
-Supply verified CA bundles for private HTTPS. Missing or untrusted Dash readiness
-fails startup; there is no unauthenticated receiver or handoff namespace.
+The image runs `/takeoffd` as UID `1000`, GID `1000`, matching Dash's default
+application identity. Compose uses the same `APP_UID:APP_GID` for both processes
+so Dash can retire sealed mode `0550` build directories without root or extra
+capabilities. Their environments, networks and privileged mounts remain separate.
+Dash's
+`compose/{prod,stg}/sync.yml` mounts the existing `./sites` at `/sites`, matching
+Dash web/worker's `./sites:/srv`, and mounts private `./sync-sessions` at
+`/transfer`. There is no separate handoff tree, namespace, retention handshake
+or copied publication root.
 
-Runtime mounts/launchers are still awaiting the coordinated runtime cutover;
-the existing `compose/{prod,stg}/sync.yml` handoff topology is not deployable with
-this intermediate checkout. Preserve the credential-free TLS-SNI egress boundary.
-Only the configured Dash/provider names may leave that bridge. PostgreSQL and
-Caddy administration have no route or mount. Dash/Caddy public `/v1/*` routing
-reaches the authenticated daemon directly; Flask never proxies bytes.
+Runtime configuration requires explicit `TAKEOFF_DASH_ORIGIN`,
+`WEBSITE_SERVICE_ID`, `WEBSITE_PROVIDER_PROFILE`, provider endpoint/bucket/region,
+private service-secret and provider-credential files, and trusted CA bundles.
+Dash uses the matching `WEBSITE_SERVICE_ID`, `WEBSITE_SERVICE_SECRET` and
+`WEBSITE_PROVIDER_PROFILE` integration settings. Secrets are supplied only at
+runtime, never baked into either image or passed as build arguments.
+Missing or untrusted Dash readiness fails startup; there is no unauthenticated
+receiver. Generic website API calls use `X-Dash-Service-ID` and
+`X-Dash-Service-Authorization`.
 
-The image opens no TCP port and does not repair permissions. Provision separate
-upload-root/socket directories for the selected UID/GID. Do not share mutable legacy
-trees with the fresh boundary root. Keep storage across container replacement;
-the same durable session identities survive restart. SIGINT and SIGTERM drain
-active HTTP requests. A CLI URL is an authenticated HTTP origin, not a Unix path.
+Preserve the credential-free TLS-SNI egress boundary: only the configured
+Dash/provider names may leave the isolated bridge. PostgreSQL and Caddy
+administration have no route, credentials or mount in the daemon. Dash/Caddy
+public `/v1/*` routing reaches the authenticated daemon directly; Flask never
+proxies upload bytes.
+
+The image opens no TCP port and does not repair host permissions. Provision
+`./sync-sessions` and `./sync-run` as private mode `0700` directories owned by
+the selected daemon UID. Provision shared sites/build parent directories so
+that the daemon can allocate new builds, Dash can parse/retain them, and the
+edge can read only public output through the shared application GID; do not
+change ownership or recursively chmod unrelated existing sites or keys.
+Mount service/provider secret files read-only with mode `0600` for the daemon
+UID. Keep both transfer and sites storage across container replacement; durable
+session identities survive restart. SIGINT and SIGTERM drain active HTTP
+requests. A CLI URL is an authenticated HTTP origin, not a Unix path.
 
 The normal native launcher uses ordinary source-built `target/debug` executables;
 the scratch container needs the explicit static Linux artifact. Do not substitute
