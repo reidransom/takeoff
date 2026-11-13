@@ -35,8 +35,7 @@ pub async fn plan(
     let sources = sources(&state, &session.binding, &wanted, &session.upload_id).await?;
     let mut record = session.record.write().await;
     session.open(&record)?;
-    state.pre_upload(&headers, &session, &mut record).await?;
-    let payload = storage::subdirectory(&session.root, "payload").map_err(Error::storage)?;
+    let payload = session.build()?;
     for entry in &record.request.files {
         if valid_file(&payload, &upload_sessions::file_path(entry), entry)?.is_some() {
             continue;
@@ -135,21 +134,16 @@ pub(crate) async fn sources(
             continue;
         }
         let record = other.record.read().await;
-        let root = match record.state {
-            UploadState::Held => {
-                storage::open_directory(&state.sessions.staging, &record.upload_id)
-            }
-            UploadState::Uploading | UploadState::Released
-                if record.expires_at > upload_sessions::now() =>
-            {
-                storage::open_directory(&other.root, "payload")
-            }
-            _ => continue,
-        };
-        let root = match root {
+        if !matches!(
+            record.state,
+            UploadState::Completed | UploadState::Uploading
+        ) {
+            continue;
+        }
+        let root = match other.build() {
             Ok(root) => root,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(Error::storage(e)),
+            Err(_) if record.state == UploadState::Completed => continue,
+            Err(error) => return Err(error),
         };
         for entry in &record.request.files {
             if !wanted
@@ -161,11 +155,7 @@ pub(crate) async fn sources(
             {
                 continue;
             }
-            let path = if record.state == UploadState::Held {
-                crate::handoff::tree_path(entry)
-            } else {
-                upload_sessions::file_path(entry)
-            };
+            let path = upload_sessions::file_path(entry);
             if let Some(file) = valid_file(&root, &path, entry)? {
                 sources.push((entry.clone(), file));
             }

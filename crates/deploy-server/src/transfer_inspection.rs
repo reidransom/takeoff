@@ -1,4 +1,4 @@
-//! Read-only authenticated transfer comparison: no sessions, hooks or provider writes.
+//! Read-only authenticated transfer comparison: no sessions or provider writes.
 use crate::{
     authenticated_uploads::Boundary,
     boundary_error::{Error, Result},
@@ -82,13 +82,13 @@ pub async fn inspect(
             state
                 .dash
                 .origin
-                .join(&format!("api/v2/websites/{website}/takeoff/selection"))
+                .join(&format!("api/v2/websites/{website}/manifest"))
                 .map_err(|_| Error::unavailable())?,
         )
         .header("authorization", credential)
-        .header("x-takeoff-service-id", &state.dash.service_id)
+        .header("x-dash-service-id", &state.dash.service_id)
         .header(
-            "x-takeoff-service-authorization",
+            "x-dash-service-authorization",
             &state.dash.service_authorization,
         )
         .query(&[("target", &request.target)])
@@ -160,7 +160,7 @@ async fn previous(
         .cloned()
         .collect::<Vec<_>>();
     for session in sessions {
-        if session.upload_id != manifest.upload_id
+        if session.upload_id != manifest.deploy_id
             || session.binding.user_id != binding.user_id
             || session.binding.website_id != binding.website_id
             || session.binding.target != binding.target

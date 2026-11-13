@@ -6,7 +6,7 @@ use crate::{
 };
 use deploy_core::{
     boundary::*,
-    transfer::{inventory_digest, prepare_inventory},
+    transfer::{inventory_digest, manifest_digest, prepare_inventory},
 };
 use std::{
     collections::BTreeMap,
@@ -62,48 +62,39 @@ fn load(root: &File, id: &str, limits: &Limits) -> io::Result<Option<(File, Reco
     validate_record(id, &mut record).map_err(io::Error::other)?;
     Ok(Some((directory, record)))
 }
-fn account(directory: &File, staging: &File, record: &mut Record) -> io::Result<()> {
+fn account(directory: &File, sites: &File, record: &mut Record) -> io::Result<()> {
     let mut physical = 0u64;
-    for path in ["payload", "spool", "handoff-work"] {
-        match storage::open_directory(directory, path) {
-            Ok(dir) => {
+    match storage::open_directory(directory, "spool") {
+        Ok(spool) => physical = physical_bytes(&spool)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    if !record.cleanup_complete && record.state != UploadState::Completed {
+        match crate::build_paths::open(
+            sites,
+            &record.binding.website,
+            &record.upload_id,
+            record.build_identity,
+        ) {
+            Ok(build) => {
                 physical = physical
-                    .checked_add(physical_bytes(&dir)?)
+                    .checked_add(physical_bytes(&build)?)
                     .ok_or_else(|| io::Error::other("byte count overflow"))?
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound
+                    && matches!(record.state, UploadState::Cancelled | UploadState::Expired) => {}
+            Err(error) => return Err(error),
         }
     }
-    match storage::open_directory(staging, &record.upload_id) {
-        Ok(dir) => {
-            if !matches!(
-                record.state,
-                UploadState::Finalizing | UploadState::Held | UploadState::Released
-            ) {
-                return Err(io::Error::other("unbound handoff evidence"));
-            }
-            physical = physical
-                .checked_add(physical_bytes(&dir)?)
-                .ok_or_else(|| io::Error::other("byte count overflow"))?;
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound && record.state != UploadState::Held => {}
-        Err(e) => return Err(e),
-    }
-    if physical > 0 {
-        let bytes = validate_upload(&record.binding.website, &mut record.request)
-            .map_err(io::Error::other)?;
-        record.reserved_bytes = record
-            .reserved_bytes
-            .max(physical)
-            .max(bytes.saturating_mul(2).saturating_add(record.handoff_bytes));
+    if physical > record.reserved_bytes {
+        record.reserved_bytes = physical;
         record.cleanup_complete = false;
     }
     Ok(())
 }
 impl Sessions {
-    pub fn open(root: &File, limits: Limits, service_id: &str) -> io::Result<Self> {
-        let staging = storage::subdirectory(root, "staging")?;
+    pub fn open(root: &File, sites: &File, limits: Limits, service_id: &str) -> io::Result<Self> {
         let root = storage::subdirectory(root, "sessions")?;
         let mut entries = BTreeMap::new();
         for id in storage::directories(&root)? {
@@ -115,7 +106,7 @@ impl Sessions {
                     "stored sessions belong to another service identity",
                 ));
             }
-            account(&directory, &staging, &mut record)?;
+            account(&directory, sites, &mut record)?;
             save(&directory, &record)?;
             let (closed, _) = watch::channel(
                 record.state != UploadState::Uploading || record.expires_at <= now(),
@@ -124,6 +115,8 @@ impl Sessions {
                 id,
                 Arc::new(Session {
                     root: directory,
+                    sites: sites.try_clone()?,
+                    build_identity: record.build_identity,
                     binding: record.binding.clone(),
                     upload_id: record.upload_id.clone(),
                     charge: std::sync::Mutex::new((record.reserved_bytes, record.cleanup_complete)),
@@ -134,7 +127,7 @@ impl Sessions {
         }
         Ok(Self {
             root,
-            staging,
+            sites: sites.try_clone()?,
             service_id: service_id.into(),
             entries: Mutex::new(entries),
             uploads: Semaphore::new(limits.max_concurrent_uploads),
@@ -147,17 +140,8 @@ fn validate_record(id: &str, record: &mut Record) -> std::result::Result<(), &'s
     if record.version != 1
         || record.upload_id != id
         || !valid_uuid(&record.operation_id)
-        || !valid_uuid(&record.site_ready_event_id)
         || record.operation_id == id
-        || record.site_ready_event_id == id
-        || record.operation_id == record.site_ready_event_id
-        || !record.hooks.valid()
-        || record.submission_started
-            && !matches!(record.state, UploadState::Held | UploadState::Released)
-        || matches!(
-            record.state,
-            UploadState::Finalizing | UploadState::Held | UploadState::Released
-        ) && !record.hooks.post_files
+        || record.submission_started && record.state != UploadState::Completed
         || b.user_id == 0
         || b.website_id == 0
         || b.target != record.request.target
@@ -171,6 +155,7 @@ fn validate_record(id: &str, record: &mut Record) -> std::result::Result<(), &'s
         .map_err(|_| "invalid stored provider inventory")?;
     if record.inventory != inventory
         || record.inventory_id != inventory_digest(&inventory)
+        || record.manifest_id != manifest_digest(&inventory.manifest)
         || record.provider.len() != inventory.cdn_blobs.len()
         || record
             .provider
@@ -178,7 +163,10 @@ fn validate_record(id: &str, record: &mut Record) -> std::result::Result<(), &'s
             .zip(&inventory.cdn_blobs)
             .any(|(op, blob)| !op.valid(blob))
         || !record.cleanup_complete
-            && record.reserved_bytes < bytes.saturating_mul(2).saturating_add(record.handoff_bytes)
+            && record.reserved_bytes
+                < bytes
+                    .saturating_mul(2)
+                    .saturating_add(record.metadata_bytes)
     {
         return Err("invalid stored reservation or inventory");
     }

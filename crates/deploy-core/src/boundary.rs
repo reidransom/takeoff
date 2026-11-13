@@ -45,7 +45,6 @@ pub struct StoragePolicy {
     pub environment: String,
     pub asset_prefix: String,
     pub cdn_base_url: String,
-    pub handoff_namespace: String,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -53,7 +52,7 @@ pub struct AuthorizationRequest {
     pub version: u64,
     pub action: Action,
     pub target: String,
-    pub upload_id: String,
+    pub deploy_id: String,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -64,7 +63,7 @@ pub struct Authorization {
     pub website: String,
     pub target: String,
     pub action: Action,
-    pub upload_id: String,
+    pub deploy_id: String,
     pub expected_generation: u64,
     #[serde(deserialize_with = "required_nullable")]
     pub token_expires_at: Option<String>,
@@ -79,7 +78,7 @@ pub struct BoundaryManifest {
     pub version: u64,
     pub site: String,
     pub target: String,
-    pub upload_id: String,
+    pub deploy_id: String,
     pub files: Vec<BoundaryFile>,
     pub private_files: Vec<BoundaryFile>,
     pub assets: Vec<String>,
@@ -121,7 +120,7 @@ pub fn validate_upload(site: &str, request: &mut UploadRequest) -> Result<u64, P
         if f.role == FileRole::Private
             && matches!(f.path.split('/').next(), Some("public" | "release.json"))
         {
-            return Err(PathError("private path collides with handoff layout"));
+            return Err(PathError("private path collides with build layout"));
         }
     }
     for (path, size, digest) in request
@@ -161,12 +160,12 @@ pub fn validate_upload(site: &str, request: &mut UploadRequest) -> Result<u64, P
     request.cdn_blobs.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(bytes)
 }
-pub fn upload_manifest(site: &str, upload_id: &str, request: &UploadRequest) -> BoundaryManifest {
+pub fn upload_manifest(site: &str, deploy_id: &str, request: &UploadRequest) -> BoundaryManifest {
     BoundaryManifest {
         version: 1,
         site: site.into(),
         target: request.target.clone(),
-        upload_id: upload_id.into(),
+        deploy_id: deploy_id.into(),
         files: request
             .files
             .iter()

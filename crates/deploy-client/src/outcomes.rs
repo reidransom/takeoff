@@ -129,7 +129,7 @@ mod tests {
                 version: 1,
                 site: "site".into(),
                 target: "live".into(),
-                upload_id: upload.into(),
+                deploy_id: upload.into(),
                 files: vec![],
                 private_files: vec![],
                 assets: vec![],
@@ -139,10 +139,9 @@ mod tests {
         let digest = inventory_digest(&inventory);
         serde_json::from_value(json!({
             "version":1,"upload_id":upload,"operation_id":operation,"inventory_id":digest,"website_id":1,"target":"live","expected_generation":0,"state":"held","expires_at":"2099-01-01T00:00:00Z","reserved_bytes":0,"received":[],"missing_files":[],"inventory":inventory,"provider":[],"handoff":null,
-            "publication":{"version":1,"operation_id":operation,"upload_id":upload,"website_id":1,"target":"live","inventory_id":digest,"expected_generation":0,"state":if result=="succeeded" {"committed"} else {"prepared"},"result":result,
+            "publication":{"version":1,"operation_id":operation,"deploy_id":upload,"website_id":1,"target":"live","manifest_id":deploy_core::transfer::manifest_digest(&inventory.manifest),"expected_generation":0,"state":if result=="succeeded" {"committed"} else {"prepared"},"result":result,
             "release_id":if result=="succeeded" {json!(1)}else{json!(null)},"generation":if result=="succeeded" {json!(1)}else{json!(null)},
-            "manifest":if result=="succeeded" {json!(inventory.manifest)}else{json!(null)},"error":null,"attempt":1,
-            "handoff":{"namespace":"takeoff-v1","upload_id":upload,"inventory_id":digest,"state":if result=="succeeded" {"released"}else{"held"}}}
+            "manifest":inventory.manifest,"error":null,"attempt":1}
         })).unwrap()
     }
     #[test]

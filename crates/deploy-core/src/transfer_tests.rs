@@ -12,7 +12,6 @@ fn policy() -> StoragePolicy {
         environment: "prod".into(),
         asset_prefix: "example/prod/assets-rev/".into(),
         cdn_base_url: "https://cdn.example.invalid".into(),
-        handoff_namespace: "takeoff-v1".into(),
     }
 }
 fn asset(path: &str, size: u64) -> AssetUpload {
@@ -72,7 +71,7 @@ fn derives_exact_policy_keys_escaped_urls_and_canonical_hash() {
     assert_eq!(inventory.manifest.assets, vec![blob.url.clone()]);
     assert_eq!(
         inventory_digest(&inventory),
-        "ba3ee5df9f65fb4793c0a0974950cc176708314465d774665cdd0a29cf684056"
+        "450a6483f1ef228006e47122d7deea9410303eda0d94bd2a94cd9b1d3706482a"
     );
     let encoded = serde_json::to_vec(&inventory).unwrap();
     assert_eq!(strict_json::<Inventory>(&encoded).unwrap(), inventory);
@@ -143,6 +142,16 @@ fn binds_every_transfer_field_to_inventory_digest() {
     let before = inventory_digest(&reversed);
     reversed.cdn_blobs[0].parts_sha256.reverse();
     assert_ne!(before, inventory_digest(&reversed));
+    assert_eq!(
+        manifest_digest(&original.manifest),
+        manifest_digest(&reversed.manifest)
+    );
+    let mut changed_manifest = original.manifest.clone();
+    changed_manifest.assets.clear();
+    assert_ne!(
+        manifest_digest(&original.manifest),
+        manifest_digest(&changed_manifest)
+    );
 }
 
 #[test]

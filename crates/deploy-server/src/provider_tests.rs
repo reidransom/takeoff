@@ -64,7 +64,7 @@ async fn handle(State(shared): State<Arc<Mutex<FixtureState>>>, request: Request
     assert!(!parts
         .headers
         .keys()
-        .any(|key| key.as_str().starts_with("x-takeoff")));
+        .any(|key| key.as_str().starts_with("x-dash")));
     let authorization = parts.headers["authorization"].to_str().unwrap();
     assert!(authorization.starts_with(&format!("AWS4-HMAC-SHA256 Credential={ACCESS}/")));
     let signed = authorization

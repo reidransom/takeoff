@@ -1,7 +1,7 @@
 use crate::{
     boundary_error::{Error, Result},
     dash_authorization::Dash,
-    storage, streaming,
+    streaming,
     upload_sessions::{self, Record, Session, Sessions, UploadState},
 };
 use axum::{
@@ -127,8 +127,7 @@ async fn create(
         .sessions
         .create(&website, request, authorization, id, size)
         .await?;
-    let mut record = session.record.write().await;
-    state.pre_upload(&headers, &session, &mut record).await?;
+    let record = session.record.read().await;
     Ok((StatusCode::CREATED, Json(view(&session, &record)?)))
 }
 async fn status(
@@ -187,9 +186,8 @@ async fn write(
         _ => return Err(Error::invalid()),
     };
     // Serial installation per session bounds replacement scratch to one file.
-    let mut record = session.record.write().await;
+    let record = session.record.write().await;
     session.open(&record)?;
-    state.pre_upload(&headers, &session, &mut record).await?;
     let _permit = state
         .sessions
         .uploads
@@ -201,17 +199,18 @@ async fn write(
         .iter()
         .find(|f| f.path == path && f.role == role)
         .ok_or_else(Error::invalid)?;
-    let payload = storage::subdirectory(&session.root, "payload").map_err(Error::storage)?;
+    let payload = session.build()?;
     let temporary =
         streaming::receive_for_session(&session, &record, body, entry, &payload).await?;
     session.open(&record)?;
+    session.build()?;
     temporary
         .install(&payload, &upload_sessions::file_path(entry))
         .map_err(Error::storage)?;
     Ok(StatusCode::NO_CONTENT)
 }
 pub(crate) fn view(session: &Session, record: &Record) -> Result<serde_json::Value> {
-    let received = if matches!(record.state, UploadState::Held | UploadState::Released) {
+    let received = if record.state == UploadState::Completed {
         record.request.files.clone()
     } else {
         session.received(record)?
@@ -229,15 +228,14 @@ pub(crate) fn view(session: &Session, record: &Record) -> Result<serde_json::Val
             record.state.clone()
         };
     Ok(
-        serde_json::json!({"version":1,"upload_id":record.upload_id,"operation_id":record.operation_id,"inventory_id":record.inventory_id,
+        serde_json::json!({"version":1,"upload_id":record.upload_id,"operation_id":record.operation_id,"inventory_id":record.inventory_id,"manifest_id":record.manifest_id,
         "website_id":record.binding.website_id,"target":record.binding.target,"expected_generation":record.binding.expected_generation,
         "state":state,"expires_at":timestamp(record.expires_at),"reserved_bytes":record.reserved_bytes,
         "received":received,
         "missing_files":missing,
         "inventory":record.inventory,
         "provider":record.provider,
-        "publication":null,
-        "handoff":if matches!(record.state,UploadState::Held | UploadState::Released) { Some(serde_json::json!({"namespace":record.binding.storage_policy.handoff_namespace,"upload_id":record.upload_id,"inventory_id":record.inventory_id,"state":if record.state == UploadState::Held {"held"}else{"released"}})) }else{None}}),
+        "publication":null}),
     )
 }
 fn timestamp(seconds: u64) -> String {

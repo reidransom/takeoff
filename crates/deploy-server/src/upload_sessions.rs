@@ -4,7 +4,7 @@ use crate::{
     limits::Limits,
     storage,
 };
-use deploy_core::transfer::{inventory_digest, prepare_inventory, Inventory};
+use deploy_core::transfer::{inventory_digest, manifest_digest, prepare_inventory, Inventory};
 use deploy_core::{boundary::*, hash_reader};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -35,8 +35,7 @@ pub enum UploadState {
     Cancelled,
     Expired,
     Finalizing,
-    Held,
-    Released,
+    Completed,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -77,22 +76,24 @@ pub struct Record {
     pub version: u64,
     pub upload_id: String,
     pub operation_id: String,
-    pub site_ready_event_id: String,
-    pub hooks: crate::daemon_hooks::Hooks,
     pub submission_started: bool,
     pub inventory_id: String,
+    pub manifest_id: String,
+    pub build_identity: crate::build_paths::BuildIdentity,
     pub binding: Binding,
     pub request: UploadRequest,
     pub expires_at: u64,
     pub state: UploadState,
     pub reserved_bytes: u64,
+    pub metadata_bytes: u64,
     pub cleanup_complete: bool,
-    pub handoff_bytes: u64,
     pub inventory: Inventory,
     pub provider: Vec<crate::provider_transfers::Operation>,
 }
 pub struct Session {
     pub root: File,
+    pub sites: File,
+    pub build_identity: crate::build_paths::BuildIdentity,
     pub binding: Binding,
     pub upload_id: String,
     pub record: RwLock<Record>,
@@ -101,7 +102,7 @@ pub struct Session {
 }
 pub struct Sessions {
     pub(crate) root: File,
-    pub staging: File,
+    pub sites: File,
     pub(crate) service_id: String,
     pub entries: Mutex<BTreeMap<String, Arc<Session>>>,
     pub uploads: Semaphore,
@@ -152,10 +153,10 @@ impl Sessions {
             version: 1,
             upload_id: upload_id.clone(),
             operation_id: uuid(),
-            site_ready_event_id: uuid(),
-            hooks: crate::daemon_hooks::Hooks::new(),
             submission_started: false,
             inventory_id: inventory_digest(&inventory),
+            manifest_id: manifest_digest(&inventory.manifest),
+            build_identity: crate::build_paths::allocate(&self.sites, website, &upload_id)?,
             binding: Binding {
                 service_id: self.service_id.clone(),
                 user_id: authorization.user_id,
@@ -172,17 +173,19 @@ impl Sessions {
                 .ok_or_else(Error::limit)?,
             state: UploadState::Uploading,
             reserved_bytes,
+            metadata_bytes: 0,
             cleanup_complete: false,
             inventory,
-            handoff_bytes: 0,
             provider,
         };
         let root = storage::subdirectory(&self.root, &upload_id).map_err(Error::storage)?;
-        // Commit identity and reservation before any payload directory or bytes.
+        // Persist identity before accepting any build bytes.
         save(&root, &record).map_err(Error::storage)?;
         let (closed, _) = watch::channel(false);
         let session = Arc::new(Session {
             root,
+            sites: self.sites.try_clone().map_err(Error::storage)?,
+            build_identity: record.build_identity,
             binding: record.binding.clone(),
             upload_id: record.upload_id.clone(),
             charge: std::sync::Mutex::new((record.reserved_bytes, record.cleanup_complete)),
@@ -210,6 +213,15 @@ impl Sessions {
     }
 }
 impl Session {
+    pub fn build(&self) -> Result<File> {
+        crate::build_paths::open(
+            &self.sites,
+            &self.binding.website,
+            &self.upload_id,
+            self.build_identity,
+        )
+        .map_err(Error::storage)
+    }
     pub fn open(&self, record: &Record) -> Result<()> {
         if *self.closed.borrow()
             || record.expires_at <= now()
@@ -228,10 +240,10 @@ impl Session {
     }
     pub fn received(&self, record: &Record) -> Result<Vec<UploadFile>> {
         let mut received = Vec::new();
-        let payload = match storage::open_directory(&self.root, "payload") {
+        let payload = match self.build() {
             Ok(payload) => payload,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(received),
-            Err(e) => return Err(Error::storage(e)),
+            Err(_) if record.cleanup_complete => return Ok(received),
+            Err(error) => return Err(error),
         };
         for f in &record.request.files {
             match storage::read(&payload, &file_path(f)) {
@@ -256,6 +268,6 @@ impl Session {
 pub fn file_path(f: &UploadFile) -> String {
     match f.role {
         FileRole::Public => format!("public/{}", f.path),
-        FileRole::Private => format!("private/{}", f.path),
+        FileRole::Private => f.path.clone(),
     }
 }

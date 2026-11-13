@@ -1,4 +1,5 @@
 use super::*;
+use crate::storage;
 use axum::routing::post;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -20,9 +21,6 @@ struct Policy {
     seen: Mutex<Vec<(HeaderMap, Value)>>,
     publication: Mutex<Option<Value>>,
     ack_reads: AtomicU64,
-    root: std::path::PathBuf,
-    hook_fault: Mutex<Option<String>>,
-    hook_seen: Mutex<Vec<Value>>,
 }
 struct Fixture {
     directory: tempfile::TempDir,
@@ -39,8 +37,8 @@ impl Drop for Fixture {
         self.server.abort();
         self._dash.abort();
         let root = storage::directory(self.directory.path()).unwrap();
-        for name in ["staging", "sessions"] {
-            let _ = storage::handoff::remove_sealed_tree(&root, name);
+        for name in ["sites", "sessions"] {
+            let _ = storage::sealing::remove_sealed_tree(&root, name);
         }
     }
 }
@@ -50,9 +48,9 @@ async fn authorize(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    assert_eq!(headers["x-takeoff-service-id"], "test-daemon");
+    assert_eq!(headers["x-dash-service-id"], "test-daemon");
     assert_eq!(
-        headers["x-takeoff-service-authorization"],
+        headers["x-dash-service-authorization"],
         format!("Bearer {SECRET}")
     );
     assert!(headers.get("x-client-untrusted").is_none());
@@ -73,13 +71,13 @@ async fn authorize(
     } else {
         1
     };
-    Json(json!({"version":1,"user_id":user_id,"website_id":if site == "example" {3}else{4},"website":site,"target":body["target"],"action":body["action"],"upload_id":body["upload_id"],"expected_generation":policy.generation.load(Ordering::SeqCst),"token_expires_at":"2026-11-12T21:02:03.123456Z","storage_policy":{"provider_profile":policy.profile.lock().unwrap().clone(),"environment":"test","asset_prefix":format!("{site}/test/assets-rev/"),"cdn_base_url":"http://127.0.0.1:9","handoff_namespace":"takeoff-v1"}})).into_response()
+    Json(json!({"version":1,"user_id":user_id,"website_id":if site == "example" {3}else{4},"website":site,"target":body["target"],"action":body["action"],"deploy_id":body["deploy_id"],"expected_generation":policy.generation.load(Ordering::SeqCst),"token_expires_at":"2026-11-12T21:02:03.123456Z","storage_policy":{"provider_profile":policy.profile.lock().unwrap().clone(),"environment":"test","asset_prefix":format!("{site}/test/assets-rev/"),"cdn_base_url":"http://127.0.0.1:9"}})).into_response()
 }
 async fn publication(State(policy): State<Arc<Policy>>, headers: HeaderMap) -> Response {
     assert!(!headers.contains_key("authorization"));
-    assert_eq!(headers["x-takeoff-service-id"], "test-daemon");
+    assert_eq!(headers["x-dash-service-id"], "test-daemon");
     assert_eq!(
-        headers["x-takeoff-service-authorization"],
+        headers["x-dash-service-authorization"],
         format!("Bearer {SECRET}")
     );
     policy.ack_reads.fetch_add(1, Ordering::SeqCst);
@@ -87,53 +85,6 @@ async fn publication(State(policy): State<Arc<Policy>>, headers: HeaderMap) -> R
         Some(value) => Json(value).into_response(),
         None => StatusCode::NOT_FOUND.into_response(),
     }
-}
-async fn hook(
-    State(policy): State<Arc<Policy>>,
-    headers: HeaderMap,
-    Json(body): Json<Value>,
-) -> Response {
-    assert_eq!(headers["x-takeoff-service-id"], "test-daemon");
-    assert_eq!(
-        headers["x-takeoff-service-authorization"],
-        format!("Bearer {SECRET}")
-    );
-    assert_eq!(headers["authorization"], "Bearer owner-token");
-    assert!(!body.to_string().contains("owner-token"));
-    let event = body["event"].as_str().unwrap();
-    let root = policy
-        .root
-        .join("sessions")
-        .join(body["upload_id"].as_str().unwrap())
-        .join("payload");
-    if event != "files.post_upload" {
-        assert!(
-            !root.exists(),
-            "veto hooks precede actual payload allocation"
-        );
-    } else {
-        for entry in body["data"]["files"].as_array().unwrap() {
-            if entry["role"] == "asset" {
-                continue;
-            }
-            let path = root
-                .join(entry["role"].as_str().unwrap())
-                .join(entry["path"].as_str().unwrap());
-            let bytes = std::fs::read(path).unwrap();
-            assert_eq!(entry["size"], bytes.len());
-            assert_eq!(entry["sha256"], format!("{:x}", Sha256::digest(&bytes)));
-        }
-    }
-    policy.hook_seen.lock().unwrap().push(body.clone());
-    if policy.hook_fault.lock().unwrap().as_deref() == Some(event) {
-        let stage = match event {
-            "site.pre_upload" => "pre_site",
-            "files.pre_upload" => "pre_files",
-            _ => "post_files",
-        };
-        return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({"version":1,"error":{"code":"hook_rejected","stage":stage,"message":"An upload precondition was rejected","details":{"reason":"upload_rejected"}}}))).into_response();
-    }
-    Json(json!({"version":1,"event_id":body["event_id"],"decision":"allow"})).into_response()
 }
 async fn ready() -> Response {
     // This transfer-only fixture has no publisher. A missing response must be
@@ -151,34 +102,25 @@ impl Fixture {
             seen: Mutex::new(vec![]),
             publication: Mutex::new(None),
             ack_reads: AtomicU64::new(0),
-            root: directory.path().to_path_buf(),
-            hook_fault: Mutex::new(None),
-            hook_seen: Mutex::new(vec![]),
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let dash_origin = format!("http://{}", listener.local_addr().unwrap());
         let app = Router::new()
-            .route("/api/v2/websites/{site}/takeoff/authorize", post(authorize))
-            .route("/api/v2/websites/{site}/takeoff/events", post(hook))
-            .route("/api/v2/websites/{site}/takeoff/site-ready", post(ready))
+            .route("/api/v2/websites/{site}/authorize", post(authorize))
+            .route("/api/v2/websites/{site}/publications", post(ready))
             .route(
-                "/api/v2/websites/{site}/takeoff/publications/{operation}",
+                "/api/v2/websites/{site}/publications/{operation}",
                 axum::routing::get(publication),
             )
             .with_state(policy.clone());
         let dash = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let root = storage::directory(directory.path()).unwrap();
-        let sessions = Sessions::open(&root, limits, "test-daemon").unwrap();
+        let sites = storage::directory(&directory.path().join("sites")).unwrap();
+        storage::subdirectory(&sites, "example").unwrap();
+        storage::subdirectory(&sites, "other").unwrap();
+        let sessions = Sessions::open(&root, &sites, limits, "test-daemon").unwrap();
         let boundary = Arc::new(Boundary {
-            dash: Dash::new(
-                &dash_origin,
-                "test-daemon",
-                SECRET,
-                "local",
-                "takeoff-v1",
-                None,
-            )
-            .unwrap(),
+            dash: Dash::new(&dash_origin, "test-daemon", SECRET, "local", None).unwrap(),
             sessions,
             provider: Arc::new(
                 crate::provider::Provider::from_configuration(crate::provider::test_configuration(
@@ -219,18 +161,15 @@ impl Fixture {
     async fn restart(&mut self) {
         self.server.abort();
         let root = storage::directory(self.directory.path()).unwrap();
-        let sessions =
-            Sessions::open(&root, self.boundary.sessions.limits.clone(), "test-daemon").unwrap();
+        let sessions = Sessions::open(
+            &root,
+            &self.boundary.sessions.sites,
+            self.boundary.sessions.limits.clone(),
+            "test-daemon",
+        )
+        .unwrap();
         self.boundary = Arc::new(Boundary {
-            dash: Dash::new(
-                &self.dash_origin,
-                "test-daemon",
-                SECRET,
-                "local",
-                "takeoff-v1",
-                None,
-            )
-            .unwrap(),
+            dash: Dash::new(&self.dash_origin, "test-daemon", SECRET, "local", None).unwrap(),
             sessions,
             provider: self.boundary.provider.clone(),
         });
@@ -284,9 +223,11 @@ async fn mixed_upload_restarts_without_credentials_and_reauthorizes_every_write(
     assert!(!String::from_utf8_lossy(&record).contains("owner-token"));
     assert!(!String::from_utf8_lossy(&record).contains(SECRET));
     assert_eq!(
-        std::fs::read(f.directory.path().join(format!(
-            "sessions/{id}/payload/private/_emails/receipt.html"
-        )))
+        std::fs::read(
+            f.directory
+                .path()
+                .join(format!("sites/example/builds/{id}/_emails/receipt.html"))
+        )
         .unwrap(),
         b"def"
     );
@@ -404,7 +345,7 @@ async fn ownership_generation_policy_and_integrity_are_enforced() {
     .await;
     f.policy.generation.store(0, Ordering::SeqCst);
     let session = f.boundary.sessions.get("example", id).await.unwrap();
-    let mut decision:Authorization = serde_json::from_value(json!({"version":1,"user_id":1,"website_id":3,"website":"example","target":"live","action":"publish","upload_id":id,"expected_generation":0,"token_expires_at":null,"storage_policy":session.binding.storage_policy})).unwrap();
+    let mut decision:Authorization = serde_json::from_value(json!({"version":1,"user_id":1,"website_id":3,"website":"example","target":"live","action":"publish","deploy_id":id,"expected_generation":0,"token_expires_at":null,"storage_policy":session.binding.storage_policy})).unwrap();
     decision.storage_policy.environment = "changed".into();
     assert_eq!(
         session
@@ -421,9 +362,9 @@ async fn ownership_generation_policy_and_integrity_are_enforced() {
 async fn rejects_untrusted_headers_and_malformed_or_unavailable_authorizer() {
     let f = Fixture::new(Default::default()).await;
     for header in [
-        "x-takeoff-service-id",
-        "x-takeoff-service-authorization",
-        "x-takeoff-service-callback",
+        "x-dash-service-id",
+        "x-dash-service-authorization",
+        "x-dash-service-callback",
     ] {
         code(
             f.client
@@ -514,11 +455,16 @@ async fn durable_reservations_hold_until_failed_cleanup_completes() {
     .await;
     let created = f.create().await;
     let id = created["upload_id"].as_str().unwrap();
-    let payload = f.directory.path().join(format!("sessions/{id}/payload"));
+    let payload = f
+        .directory
+        .path()
+        .join(format!("sites/example/builds/{id}"));
     // Substitution of the payload root blocks cleanup and must not free quota.
     let outside = f.directory.path().join("outside");
     std::fs::create_dir(&outside).unwrap();
     std::fs::write(outside.join("protected"), b"protected").unwrap();
+    let original = payload.with_file_name("original-build");
+    std::fs::rename(&payload, &original).unwrap();
     symlink(&outside, &payload).unwrap();
     code(
         f.client
@@ -533,9 +479,15 @@ async fn durable_reservations_hold_until_failed_cleanup_completes() {
     .await;
     let root = storage::directory(f.directory.path()).unwrap();
     // Unsafe evidence fails startup closed instead of freeing quota.
-    assert!(Sessions::open(&root, f.boundary.sessions.limits.clone(), "test-daemon").is_err());
+    assert!(Sessions::open(
+        &root,
+        &f.boundary.sessions.sites,
+        f.boundary.sessions.limits.clone(),
+        "test-daemon"
+    )
+    .is_err());
     std::fs::remove_file(&payload).unwrap();
-    std::fs::create_dir(&payload).unwrap();
+    std::fs::rename(&original, &payload).unwrap();
     std::fs::write(payload.join("leftover"), b"abc").unwrap();
     f.restart().await;
     code(
@@ -657,10 +609,16 @@ async fn restart_does_not_revive_expired_sessions_and_get_is_observational() {
     assert!(!f
         .directory
         .path()
-        .join(format!("sessions/{id}/payload"))
+        .join(format!("sites/example/builds/{id}"))
         .exists());
     let root = storage::directory(f.directory.path()).unwrap();
-    assert!(Sessions::open(&root, Default::default(), "different-daemon").is_err());
+    assert!(Sessions::open(
+        &root,
+        &f.boundary.sessions.sites,
+        Default::default(),
+        "different-daemon"
+    )
+    .is_err());
 }
 
 #[tokio::test]
@@ -669,12 +627,12 @@ async fn mismatched_authorization_scope_never_grants_a_write() {
     let created = f.create().await;
     let id = created["upload_id"].as_str().unwrap();
     let session = f.boundary.sessions.get("example", id).await.unwrap();
-    let base = json!({"version":1,"user_id":1,"website_id":3,"website":"example","target":"live","action":"upload","upload_id":id,"expected_generation":0,"token_expires_at":null,"storage_policy":session.binding.storage_policy});
+    let base = json!({"version":1,"user_id":1,"website_id":3,"website":"example","target":"live","action":"upload","deploy_id":id,"expected_generation":0,"token_expires_at":null,"storage_policy":session.binding.storage_policy});
     for (field, value) in [
         ("website", json!("other")),
         ("target", json!("staging")),
         ("action", json!("inspect")),
-        ("upload_id", json!(upload_sessions::uuid())),
+        ("deploy_id", json!(upload_sessions::uuid())),
         ("user_id", json!(0)),
         ("version", json!(2)),
     ] {
@@ -753,7 +711,7 @@ async fn framework_rejections_are_safe_versioned_errors_and_v0_is_unreachable() 
     assert!(f.boundary.sessions.entries.lock().await.is_empty());
 }
 
-mod hooks_tests;
+mod build_tests;
 mod transfer_tests;
 
 #[tokio::test]

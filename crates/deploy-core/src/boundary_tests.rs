@@ -1,5 +1,5 @@
 use crate::boundary::*;
-use crate::transfer::{inventory_digest, Inventory};
+use crate::transfer::manifest_digest;
 use sha2::{Digest, Sha256};
 fn file(role: FileRole, path: &str) -> UploadFile {
     UploadFile {
@@ -24,17 +24,11 @@ fn validates_mixed_inputs_without_losing_private_role() {
     let manifest = upload_manifest("example", "7ce8d243-dbad-4e16-85ba-4c0ff94527f9", &request);
     assert_eq!(manifest.private_files[0].path, "_emails/receipt.html");
     assert_eq!(manifest.files[0].path, "index.html");
-    assert_eq!(
-        inventory_digest(&Inventory {
-            manifest,
-            cdn_blobs: vec![]
-        })
-        .len(),
-        64
-    );
+    assert_eq!(manifest.deploy_id, "7ce8d243-dbad-4e16-85ba-4c0ff94527f9");
+    assert_eq!(manifest_digest(&manifest).len(), 64);
 }
 #[test]
-fn matches_agreed_canonical_empty_inventory_digest() {
+fn matches_agreed_canonical_empty_manifest_digest() {
     let manifest = upload_manifest(
         "example",
         "7ce8d243-dbad-4e16-85ba-4c0ff94527f9",
@@ -46,11 +40,8 @@ fn matches_agreed_canonical_empty_inventory_digest() {
         },
     );
     assert_eq!(
-        inventory_digest(&Inventory {
-            manifest,
-            cdn_blobs: vec![]
-        }),
-        "3096d774ef57409f5f642406181241fc8958ae9511853f5ac0f2c35ff2310bb5"
+        manifest_digest(&manifest),
+        "522923944c7bbb794324ddc20a0c64e58547eb415e6ce90be7c12e71174816d0"
     );
 }
 #[test]
@@ -85,7 +76,7 @@ fn rejects_ambiguous_json_and_inventory() {
 }
 
 #[test]
-fn reserves_handoff_layout_names_only_at_private_tree_root() {
+fn reserves_build_layout_names_only_at_private_tree_root() {
     for path in [
         "release.json",
         "release.json/child",

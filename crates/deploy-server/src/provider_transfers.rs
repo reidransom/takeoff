@@ -124,7 +124,6 @@ pub async fn single(
     let session = bound(&state, &headers, &website, &id).await?;
     let mut record = session.record.write().await;
     session.open(&record)?;
-    state.pre_upload(&headers, &session, &mut record).await?;
     let _permit = state
         .sessions
         .uploads
@@ -188,7 +187,6 @@ pub async fn part(
     let session = bound(&state, &headers, &website, &id).await?;
     let mut record = session.record.write().await;
     session.open(&record)?;
-    state.pre_upload(&headers, &session, &mut record).await?;
     let _permit = state
         .sessions
         .uploads
@@ -264,7 +262,6 @@ pub async fn complete(
     let session = bound(&state, &headers, &website, &id).await?;
     let mut record = session.record.write().await;
     session.open(&record)?;
-    state.pre_upload(&headers, &session, &mut record).await?;
     let i = index(&record, &digest)?;
     let blob = record.inventory.cdn_blobs[i].clone();
     if matches!(record.provider[i], Operation::Verified) {
@@ -317,11 +314,8 @@ pub async fn complete(
 }
 pub async fn cleanup(state: &Boundary, session: &Session) -> Result<()> {
     let mut record = session.record.write().await;
-    if matches!(
-        record.state,
-        upload_sessions::UploadState::Finalizing | upload_sessions::UploadState::Held
-    ) {
-        return Err(Error::conflict("handoff_held"));
+    if matches!(record.state, upload_sessions::UploadState::Finalizing) {
+        return Err(Error::conflict("build_finalizing"));
     }
     for i in 0..record.provider.len() {
         match record.provider[i].clone() {

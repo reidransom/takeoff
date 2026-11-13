@@ -1,10 +1,10 @@
 mod authenticated_uploads;
 mod boundary_error;
-mod daemon_hooks;
+mod build_completion;
+mod build_paths;
 mod daemon_publication;
 mod dash_authorization;
 mod dash_callbacks;
-mod handoff;
 mod limits;
 mod provider;
 mod provider_transfers;
@@ -31,11 +31,11 @@ struct Cli {
     /// Private Unix HTTP socket, created in an operator-provisioned directory.
     #[arg(long)]
     socket: Option<PathBuf>,
-    #[arg(
-        long,
-        help = "Private upload session and sealed handoff storage root (use a fresh root for cutover)"
-    )]
+    #[arg(long, help = "Private unfinished-transfer session storage root")]
     root: PathBuf,
+    /// Shared Dash sites root; builds are written under each authorized website.
+    #[arg(long)]
+    sites_root: PathBuf,
     #[command(flatten)]
     limits: limits::Limits,
     #[command(flatten)]
@@ -73,6 +73,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     storage::lock_transfer_root(&root)?;
+    let sites = storage::directory(&cli.sites_root)?;
     let max_manifest_bytes = cli.limits.max_manifest_bytes;
     let provider = Arc::new(provider::Provider::from_configuration(cli.provider)?);
     match (cli.listen, cli.socket) {
@@ -80,8 +81,12 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let listener = tokio::net::TcpListener::bind(address).await?;
             let dash = dash_authorization::Dash::from_configuration(cli.authorization)?;
             dash.preflight().await?;
-            let sessions =
-                upload_sessions::Sessions::open(&root, cli.limits.clone(), dash.service_id())?;
+            let sessions = upload_sessions::Sessions::open(
+                &root,
+                &sites,
+                cli.limits.clone(),
+                dash.service_id(),
+            )?;
             let boundary = Arc::new(authenticated_uploads::Boundary {
                 dash,
                 sessions,
@@ -98,7 +103,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         (None, Some(path)) => {
             let dash = dash_authorization::Dash::from_configuration(cli.authorization)?;
             dash.preflight().await?;
-            let sessions = upload_sessions::Sessions::open(&root, cli.limits, dash.service_id())?;
+            let sessions =
+                upload_sessions::Sessions::open(&root, &sites, cli.limits, dash.service_id())?;
             let boundary = Arc::new(authenticated_uploads::Boundary {
                 dash,
                 sessions,
@@ -176,7 +182,6 @@ mod tests {
             dash_service_id: "takeoff-test".into(),
             dash_service_secret_file: secret,
             provider_profile: "default".into(),
-            handoff_namespace: "takeoff-v1".into(),
             dash_ca_file: None,
         }
     }
@@ -191,6 +196,7 @@ mod tests {
                 listen: Some("127.0.0.1:0".parse().unwrap()),
                 socket: None,
                 root: root.clone(),
+                sites_root: d.path().join("sites"),
                 limits: limits::Limits::default(),
                 authorization: authorization(d.path()),
                 provider: provider::test_configuration(d.path()),
@@ -214,6 +220,7 @@ mod tests {
             listen: None,
             socket: Some(root.join("private.sock")),
             root: root.clone(),
+            sites_root: d.path().join("sites"),
             limits: limits::Limits::default(),
             authorization: authorization(d.path()),
             provider: provider::test_configuration(d.path()),
@@ -267,8 +274,8 @@ mod tests {
             "/run/secret",
             "--provider-profile",
             "local",
-            "--handoff-namespace",
-            "takeoff-v1",
+            "--sites-root",
+            "/sites",
             "--provider-endpoint",
             "http://127.0.0.1:9",
             "--provider-bucket",

@@ -4,7 +4,7 @@ use crate::{
     outcomes, PushError,
 };
 use deploy_core::{
-    boundary::{BoundaryManifest, MAX_SAFE_INTEGER},
+    boundary::MAX_SAFE_INTEGER,
     publication::{canonical_uuid, Publication, PublicationExpectation},
     validate_digest, validate_site,
 };
@@ -72,21 +72,12 @@ fn validate_publication(
     target: &str,
     operation_id: &str,
 ) -> Result<(), PushError> {
-    let empty = BoundaryManifest {
-        version: 1,
-        site: site.into(),
-        target: target.into(),
-        upload_id: publication.upload_id.clone(),
-        files: vec![],
-        private_files: vec![],
-        assets: vec![],
-    };
-    let manifest = publication.manifest.as_ref().unwrap_or(&empty);
+    let manifest = &publication.manifest;
     if publication.operation_id != operation_id
         || publication.target != target
         || manifest.site != site
         || manifest.target != target
-        || manifest.upload_id != publication.upload_id
+        || manifest.deploy_id != publication.deploy_id
         || manifest.version != 1
     {
         return Err(PushError::new("Dash", "publication binding mismatch"));
@@ -94,12 +85,11 @@ fn validate_publication(
     publication
         .validate(&PublicationExpectation {
             operation_id,
-            upload_id: &publication.upload_id,
+            deploy_id: &publication.deploy_id,
             website_id: publication.website_id,
             target,
-            inventory_id: &publication.inventory_id,
+            manifest_id: &publication.manifest_id,
             expected_generation: publication.expected_generation,
-            namespace: &publication.handoff.namespace,
             manifest,
         })
         .map_err(|_| PushError::new("Dash", "invalid publication outcome"))
@@ -163,7 +153,7 @@ pub fn recover(
     let client = endpoint::client()?;
     // Inspect first so a wrong supplied upload/digest can never trigger recovery.
     let original = publication_status(&client, &endpoint, target, id)?;
-    if original.upload_id != upload_id || original.inventory_id != inventory_id {
+    if original.deploy_id != upload_id || original.manifest_id != inventory_id {
         return Err(PushError::new("Dash", "recovery identity mismatch"));
     }
     let reply = endpoint::json::<Publication>(
@@ -177,15 +167,11 @@ pub fn recover(
             .map_err(|_| unknown(&endpoint, id))?,
     };
     validate_publication(&publication, site, target, id)?;
-    if publication.upload_id != upload_id
-        || publication.inventory_id != inventory_id
+    if publication.deploy_id != upload_id
+        || publication.manifest_id != inventory_id
         || publication.expected_generation != original.expected_generation
         || publication.website_id != original.website_id
-        || publication
-            .manifest
-            .as_ref()
-            .zip(original.manifest.as_ref())
-            .is_some_and(|(a, b)| a != b)
+        || publication.manifest != original.manifest
     {
         return Err(unknown(&endpoint, id));
     }

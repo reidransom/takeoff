@@ -95,19 +95,16 @@ The client has no TLS-verification bypass, and the image has no
 ### Private daemon image
 
 
-The options/topology in this section describe the current executable. The
-[revised contract](#revised-generic-website-publication-contract) replaces the
-handoff namespace/mount with direct website builds in a later runtime task.
-The image runs `/takeoffd` as UID `1001`, GID `1000`. It needs explicit Dash
-origin/service identity/private secret file, provider endpoint/bucket/region/
-private credentials, profile and handoff namespace in addition to its storage
-root and listener. Supply verified CA bundles for private HTTPS. Missing or
-untrusted Dash readiness fails startup; neither a networkless receiver nor an
-unauthenticated staging service is a valid upload runtime.
+The daemon writes directly into the shared sites storage via `--sites-root`,
+separate from its private unfinished-transfer `--root`. The image runs `/takeoffd`
+as UID `1001`, GID `1000` and requires explicit Dash origin/service identity/private
+secret file, provider endpoint/bucket/region/private credentials and profile.
+Supply verified CA bundles for private HTTPS. Missing or untrusted Dash readiness
+fails startup; there is no unauthenticated receiver or handoff namespace.
 
-For Dash deployments use its `compose/{prod,stg}/sync.yml`: dedicated read-only
-credential/CA mounts, a permissioned Unix socket, shared-readable sealed handoffs,
-and an isolated internal bridge with a credential-free TLS-SNI egress proxy.
+Runtime mounts/launchers are still awaiting the coordinated runtime cutover;
+the existing `compose/{prod,stg}/sync.yml` handoff topology is not deployable with
+this intermediate checkout. Preserve the credential-free TLS-SNI egress boundary.
 Only the configured Dash/provider names may leave that bridge. PostgreSQL and
 Caddy administration have no route or mount. Dash/Caddy public `/v1/*` routing
 reaches the authenticated daemon directly; Flask never proxies bytes.
@@ -956,9 +953,9 @@ A source file called `release.json` is ordinary public content, not metadata.
 
 Edit, add, rename, or remove source files, then push again. The new publication
 contains exactly that push's public/private inventory. Removed files disappear
-from the new inventory, while retained releases stay unchanged. Verified payload
-from eligible daemon sessions can be reused; reuse copies bytes independently
-and never changes a retained handoff or release.
+from the new inventory, while retained builds stay unchanged. Verified files
+from eligible daemon sessions can be reused; reuse copies bytes independently,
+never writable hard links into retained builds.
 
 ## Source requirements
 
@@ -1002,8 +999,8 @@ authority; the client does not blindly retry it.
 ### Transfer-service restarts
 
 Upload sessions are durable, not process-local capabilities. The daemon reloads
-`sessions/<upload_id>/record.json` with the original upload, publication operation,
-inventory, hook identities, owner, target, policy, deadline and provider evidence.
+`sessions/<upload_id>/record.json` with original upload/publication identities,
+manifest digest, build inode/device, owner, target, policy, deadline and provider evidence.
 Restart neither allocates a replacement identity nor revives expired writes.
 Dash owns publication records, retained releases and recovery; it does not check
 a private plan registry.
@@ -1016,55 +1013,53 @@ require fresh user authorization; no bearer token is saved for restart.
 
 Only one service may own a transfer root. It acquires an exclusive root lock
 before loading sessions and retains ownership through shutdown. Startup checks
-session identities and accounts actual payload, spool, unfinished handoff and
-visible staging bytes; it refuses unsafe evidence rather than treating occupied
-storage as free. Anonymous temporary inodes do not become accepted partial files.
-Existing verified payload is checked before reuse. Provider intent and remote
-multipart IDs survive restart; ambiguous provider effects stay unresolved and
-charged, never silently replaced.
+session identities and accounts unfinished build bytes, metadata and provider
+spool; it refuses unsafe evidence rather than treating occupied storage as free.
+Anonymous temporary inodes do not become accepted partial files. Verified files
+are checked before reuse. Provider intent and remote multipart IDs survive
+restart; ambiguous provider effects stay unresolved and charged.
 
-Finalization records `finalizing` durably before building the exact public/private
-envelope under that session's `handoff-work/`. It verifies the copied files and
-internal manifest, seals and syncs the tree, installs it without replacement at
-`staging/<upload_id>`, then durably records `held`. If installation became visible
-before recording held, an authenticated retry validates and syncs that same tree;
-it does not overwrite it. Held handoffs survive expiry, cancellation and restart.
+Each authorized upload exclusively allocates
+`<sites-root>/<website>/builds/<upload_id>/` before accepting files. Public inputs
+write below `public/`; private inputs write at the build root. Every write checks
+the original directory identity and uses bounded anonymous destination inodes,
+without another complete payload tree.
 
-Only Dash's matching, bound `released` acknowledgement permits handoff deletion.
-Deletion failures retain durable ownership and charges for retry. Verified
-session payload may remain charged and reusable until its original deadline;
-retained Dash releases, private revisions and rollback pins are never daemon
-cleanup targets. A visible rename alone does not prove power-loss durability:
-provision durable roots and storage that honors syncs. Restart tests do not prove
-physical power-loss safety.
+Finalization drains writers, verifies every file/provider result and exact
+inventory, writes `release.json`, then durably records `finalizing`. It seals and
+syncs that same tree (`0550` directories / `0440` files), persists `completed`,
+and submits the generic Dash publication. Restart during sealing only verifies
+and seals the original build; it never reopens uploads or overwrites metadata.
+
+Completed trees are Dash-owned for every outcome. Daemon cleanup releases its
+spool/reservations without contacting Dash or deleting/unsealing the build.
+Expiry, cancellation and restart never permit deletion of completed builds.
+Only unfinished owned transfers are daemon cleanup targets. Dash may collect
+completed builds independently; daemon restart does not require them to remain.
+Provision storage that honors syncs; restart tests do not prove physical power-loss safety.
 
 ### Private Linux deployment boundary
 
-Give takeoffd a private upload-session/handoff `--root` directory and exactly one
-listener, with its socket directory outside that root. Both transports expose
-authenticated `/v1`, not `/v0` staging. Dash deployments
+Give takeoffd a private transfer-session `--root`, a shared `--sites-root`, and
+exactly one listener with its socket directory outside the session root.
+Both transports expose authenticated `/v1`, not `/v0`. Dash deployments
 use `--socket /run/takeoff/boundary.sock`, mode `0660`, with a provisioned
 `SYNC_UID:APP_GID` parent (`2750`). Unsafe/foreign/live socket entries fail;
 only a stale owned socket may be removed after acquiring the writer lock.
 
-Dash's configured runtime mounts handoffs read-only and retains all publication,
-SQL and Caddy control. The daemon receives only dedicated service/provider files
+Dash retains publication, SQL and Caddy control. Runtime mounts/permissions await
+the coordinated cutover; the daemon receives only dedicated service/provider files
 and CA material. Its isolated internal bridge has no host gateway; a separate
 TLS-SNI passthrough proxy permits the configured Dash/provider destinations while
 leaving hostname/CA verification enabled. Native Overmind strips inherited
 dotenv/SQL/proxy authority but, unlike the container, shares the host network.
 
-Sealed handoffs give the admission group directory mode `0550` and file mode
-`0440`; in-progress payload and temporary inodes remain private. Startup does not
-repair arbitrary existing trees or import old CAS/plan storage. Stop writers and
-follow the coordinated migration procedure before selecting a fresh boundary root.
-
-Caddy has a separate non-root UID, read-only site mounts, and group-readable
-sealed public files. Internal `release.json` stays owner-only at `0400`;
-website `public/release.json` stays public. Dash staging is masked from
-Caddy. Existing restricted-rsync ACLs stay intact, and private email bodies
-never enter sealed public roots. Rust has no mount for admitted releases,
-target pointers, or Caddy administration.
+Completed build directories have mode `0550` and regular files `0440`.
+Temporary inodes remain private. Caddy serves only the build's `public/`;
+metadata and private email inputs remain outside that serving root.
+Startup does not repair arbitrary existing trees or import old CAS/plan storage.
+Stop writers and follow the coordinated runtime migration before deployment.
+Shared build storage grants no authority over target pointers, SQL or Caddy.
 
 See Dash's [storage ownership guide](../dash/docs/storage-ownership.md)
 and [external release operations](../dash/docs/external-releases.md) for
@@ -1082,16 +1077,16 @@ is pulled and no deployed topology or real provider is approved.
 All daemon limits must be positive. `--max-manifest-bytes` bounds JSON/control
 requests (default 2 MiB); `--max-pending-plans` bounds durable active uploads
 (default 128); `--max-concurrent-uploads` bounds streams (default 16);
-`--max-temporary-bytes` bounds reserved payload/handoff bytes (default 10 GiB);
+`--max-temporary-bytes` bounds unfinished file/spool/metadata reservations (default 10 GiB);
 `--plan-ttl-seconds` bounds upload lifetime (default 3600 seconds).
 The existing flag names are retained for operator configuration, not legacy plans.
 
 The service holds an exclusive root lock through shutdown. Startup refuses legacy
 mutable trees and recovers durable session identities and physical byte charges.
-Expired/cancelled uploads stop writers before removing owned temporary payloads.
-Unresolved sealed handoffs remain pinned until Dash acknowledges publication.
+Expired/cancelled uploads stop writers before removing only unfinished owned builds.
+Completed builds remain Dash-owned without acknowledgements or retention polling.
 Credentials are never persisted. There is no trusted cleanup or CAS endpoint:
-Dash owns retained release collection; takeoffd owns its session/provider cleanup.
+Dash owns completed-build collection; takeoffd owns session/provider cleanup.
 
 ### Dash publication restarts
 
@@ -1134,9 +1129,9 @@ power-loss safety, real-provider behavior or deployed topology.
 ### Revised generic website publication contract
 
 Dash's [website publication contract](../dash/docs/takeoff-boundary.md) is the
-normative schema/layout reference. This docs-only revision **specifies** the new
-contract; the current executables still use the old receipt/copy protocol.
-Daemon, Dash, client, runtime and retained-data changes follow sequentially.
+normative schema/layout reference. Dash and the daemon now use generic APIs and
+direct per-deploy builds. Client behavior, runtime launchers and historical-data
+cleanup remain sequential tasks; no real CLI proof is claimed at this stage.
 Do not deploy intermediate task states or add aliases, selectors or feature gates.
 Both Unix and TCP retain authenticated `/v1`; there is no `/v0` fallback.
 

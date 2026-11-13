@@ -21,8 +21,6 @@ pub struct Configuration {
     #[arg(long)]
     pub provider_profile: String,
     #[arg(long)]
-    pub handoff_namespace: String,
-    #[arg(long)]
     pub dash_ca_file: Option<PathBuf>,
 }
 pub struct Dash {
@@ -31,7 +29,6 @@ pub struct Dash {
     pub(crate) service_id: HeaderValue,
     pub(crate) service_authorization: HeaderValue,
     profile: String,
-    namespace: String,
 }
 fn name(value: &str) -> bool {
     !value.is_empty()
@@ -82,7 +79,6 @@ impl Dash {
             &config.dash_service_id,
             secret.trim_end_matches('\n'),
             &config.provider_profile,
-            &config.handoff_namespace,
             ca.as_deref(),
         )
     }
@@ -91,18 +87,16 @@ impl Dash {
         service: &str,
         secret: &str,
         profile: &str,
-        namespace: &str,
         ca: Option<&[u8]>,
     ) -> std::result::Result<Self, Box<dyn std::error::Error>> {
         let origin = safe_url(origin)?;
         if origin.path() != "/"
             || !name(service)
             || !name(profile)
-            || !name(namespace)
             || secret.len() < 32
             || !secret.bytes().all(|b| b.is_ascii_graphic())
         {
-            return Err("invalid Dash origin, service identity, secret, provider profile or handoff namespace".into());
+            return Err("invalid Dash origin, service identity, secret or provider profile".into());
         }
         let mut builder = Client::builder()
             .redirect(Policy::none())
@@ -126,7 +120,6 @@ impl Dash {
             service_id: HeaderValue::from_str(service)?,
             service_authorization,
             profile: profile.into(),
-            namespace: namespace.into(),
         })
     }
     pub fn service_id(&self) -> &str {
@@ -146,7 +139,7 @@ impl Dash {
     pub fn client_header(headers: &HeaderMap) -> Result<HeaderValue> {
         if headers
             .keys()
-            .any(|h| h.as_str().starts_with("x-takeoff-service-"))
+            .any(|h| h.as_str().starts_with("x-dash-service-"))
         {
             return Err(Error::new(
                 StatusCode::UNAUTHORIZED,
@@ -176,30 +169,33 @@ impl Dash {
         headers: &HeaderMap,
         website: &str,
         target: &str,
-        upload_id: &str,
+        deploy_id: &str,
         action: Action,
     ) -> Result<Authorization> {
         let credential = Self::client_header(headers)?;
         validate_site(website)
             .and_then(|_| validate_site(target))
             .map_err(|_| Error::invalid())?;
+        if !deploy_core::publication::canonical_uuid(deploy_id) {
+            return Err(Error::invalid());
+        }
         let request = AuthorizationRequest {
             version: 1,
             action,
             target: target.into(),
-            upload_id: upload_id.into(),
+            deploy_id: deploy_id.into(),
         };
         let mut response = self
             .client
             .post(
                 self.origin
-                    .join(&format!("api/v2/websites/{website}/takeoff/authorize"))
+                    .join(&format!("api/v2/websites/{website}/authorize"))
                     .map_err(|_| Error::unavailable())?,
             )
             .header("authorization", credential)
-            .header("x-takeoff-service-id", self.service_id.clone())
+            .header("x-dash-service-id", self.service_id.clone())
             .header(
-                "x-takeoff-service-authorization",
+                "x-dash-service-authorization",
                 self.service_authorization.clone(),
             )
             .json(&request)
@@ -238,11 +234,10 @@ impl Dash {
             || a.website_id > MAX_SAFE_INTEGER
             || a.expected_generation > MAX_SAFE_INTEGER
             || a.action != request.action
-            || a.upload_id != request.upload_id
+            || a.deploy_id != request.deploy_id
             || a.website != website
             || a.target != request.target
             || p.provider_profile != self.profile
-            || p.handoff_namespace != self.namespace
             || !name(&p.environment)
             || p.asset_prefix != format!("{website}/{}/assets-rev/", p.environment)
             || safe_url(&p.cdn_base_url).is_err()
@@ -253,23 +248,6 @@ impl Dash {
             return Err(Error::unavailable());
         }
         Ok(())
-    }
-    pub async fn handoff_ack(
-        &self,
-        record: &crate::upload_sessions::Record,
-    ) -> Result<Option<crate::handoff::Acknowledgement>> {
-        let handoff = match self.publication(record).await? {
-            Some(publication) => publication.handoff,
-            None => return self.retention_ack(record).await,
-        };
-        Ok(
-            (handoff.state == "released").then_some(crate::handoff::Acknowledgement {
-                namespace: handoff.namespace,
-                upload_id: handoff.upload_id,
-                inventory_id: handoff.inventory_id,
-                state: handoff.state,
-            }),
-        )
     }
 }
 fn valid_timestamp(s: &str) -> bool {
@@ -367,7 +345,6 @@ mod tests {
                 "daemon",
                 "synthetic-service-secret-at-least-32-bytes",
                 "local",
-                "takeoff-v1",
                 None
             )
             .is_err());
@@ -377,7 +354,6 @@ mod tests {
             "daemon",
             "synthetic-service-secret-at-least-32-bytes",
             "local",
-            "takeoff-v1",
             Some(b"invalid CA")
         )
         .is_err());
@@ -400,5 +376,120 @@ mod tests {
         }
         assert!(valid_timestamp("2026-11-12T12:30:00.123456Z"));
         assert!(!valid_timestamp("2026-02-31T12:30:00Z"));
+    }
+
+    fn configured_dash() -> Dash {
+        Dash::new(
+            "https://example.invalid",
+            "daemon",
+            "synthetic-service-secret-at-least-32-bytes",
+            "local",
+            None,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn authorization_binds_the_deploy_and_generic_storage_policy() {
+        let request = AuthorizationRequest {
+            version: 1,
+            action: Action::Upload,
+            target: "live".into(),
+            deploy_id: "7ce8d243-dbad-4e16-85ba-4c0ff94527f9".into(),
+        };
+        let value = serde_json::json!({
+            "version":1,"user_id":17,"website_id":42,"website":"example",
+            "target":"live","action":"upload","deploy_id":request.deploy_id,
+            "expected_generation":3,"token_expires_at":null,
+            "storage_policy":{"provider_profile":"local","environment":"prod",
+                "asset_prefix":"example/prod/assets-rev/","cdn_base_url":"https://cdn.example.invalid"}
+        });
+        let dash = configured_dash();
+        let decision: Authorization = strict_json(&serde_json::to_vec(&value).unwrap()).unwrap();
+        dash.validate(&decision, &request, "example").unwrap();
+        assert_eq!(
+            serde_json::to_value(&request).unwrap(),
+            serde_json::json!({
+                "version":1,"action":"upload","target":"live","deploy_id":request.deploy_id,
+            })
+        );
+        for (pointer, replacement) in [
+            (
+                "/deploy_id",
+                serde_json::json!("a6dc92c0-23f7-4a03-8a58-ad3b7f463045"),
+            ),
+            ("/action", serde_json::json!("publish")),
+            ("/website", serde_json::json!("other")),
+            ("/target", serde_json::json!("preview")),
+            ("/user_id", serde_json::json!(0)),
+            (
+                "/storage_policy/provider_profile",
+                serde_json::json!("other"),
+            ),
+            (
+                "/storage_policy/asset_prefix",
+                serde_json::json!("other/prod/assets-rev/"),
+            ),
+            (
+                "/storage_policy/cdn_base_url",
+                serde_json::json!("https://user:secret@example.invalid"),
+            ),
+            (
+                "/token_expires_at",
+                serde_json::json!("2026-02-31T00:00:00Z"),
+            ),
+        ] {
+            let mut changed = value.clone();
+            *changed.pointer_mut(pointer).unwrap() = replacement;
+            let changed: Authorization =
+                strict_json(&serde_json::to_vec(&changed).unwrap()).unwrap();
+            assert!(
+                dash.validate(&changed, &request, "example").is_err(),
+                "{pointer}"
+            );
+        }
+        let mut obsolete = value.clone();
+        obsolete["storage_policy"]["handoff_namespace"] = serde_json::json!("old");
+        assert!(strict_json::<Authorization>(&serde_json::to_vec(&obsolete).unwrap()).is_err());
+        let mut obsolete = value;
+        obsolete["upload_id"] = serde_json::json!(request.deploy_id);
+        assert!(strict_json::<Authorization>(&serde_json::to_vec(&obsolete).unwrap()).is_err());
+    }
+
+    #[test]
+    fn client_cannot_supply_generic_service_headers() {
+        for name in [
+            "x-dash-service-id",
+            "x-dash-service-authorization",
+            "x-dash-service-callback",
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                "authorization",
+                "Bearer current-client-token".parse().unwrap(),
+            );
+            headers.insert(name, "untrusted".parse().unwrap());
+            assert_eq!(
+                Dash::client_header(&headers).unwrap_err().body.code,
+                "invalid_service"
+            );
+        }
+    }
+
+    #[test]
+    fn generic_denials_preserve_safe_details_without_pinning_message_text() {
+        let body = br#"{"version":1,"error":{"code":"invalid_build","stage":"build","message":"Completed build changed during validation","details":{"reason":"identity_changed"}}}"#;
+        let error = safe_denial(StatusCode::UNPROCESSABLE_ENTITY, body).unwrap();
+        assert_eq!(
+            error.body.message,
+            "Completed build changed during validation"
+        );
+        assert_eq!(error.body.details["reason"], "identity_changed");
+        assert!(safe_denial(StatusCode::CONFLICT, body).is_none());
+        let unsafe_body = String::from_utf8(body.to_vec()).unwrap().replace(
+            "Completed build changed during validation",
+            "Bearer sensitive-token",
+        );
+        assert!(safe_denial(StatusCode::UNPROCESSABLE_ENTITY, unsafe_body.as_bytes()).is_none());
     }
 }

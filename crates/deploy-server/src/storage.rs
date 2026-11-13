@@ -6,10 +6,11 @@ use std::{
     io,
     mem::MaybeUninit,
     os::fd::{AsRawFd, FromRawFd},
+    os::unix::fs::MetadataExt,
     path::Path,
 };
-#[path = "handoff_storage.rs"]
-pub mod handoff;
+#[path = "build_sealing.rs"]
+pub mod sealing;
 
 fn name(s: &str) -> io::Result<CString> {
     CString::new(s).map_err(|_| io::Error::other("NUL name"))
@@ -65,10 +66,7 @@ pub fn lock_transfer_root(root: &File) -> io::Result<()> {
         return Err(io::Error::other("transfer root is already in use"));
     }
     entries(root, |entry| {
-        let owned = matches!(
-            entry.to_str(),
-            Ok("blobs" | "staging" | "work" | "sessions")
-        );
+        let owned = matches!(entry.to_str(), Ok("sessions"));
         if !owned || kind(root, entry)? != Some(libc::S_IFDIR) {
             return Err(io::Error::other(
                 "root contains an old mutable tree; use a fresh transfer root",
@@ -80,6 +78,14 @@ pub fn lock_transfer_root(root: &File) -> io::Result<()> {
 pub fn open_directory(root: &File, path: &str) -> io::Result<File> {
     let (dir, leaf) = parent(root, path, false)?;
     open_at(&dir, &leaf, libc::O_RDONLY | libc::O_DIRECTORY, 0)
+}
+pub fn exclusive_directory(root: &File, path: &str) -> io::Result<File> {
+    let (parent, leaf) = parent(root, path, false)?;
+    if unsafe { libc::mkdirat(parent.as_raw_fd(), leaf.as_ptr(), 0o750) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    parent.sync_all()?;
+    open_at(&parent, &leaf, libc::O_RDONLY | libc::O_DIRECTORY, 0)
 }
 
 pub fn subdirectory(root: &File, path: &str) -> io::Result<File> {
@@ -125,8 +131,9 @@ pub fn read(root: &File, path: &str) -> io::Result<File> {
     let (dir, n) = parent(root, path, false)?;
     regular(&dir, &n)?;
     let file = open_at(&dir, &n, libc::O_RDONLY | libc::O_NONBLOCK, 0)?;
-    if !file.metadata()?.is_file() {
-        return Err(io::Error::other("not regular"));
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.nlink() != 1 {
+        return Err(io::Error::other("not a singly-linked regular file"));
     }
     Ok(file)
 }
@@ -274,49 +281,6 @@ pub fn directories(root: &File) -> io::Result<Vec<String>> {
     Ok(out)
 }
 
-/// Private attempt directory. Drop removes only this attempt, never a candidate.
-pub struct Candidate {
-    pub root: File,
-    parent: File,
-    name: CString,
-    installed: bool,
-    cleanup_attempted: bool,
-}
-impl Candidate {
-    pub fn new(work: &File) -> io::Result<Self> {
-        let n = name(&format!("candidate-{}", uuid::Uuid::new_v4()))?;
-        if unsafe { libc::mkdirat(work.as_raw_fd(), n.as_ptr(), 0o700) } < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(Self {
-            root: open_at(work, &n, libc::O_RDONLY | libc::O_DIRECTORY, 0)?,
-            parent: work.try_clone()?,
-            name: n,
-            installed: false,
-            cleanup_attempted: false,
-        })
-    }
-    /// Attempt exact work cleanup once, reporting failure to an owning caller.
-    pub fn cleanup(&mut self) -> io::Result<()> {
-        if self.installed || self.cleanup_attempted {
-            return Ok(());
-        }
-        self.cleanup_attempted = true;
-        handoff::writable_tree(&self.root)?;
-        clear_directory(&self.root)?;
-        if unsafe {
-            libc::unlinkat(
-                self.parent.as_raw_fd(),
-                self.name.as_ptr(),
-                libc::AT_REMOVEDIR,
-            )
-        } < 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
-    }
-}
 fn clear_directory(root: &File) -> io::Result<()> {
     entries(root, |n| {
         let flags = if kind(root, n)? == Some(libc::S_IFDIR) {
@@ -343,13 +307,6 @@ pub fn remove_tree(parent: &File, path: &str) -> io::Result<()> {
     clear_directory(&root)?;
     remove_directory(parent, path)?;
     parent.sync_all()
-}
-impl Drop for Candidate {
-    fn drop(&mut self) {
-        if let Err(e) = self.cleanup() {
-            eprintln!("candidate cleanup: {e}");
-        }
-    }
 }
 #[cfg(test)]
 mod tests {
@@ -383,73 +340,6 @@ mod tests {
             std::fs::read(outside.join("precious")).unwrap(),
             b"retained"
         );
-    }
-    #[test]
-    fn candidate_cleanup_and_no_replacement() {
-        let d = tempfile::tempdir().unwrap();
-        let work = directory(&d.path().join("work")).unwrap();
-        let candidates = directory(&d.path().join("staging")).unwrap();
-        let write = |candidate: &Candidate, bytes: &[u8]| {
-            let mut t = Temporary::new(&candidate.root).unwrap();
-            t.file.write_all(bytes).unwrap();
-            t.install(&candidate.root, "public/nested/file").unwrap();
-        };
-        let mut expired = Candidate::new(&work).unwrap();
-        write(&expired, b"expired");
-        assert_eq!(
-            expired
-                .publish_sealed(&candidates, "expired", tokio::time::Instant::now())
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::TimedOut
-        );
-        assert!(!expired.installed);
-        drop(expired);
-        assert!(open_directory(&candidates, "expired").is_err());
-        let mut a = Candidate::new(&work).unwrap();
-        write(&a, b"first");
-        a.publish_sealed(
-            &candidates,
-            "id",
-            tokio::time::Instant::now() + std::time::Duration::from_secs(60),
-        )
-        .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        for (path, mode) in [
-            ("id", 0o550),
-            ("id/public", 0o550),
-            ("id/public/nested", 0o550),
-            ("id/public/nested/file", 0o440),
-        ] {
-            assert_eq!(
-                std::fs::metadata(d.path().join("staging").join(path))
-                    .unwrap()
-                    .permissions()
-                    .mode()
-                    & 0o777,
-                mode,
-            );
-        }
-        let mut b = Candidate::new(&work).unwrap();
-        write(&b, b"second");
-        assert!(b
-            .publish_sealed(
-                &candidates,
-                "id",
-                tokio::time::Instant::now() + std::time::Duration::from_secs(60)
-            )
-            .is_err());
-        drop(b);
-        assert_eq!(
-            std::fs::read(d.path().join("staging/id/public/nested/file")).unwrap(),
-            b"first"
-        );
-        assert_eq!(std::fs::read_dir(d.path().join("work")).unwrap().count(), 0);
-        {
-            let abandoned = Candidate::new(&work).unwrap();
-            write(&abandoned, b"partial");
-        }
-        assert_eq!(std::fs::read_dir(d.path().join("work")).unwrap().count(), 0);
     }
     #[test]
     fn replacement_and_confinement() {

@@ -121,7 +121,6 @@ impl Fixture {
                             environment: "test".into(),
                             asset_prefix: "site/test/assets-rev/".into(),
                             cdn_base_url: format!("{url}/provider-tripwire"),
-                            handoff_namespace: "takeoff-v1".into(),
                         },
                     )
                     .unwrap();

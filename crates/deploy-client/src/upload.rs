@@ -8,7 +8,7 @@ use deploy_core::{
     boundary::{upload_manifest, FileRole, UploadFile, UploadRequest, MAX_SAFE_INTEGER},
     encode_path,
     publication::{canonical_uuid, Publication, PublicationExpectation},
-    transfer::{inventory_digest, Inventory, PART_BYTES},
+    transfer::{inventory_digest, manifest_digest, Inventory, PART_BYTES},
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -32,7 +32,6 @@ pub(crate) struct View {
     pub inventory: Inventory,
     pub provider: Vec<Value>,
     pub publication: Option<Publication>,
-    pub handoff: Option<Value>,
 }
 impl View {
     pub fn route(&self, suffix: &str) -> String {
@@ -58,7 +57,7 @@ impl View {
                 "uploading" | "cancelled" | "expired" | "finalizing" | "held" | "released"
             )
             || inventory_digest(&self.inventory) != self.inventory_id
-            || self.inventory.manifest.upload_id != self.upload_id
+            || self.inventory.manifest.deploy_id != self.upload_id
             || self.inventory.manifest.target != self.target
             || self.provider.len() != self.inventory.cdn_blobs.len()
         {
@@ -118,16 +117,11 @@ impl View {
     pub fn validate_publication(&self, p: &Publication) -> Result<(), PushError> {
         p.validate(&PublicationExpectation {
             operation_id: &self.operation_id,
-            upload_id: &self.upload_id,
+            deploy_id: &self.upload_id,
             website_id: self.website_id,
             target: &self.target,
-            inventory_id: &self.inventory_id,
+            manifest_id: &manifest_digest(&self.inventory.manifest),
             expected_generation: self.expected_generation,
-            namespace: self
-                .handoff
-                .as_ref()
-                .and_then(|v| v["namespace"].as_str())
-                .unwrap_or(&p.handoff.namespace),
             manifest: &self.inventory.manifest,
         })
         .map_err(|_| PushError::new("takeoffd", "invalid publication identity or outcome"))

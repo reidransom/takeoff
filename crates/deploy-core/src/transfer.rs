@@ -154,3 +154,14 @@ pub fn inventory_digest(inventory: &Inventory) -> String {
         Sha256::digest(serde_json::to_vec(&value).expect("typed inventory"))
     )
 }
+
+/// RFC 8785 digest of the completed manifest alone, excluding transfer plans.
+/// Schema keys are ASCII and sizes are safe integers, so sorted Value maps
+/// provide the canonical encoding without changing literal Unicode paths.
+pub fn manifest_digest(manifest: &BoundaryManifest) -> String {
+    let value = serde_json::to_value(manifest).expect("typed manifest");
+    format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&value).expect("typed manifest"))
+    )
+}

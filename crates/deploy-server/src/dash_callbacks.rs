@@ -1,4 +1,4 @@
-//! Trusted-destination callbacks. Only the live request owns its user credential.
+//! Generic completed-build publication. Only the live request owns its user token.
 use crate::{
     boundary_error::{Error, Result},
     dash_authorization::{safe_denial, Dash},
@@ -6,46 +6,39 @@ use crate::{
 };
 use axum::http::{HeaderMap, StatusCode};
 use deploy_core::{
-    boundary::strict_json,
+    boundary::BoundaryManifest,
     publication::{canonical_uuid, error_http_status, Publication, PublicationExpectation},
-    transfer::Inventory,
     validate_site,
 };
 use reqwest::{Method, RequestBuilder, Url};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
-// A full publication includes both public and private metadata. Do not impose the
-// small authorization-receipt bound on realistic multi-megabyte manifests.
+// Mixed public/private manifests can legitimately exceed the authorization bound.
 const MAX_PUBLICATION_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Serialize)]
-struct Event<'a> {
+struct Publish<'a> {
     version: u64,
-    event: &'a str,
-    event_id: &'a str,
     operation_id: &'a str,
-    upload_id: &'a str,
-    user_id: u64,
-    website_id: u64,
+    deploy_id: &'a str,
     target: &'a str,
     expected_generation: u64,
-    inventory_id: &'a str,
-    data: EventData<'a>,
+    manifest_id: &'a str,
+    manifest: &'a BoundaryManifest,
 }
+
 #[derive(Serialize)]
-struct EventData<'a> {
-    inventory: &'a Inventory,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    files: Option<&'a [serde_json::Value]>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    handoff_namespace: Option<&'a str>,
+struct Recovery<'a> {
+    version: u64,
+    deploy_id: &'a str,
+    manifest_id: &'a str,
 }
 
 fn unavailable() -> Error {
     Error::new(
         StatusCode::SERVICE_UNAVAILABLE,
         "publication_unavailable",
-        "handoff",
+        "build",
         "Dash publication is unavailable",
     )
 }
@@ -60,40 +53,12 @@ fn at_stage(mut error: Error, stage: &str) -> Error {
 fn expectation(record: &Record) -> PublicationExpectation<'_> {
     PublicationExpectation {
         operation_id: &record.operation_id,
-        upload_id: &record.upload_id,
+        deploy_id: &record.upload_id,
         website_id: record.binding.website_id,
         target: &record.binding.target,
-        inventory_id: &record.inventory_id,
+        manifest_id: &record.manifest_id,
         expected_generation: record.binding.expected_generation,
-        namespace: &record.binding.storage_policy.handoff_namespace,
         manifest: &record.inventory.manifest,
-    }
-}
-
-fn event<'a>(
-    record: &'a Record,
-    name: &'a str,
-    event_id: &'a str,
-    files: Option<&'a [serde_json::Value]>,
-    ready: bool,
-) -> Event<'a> {
-    Event {
-        version: 1,
-        event: name,
-        event_id,
-        operation_id: &record.operation_id,
-        upload_id: &record.upload_id,
-        user_id: record.binding.user_id,
-        website_id: record.binding.website_id,
-        target: &record.binding.target,
-        expected_generation: record.binding.expected_generation,
-        inventory_id: &record.inventory_id,
-        data: EventData {
-            inventory: &record.inventory,
-            files,
-            handoff_namespace: ready
-                .then_some(record.binding.storage_policy.handoff_namespace.as_str()),
-        },
     }
 }
 
@@ -120,35 +85,13 @@ pub(crate) async fn bounded_response_bytes(mut response: reqwest::Response) -> R
     Ok(bytes)
 }
 
-fn hook_response(status: StatusCode, bytes: &[u8], event_id: &str, stage: &str) -> Result<()> {
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Decision {
-        version: u64,
-        event_id: String,
-        decision: String,
-    }
-    if status != StatusCode::OK {
-        let error = safe_denial(status, bytes).unwrap_or_else(unavailable);
-        if error.body.code == "hook_rejected" && error.body.stage != stage {
-            return Err(unavailable());
-        }
-        return Err(error);
-    }
-    let decision: Decision = strict_json(bytes).map_err(|_| unavailable())?;
-    if decision.version != 1 || decision.event_id != event_id || decision.decision != "allow" {
-        return Err(unavailable());
-    }
-    Ok(())
-}
-
 fn publication_response(
     status: StatusCode,
     bytes: &[u8],
     expected: &PublicationExpectation<'_>,
     inspecting: bool,
 ) -> Result<Publication> {
-    // 4xx/5xx can carry a fully bound durable failure, not just a denial.
+    // Error statuses can carry a fully bound durable outcome, not just a denial.
     let publication = match Publication::parse(bytes) {
         Ok(publication) => publication,
         Err(_) if status.is_client_error() || status.is_server_error() => {
@@ -163,14 +106,7 @@ fn publication_response(
         match publication.result.as_str() {
             "succeeded" => status == StatusCode::OK,
             "pending" => status == StatusCode::ACCEPTED,
-            "unknown" => {
-                status == StatusCode::ACCEPTED
-                    || (status == StatusCode::SERVICE_UNAVAILABLE
-                        && publication
-                            .error
-                            .as_ref()
-                            .is_some_and(|e| error_http_status(&e.code) == Some(503)))
-            }
+            "unknown" => status == StatusCode::SERVICE_UNAVAILABLE,
             "failed" => publication
                 .error
                 .as_ref()
@@ -185,7 +121,7 @@ fn publication_response(
 }
 
 impl Dash {
-    fn callback_url(&self, record: &Record, suffix: &str) -> Result<Url> {
+    fn publication_url(&self, record: &Record, suffix: &str) -> Result<Url> {
         if record.binding.service_id != self.service_id()
             || validate_site(&record.binding.website).is_err()
             || !canonical_uuid(&record.operation_id)
@@ -195,13 +131,13 @@ impl Dash {
         }
         self.origin
             .join(&format!(
-                "api/v2/websites/{}/takeoff/{suffix}",
+                "api/v2/websites/{}/{suffix}",
                 record.binding.website
             ))
             .map_err(|_| unavailable())
     }
 
-    fn callback_request(
+    fn publication_request(
         &self,
         method: Method,
         url: Url,
@@ -210,9 +146,9 @@ impl Dash {
         let mut request = self
             .client
             .request(method, url)
-            .header("x-takeoff-service-id", self.service_id.clone())
+            .header("x-dash-service-id", self.service_id.clone())
             .header(
-                "x-takeoff-service-authorization",
+                "x-dash-service-authorization",
                 self.service_authorization.clone(),
             );
         if let Some(headers) = headers {
@@ -221,128 +157,50 @@ impl Dash {
         Ok(request)
     }
 
-    pub async fn hook(
-        &self,
-        headers: &HeaderMap,
-        record: &Record,
-        name: &str,
-        event_id: &str,
-        files: Option<&[serde_json::Value]>,
-    ) -> Result<()> {
-        let stage = match (name, files) {
-            ("site.pre_upload", None) => "pre_site",
-            ("files.pre_upload", Some(files)) if !files.is_empty() => "pre_files",
-            ("files.post_upload", Some(files)) if !files.is_empty() => "post_files",
-            _ => return Err(Error::invalid()),
-        };
-        if !canonical_uuid(event_id) {
-            return Err(Error::invalid());
-        }
+    pub async fn publish(&self, headers: &HeaderMap, record: &Record) -> Result<Publication> {
         let request = self
-            .callback_request(
+            .publication_request(
                 Method::POST,
-                self.callback_url(record, "events")?,
+                self.publication_url(record, "publications")?,
                 Some(headers),
             )?
-            .json(&event(record, name, event_id, files, false));
-        let (status, bytes) = bounded_response(request)
-            .await
-            .map_err(|e| at_stage(e, stage))?;
-        hook_response(status, &bytes, event_id, stage).map_err(|e| at_stage(e, stage))
-    }
-
-    pub async fn site_ready(&self, headers: &HeaderMap, record: &Record) -> Result<Publication> {
-        if !canonical_uuid(&record.site_ready_event_id) {
-            return Err(Error::invalid());
-        }
-        let request = self
-            .callback_request(
-                Method::POST,
-                self.callback_url(record, "site-ready")?,
-                Some(headers),
-            )?
-            .json(&event(
-                record,
-                "site.ready",
-                &record.site_ready_event_id,
-                None,
-                true,
-            ));
+            .json(&Publish {
+                version: 1,
+                operation_id: &record.operation_id,
+                deploy_id: &record.upload_id,
+                target: &record.binding.target,
+                expected_generation: record.binding.expected_generation,
+                manifest_id: &record.manifest_id,
+                manifest: &record.inventory.manifest,
+            });
         let (status, bytes) = bounded_response(request).await?;
         publication_response(status, &bytes, &expectation(record), false)
     }
 
-    /// Service-only observation. A missing operation never grants handoff release.
+    /// Service-only observation of the original operation; never repairs state.
     pub async fn publication(&self, record: &Record) -> Result<Option<Publication>> {
-        let url = self.callback_url(record, &format!("publications/{}", record.operation_id))?;
+        let url = self.publication_url(record, &format!("publications/{}", record.operation_id))?;
         let (status, bytes) =
-            bounded_response(self.callback_request(Method::GET, url, None)?).await?;
-        if status == StatusCode::NOT_FOUND {
+            bounded_response(self.publication_request(Method::GET, url, None)?).await?;
+        if status == StatusCode::NOT_FOUND
+            && safe_denial(status, &bytes).is_some_and(|e| e.body.code == "operation_not_found")
+        {
             return Ok(None);
         }
         publication_response(status, &bytes, &expectation(record), true).map(Some)
     }
 
-    /// Observe closed-scope retention, never infer release from a missing operation.
-    pub async fn retention_ack(
-        &self,
-        record: &Record,
-    ) -> Result<Option<crate::handoff::Acknowledgement>> {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Retention {
-            version: u64,
-            operation_id: String,
-            website_id: u64,
-            target: String,
-            handoff: deploy_core::publication::PublicationHandoff,
-        }
-        let url = self.callback_url(record, &format!("uploads/{}/retention", record.upload_id))?;
-        let (status, bytes) =
-            bounded_response(self.callback_request(Method::GET, url, None)?).await?;
-        if status != StatusCode::OK {
-            return Err(unavailable());
-        }
-        let receipt: Retention = strict_json(&bytes).map_err(|_| unavailable())?;
-        let handoff = receipt.handoff;
-        if receipt.version != 1
-            || receipt.operation_id != record.operation_id
-            || receipt.website_id != record.binding.website_id
-            || receipt.target != record.binding.target
-            || handoff.namespace != record.binding.storage_policy.handoff_namespace
-            || handoff.upload_id != record.upload_id
-            || handoff.inventory_id != record.inventory_id
-            || !matches!(handoff.state.as_str(), "held" | "released")
-        {
-            return Err(unavailable());
-        }
-        Ok(
-            (handoff.state == "released").then_some(crate::handoff::Acknowledgement {
-                namespace: handoff.namespace,
-                upload_id: handoff.upload_id,
-                inventory_id: handoff.inventory_id,
-                state: handoff.state,
-            }),
-        )
-    }
-
     pub async fn recover(&self, headers: &HeaderMap, record: &Record) -> Result<Publication> {
-        #[derive(Serialize)]
-        struct Recovery<'a> {
-            version: u64,
-            upload_id: &'a str,
-            inventory_id: &'a str,
-        }
-        let url = self.callback_url(
+        let url = self.publication_url(
             record,
             &format!("publications/{}/recover", record.operation_id),
         )?;
         let request = self
-            .callback_request(Method::POST, url, Some(headers))?
+            .publication_request(Method::POST, url, Some(headers))?
             .json(&Recovery {
                 version: 1,
-                upload_id: &record.upload_id,
-                inventory_id: &record.inventory_id,
+                deploy_id: &record.upload_id,
+                manifest_id: &record.manifest_id,
             });
         let (status, bytes) = bounded_response(request)
             .await
@@ -355,174 +213,176 @@ impl Dash {
 #[cfg(test)]
 mod tests {
     use super::*;
-    const EVENT: &str = "36993046-0299-4ed1-b986-98d32244a145";
+    use deploy_core::transfer::manifest_digest;
+    use serde_json::{json, Value};
 
-    #[test]
-    fn hooks_require_exact_allow_and_identity() {
-        let valid = format!(r#"{{"version":1,"event_id":"{EVENT}","decision":"allow"}}"#);
-        assert!(hook_response(StatusCode::OK, valid.as_bytes(), EVENT, "pre_site").is_ok());
-        for invalid in [
-            valid.replace("allow", "accepted"),
-            valid.replace("version\":1", "version\":2"),
-            valid.replace(EVENT, "36993046-0299-4ed1-b986-98d32244a146"),
-            valid.replace("\"decision\"", "\"extra\":1,\"decision\""),
-            valid.replace("\"version\":1", "\"version\":1,\"version\":1"),
-        ] {
-            assert!(hook_response(StatusCode::OK, invalid.as_bytes(), EVENT, "pre_site").is_err());
-        }
-        assert!(hook_response(StatusCode::ACCEPTED, valid.as_bytes(), EVENT, "pre_site").is_err());
-    }
+    const DEPLOY: &str = "7ce8d243-dbad-4e16-85ba-4c0ff94527f9";
+    const OPERATION: &str = "a6dc92c0-23f7-4a03-8a58-ad3b7f463045";
 
-    #[test]
-    fn hook_rejections_preserve_all_safe_fields_without_echoing_diagnostics() {
-        let rejection = br#"{"version":1,"error":{"code":"hook_rejected","stage":"pre_files","message":"Upload policy rejected the event","details":{"reason":"invalid_inventory","path":"_emails/receipt.html","field":"sha256","line":3}}}"#;
-        let error = hook_response(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            rejection,
-            EVENT,
-            "pre_files",
-        )
-        .unwrap_err();
-        assert_eq!(error.body.code, "hook_rejected");
-        assert_eq!(error.body.stage, "pre_files");
-        assert_eq!(error.body.message, "Upload policy rejected the event");
-        assert_eq!(error.body.details.len(), 4);
-        assert_eq!(error.body.details["path"], "_emails/receipt.html");
-        assert_eq!(error.body.details["line"], 3);
-        assert_eq!(
-            hook_response(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                rejection,
-                EVENT,
-                "post_files"
-            )
-            .unwrap_err()
-            .body
-            .code,
-            "publication_unavailable"
-        );
-        let unsafe_body = String::from_utf8(rejection.to_vec())
-            .unwrap()
-            .replace("invalid_inventory", "Bearer sensitive-token");
-        assert_eq!(
-            hook_response(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                unsafe_body.as_bytes(),
-                EVENT,
-                "pre_files"
-            )
-            .unwrap_err()
-            .body
-            .code,
-            "publication_unavailable"
-        );
-    }
-
-    fn manifest() -> deploy_core::boundary::BoundaryManifest {
-        deploy_core::boundary::BoundaryManifest {
+    fn manifest() -> BoundaryManifest {
+        BoundaryManifest {
             version: 1,
             site: "example".into(),
             target: "live".into(),
-            upload_id: "7ce8d243-dbad-4e16-85ba-4c0ff94527f9".into(),
+            deploy_id: DEPLOY.into(),
             files: vec![],
             private_files: vec![],
             assets: vec![],
         }
     }
 
-    #[test]
-    fn publication_http_acceptance_never_overrides_bound_outcome() {
-        let manifest = manifest();
-        let expected = PublicationExpectation {
-            operation_id: "a6dc92c0-23f7-4a03-8a58-ad3b7f463045",
-            upload_id: &manifest.upload_id,
+    fn expected<'a>(manifest: &'a BoundaryManifest, digest: &'a str) -> PublicationExpectation<'a> {
+        PublicationExpectation {
+            operation_id: OPERATION,
+            deploy_id: DEPLOY,
             website_id: 42,
             target: "live",
-            inventory_id: "3096d774ef57409f5f642406181241fc8958ae9511853f5ac0f2c35ff2310bb5",
+            manifest_id: digest,
             expected_generation: 3,
-            namespace: "takeoff-v1",
+            manifest,
+        }
+    }
+
+    fn outcome() -> Value {
+        let manifest = manifest();
+        json!({"version":1,"operation_id":OPERATION,"deploy_id":DEPLOY,"website_id":42,
+            "target":"live","manifest_id":manifest_digest(&manifest),"expected_generation":3,
+            "state":"committed","result":"succeeded","release_id":101,"generation":4,
+            "manifest":manifest,"error":null,"attempt":1})
+    }
+
+    #[test]
+    fn publication_and_recovery_have_exact_generic_bodies() {
+        let manifest = manifest();
+        let digest = manifest_digest(&manifest);
+        let publish = serde_json::to_value(Publish {
+            version: 1,
+            operation_id: OPERATION,
+            deploy_id: DEPLOY,
+            target: "live",
+            expected_generation: 3,
+            manifest_id: &digest,
             manifest: &manifest,
-        };
-        let mut value = serde_json::json!({
-            "version":1,"operation_id":expected.operation_id,"upload_id":expected.upload_id,
-            "website_id":42,"target":"live","inventory_id":expected.inventory_id,
-            "expected_generation":3,"state":"prepared","result":"unknown",
-            "release_id":null,"generation":null,"manifest":null,"error":null,"attempt":1,
-            "handoff":{"namespace":"takeoff-v1","upload_id":expected.upload_id,
-                "inventory_id":expected.inventory_id,"state":"held"}
-        });
-        let bytes = serde_json::to_vec(&value).unwrap();
-        let accepted =
-            publication_response(StatusCode::ACCEPTED, &bytes, &expected, false).unwrap();
-        assert!(!accepted.succeeded());
-        assert!(publication_response(StatusCode::OK, &bytes, &expected, true).is_ok());
-        assert!(
-            publication_response(StatusCode::TEMPORARY_REDIRECT, &bytes, &expected, false).is_err()
-        );
-        value["state"] = "admitted".into();
-        value["result"] = "failed".into();
-        value["release_id"] = 101.into();
-        value["manifest"] = serde_json::to_value(&manifest).unwrap();
-        value["error"] = serde_json::json!({"code":"caddy_rejected","stage":"caddy_validate",
-            "message":"Edge configuration was rejected","details":{"reason":"configuration_invalid"}});
-        let bytes = serde_json::to_vec(&value).unwrap();
-        let failed =
-            publication_response(StatusCode::BAD_GATEWAY, &bytes, &expected, false).unwrap();
-        assert!(!failed.succeeded());
+        })
+        .unwrap();
         assert_eq!(
-            failed.error.unwrap().details["reason"],
-            "configuration_invalid"
+            publish,
+            json!({"version":1,"operation_id":OPERATION,"deploy_id":DEPLOY,
+            "target":"live","expected_generation":3,"manifest_id":digest,"manifest":manifest})
         );
-        assert!(publication_response(StatusCode::ACCEPTED, &bytes, &expected, false).is_err());
-        assert!(publication_response(StatusCode::OK, &bytes, &expected, true).is_ok());
-        value["state"] = "committed".into();
-        value["result"] = "succeeded".into();
-        value["generation"] = 4.into();
-        value["error"] = serde_json::Value::Null;
-        value["handoff"]["state"] = "released".into();
-        let bytes = serde_json::to_vec(&value).unwrap();
-        assert!(
-            publication_response(StatusCode::OK, &bytes, &expected, false)
-                .unwrap()
-                .succeeded()
+        assert_eq!(
+            serde_json::to_value(Recovery {
+                version: 1,
+                deploy_id: DEPLOY,
+                manifest_id: &digest,
+            })
+            .unwrap(),
+            json!({"version":1,"deploy_id":DEPLOY,"manifest_id":digest})
         );
-        assert!(publication_response(StatusCode::ACCEPTED, &bytes, &expected, false).is_err());
-        value["manifest"]["private_files"] =
-            serde_json::json!([{"path":"_emails/extra.html","size":0,"sha256":"a".repeat(64)}]);
+    }
+
+    #[test]
+    fn http_status_never_overrides_the_bound_publication_outcome() {
+        let manifest = manifest();
+        let digest = manifest_digest(&manifest);
+        let expected = expected(&manifest, &digest);
+        let mut value = outcome();
         assert!(publication_response(
             StatusCode::OK,
             &serde_json::to_vec(&value).unwrap(),
             &expected,
-            true
+            false
+        )
+        .unwrap()
+        .succeeded());
+        assert!(publication_response(
+            StatusCode::ACCEPTED,
+            &serde_json::to_vec(&value).unwrap(),
+            &expected,
+            false
         )
         .is_err());
+        value["state"] = json!("prepared");
+        value["result"] = json!("pending");
+        value["release_id"] = Value::Null;
+        value["generation"] = Value::Null;
+        let bytes = serde_json::to_vec(&value).unwrap();
+        assert!(
+            !publication_response(StatusCode::ACCEPTED, &bytes, &expected, false)
+                .unwrap()
+                .succeeded()
+        );
+        assert!(publication_response(StatusCode::OK, &bytes, &expected, false).is_err());
+        value["result"] = json!("unknown");
+        let bytes = serde_json::to_vec(&value).unwrap();
+        assert!(
+            publication_response(StatusCode::SERVICE_UNAVAILABLE, &bytes, &expected, false).is_ok()
+        );
+        assert!(publication_response(StatusCode::ACCEPTED, &bytes, &expected, false).is_err());
+        assert!(publication_response(StatusCode::OK, &bytes, &expected, true).is_ok());
+        value["state"] = json!("rejected");
+        value["result"] = json!("failed");
+        value["error"] = json!({"code":"invalid_build","stage":"build",
+            "message":"Completed build changed during validation","details":{}});
+        let bytes = serde_json::to_vec(&value).unwrap();
+        let failure =
+            publication_response(StatusCode::UNPROCESSABLE_ENTITY, &bytes, &expected, false)
+                .unwrap();
+        assert_eq!(
+            failure.error.unwrap().message,
+            "Completed build changed during validation"
+        );
+        assert!(publication_response(StatusCode::OK, &bytes, &expected, true).is_ok());
+        assert!(publication_response(StatusCode::ACCEPTED, &bytes, &expected, false).is_err());
     }
 
     #[test]
-    fn unbound_denials_are_safe_structured_errors_not_publication_results() {
-        let body = br#"{"version":1,"error":{"code":"invalid_token","stage":"authorization","message":"Invalid client credential","details":{"reason":"expired"}}}"#;
+    fn mismatched_identity_and_safe_unbound_denials_cannot_become_outcomes() {
         let manifest = manifest();
-        let expected = PublicationExpectation {
-            operation_id: EVENT,
-            upload_id: &manifest.upload_id,
-            website_id: 42,
-            target: "live",
-            inventory_id: "",
-            expected_generation: 0,
-            namespace: "takeoff-v1",
-            manifest: &manifest,
-        };
+        let digest = manifest_digest(&manifest);
+        let expected = expected(&manifest, &digest);
+        for (field, replacement) in [
+            ("deploy_id", json!(OPERATION)),
+            ("operation_id", json!(DEPLOY)),
+            ("manifest_id", json!("a".repeat(64))),
+            ("website_id", json!(43)),
+            ("expected_generation", json!(4)),
+        ] {
+            let mut value = outcome();
+            value[field] = replacement;
+            assert!(publication_response(
+                StatusCode::OK,
+                &serde_json::to_vec(&value).unwrap(),
+                &expected,
+                true
+            )
+            .is_err());
+        }
+        let denial = br#"{"version":1,"error":{"code":"identity_conflict","stage":"build","message":"Publication identity conflicts","details":{"reason":"request_changed"}}}"#;
         let error =
-            publication_response(StatusCode::UNAUTHORIZED, body, &expected, false).unwrap_err();
-        assert_eq!(error.body.code, "invalid_token");
-        assert_eq!(error.body.stage, "authorization");
-        assert_eq!(error.body.message, "Invalid client credential");
-        assert_eq!(error.body.details["reason"], "expired");
+            publication_response(StatusCode::CONFLICT, denial, &expected, false).unwrap_err();
+        assert_eq!(error.body.message, "Publication identity conflicts");
+        assert_eq!(error.body.details["reason"], "request_changed");
         assert_eq!(
-            publication_response(StatusCode::FORBIDDEN, body, &expected, false)
+            publication_response(StatusCode::UNAUTHORIZED, denial, &expected, false)
                 .unwrap_err()
                 .body
                 .code,
+            "publication_unavailable"
+        );
+        let unsafe_body = String::from_utf8(denial.to_vec())
+            .unwrap()
+            .replace("Publication identity conflicts", "Bearer sensitive-token");
+        assert_eq!(
+            publication_response(
+                StatusCode::CONFLICT,
+                unsafe_body.as_bytes(),
+                &expected,
+                false
+            )
+            .unwrap_err()
+            .body
+            .code,
             "publication_unavailable"
         );
     }
@@ -563,7 +423,6 @@ mod tests {
                 }
             }
             let _ = tx.send(request);
-            // The client intentionally disconnects on over-limit/redirect cases.
             let _ = socket.write_all(&response).await;
         });
         (url, rx, task)
@@ -575,14 +434,13 @@ mod tests {
             "daemon",
             "synthetic-service-secret-at-least-32-bytes",
             "local",
-            "takeoff-v1",
             None,
         )
         .unwrap()
     }
 
     #[tokio::test]
-    async fn callbacks_share_credential_scope_and_never_follow_redirects() {
+    async fn generic_requests_scope_credentials_and_never_follow_redirects() {
         for user in [true, false] {
             let (url, request, task) = fixture(
                 b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_vec(),
@@ -594,15 +452,18 @@ mod tests {
                 "authorization",
                 "Bearer current-client-token".parse().unwrap(),
             );
-            let builder = dash
-                .callback_request(Method::POST, url, user.then_some(&headers))
-                .unwrap()
-                .json(&serde_json::json!({"version":1}));
-            bounded_response(builder).await.unwrap();
+            bounded_response(
+                dash.publication_request(Method::POST, url, user.then_some(&headers))
+                    .unwrap()
+                    .json(&json!({"version":1})),
+            )
+            .await
+            .unwrap();
             let request = String::from_utf8(request.await.unwrap()).unwrap();
             let head = request.to_ascii_lowercase();
-            assert!(head.contains("x-takeoff-service-id: daemon\r\n"));
-            assert!(head.contains("x-takeoff-service-authorization: bearer synthetic-service-secret-at-least-32-bytes\r\n"));
+            assert!(head.contains("x-dash-service-id: daemon\r\n"));
+            assert!(head.contains("x-dash-service-authorization: bearer synthetic-service-secret-at-least-32-bytes\r\n"));
+            assert!(!head.contains("x-takeoff-"));
             assert_eq!(
                 head.contains("\r\nauthorization: bearer current-client-token\r\n"),
                 user
@@ -612,10 +473,13 @@ mod tests {
         }
         let (url, request, task) = fixture(b"HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:1/stolen\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()).await;
         let dash = configured_dash(url.as_str());
-        let (status, _) = bounded_response(dash.callback_request(Method::GET, url, None).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(status, StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(
+            bounded_response(dash.publication_request(Method::GET, url, None).unwrap())
+                .await
+                .unwrap()
+                .0,
+            StatusCode::TEMPORARY_REDIRECT
+        );
         request.await.unwrap();
         task.await.unwrap();
     }
@@ -630,7 +494,7 @@ mod tests {
         let (url, request, task) = fixture(response).await;
         let dash = configured_dash(url.as_str());
         assert_eq!(
-            bounded_response(dash.callback_request(Method::GET, url, None).unwrap())
+            bounded_response(dash.publication_request(Method::GET, url, None).unwrap())
                 .await
                 .unwrap()
                 .1
@@ -647,7 +511,7 @@ mod tests {
         let (url, request, task) = fixture(response).await;
         let dash = configured_dash(url.as_str());
         assert_eq!(
-            bounded_response(dash.callback_request(Method::GET, url, None).unwrap())
+            bounded_response(dash.publication_request(Method::GET, url, None).unwrap())
                 .await
                 .unwrap_err()
                 .body
