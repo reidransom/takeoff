@@ -444,8 +444,7 @@ Endpoint precedence remains `--url`, `[tool.takeoff].url`, credential
 Push and dry-run require the **takeoffd origin**, without a path. The default
 public origin must route `/v1` to the daemon; use `--url` for a separate
 listener. Direct Dash inspection, retained releases and rollback instead use
-the Dash origin. These may be the same public origin after runtime cutover.
-Do not deploy intermediate task states.
+the Dash origin. These may be the same public origin when `/v1` routes to takeoffd.
 
 HTTPS verification stays enabled. Plain HTTP is permitted only for localhost
 or literal loopback fixtures. Credentials in URLs, queries/fragments, redirects
@@ -485,7 +484,7 @@ daemon's authenticated, read-only `POST /v1/websites/<site>/plan`. Version-one
 JSON contains `added`, `changed`, `removed` and unique `missing_bytes`.
 Dash supplies its observational selected manifest; the daemon verifies reusable
 local bytes and exact provider objects without creating sessions, reservations,
-hook receipts, capabilities, multipart uploads or publication. Discovery errors
+capabilities, multipart uploads or publication. Discovery errors
 fail rather than inventing missing/reused work. Historical/manual releases
 without daemon source associations compare their public manifest only.
 
@@ -611,24 +610,8 @@ to exercise exact comparisons, rejection and nonmutation boundaries. They
 are not evidence of live Dash publication parity.
 
 These checks do not prove browser appearance, cloud/provider compatibility,
-or deployed topology. Dash-owned regression suites remain external and unchanged;
-Takeoff no longer provides an isolated command to invoke them.
-
-The historical Python local run passed one website test and 65 Dash regressions with
-Caddy 2.11.7. Initial A uploaded 18 site blobs totaling 16,786,522 bytes, plus
-33,556,481 CDN bytes in three single PUTs and two multipart parts. Repeat A
-uploaded nothing. Dry-run B reported 16,784,104 missing bytes without changing
-selection, sessions, private storage, or provider objects.
-
-B uploaded four site blobs totaling 4,839 bytes, plus 16,779,265 CDN bytes in
-two single PUTs and two multipart parts. Rename uploaded only the 2,818-byte
-download page and reused the renamed content. Four publications advanced
-generations 1 through 4. Rollback to retained A advanced generation to 5
-without uploads or private-service calls.
-
-That historical run performed discovery on every push, kept verification and
-diagnostic downloads separate, and checked no whole-object verification GETs.
-It is not evidence that the native isolated lifecycle has run.
+or deployed topology. Dash owns the integrated local acceptance runner described
+in [Reproduce local acceptance without cloud access](#reproduce-local-acceptance-without-cloud-access).
 
 #### Negative boundaries and final local acceptance
 
@@ -652,44 +635,18 @@ includes the 16,777,217-byte file with CDN disabled. FIFOs must not hang.
 Afterward the test compares the pristine template and removes the copies.
 These real-binary cases are explicit commands, not default workspace tests.
 
-Existing Dash-owned negative regression suites remain unchanged and are not
-invoked by Takeoff. They cover owner, foreign, and absent tokens; disabled targets; finalized
-source symlinks and byte changes; reused CDN deletion before commit and
-admission while preserving the prior selection and pointer; multipart
-metadata on admitted retries; rollback authorization, target scope, and
-stale generations; and publication racing rollback through Caddy.
-Storage cases check bad single and multipart checksums, wrong size, metadata,
-or type, and metadata-only publication and reuse without native checksum
-responses or body verification. Historical evidence retains the exact test IDs and commands.
+Dash-owned negative regressions cover authorization, disabled targets, unsafe or
+changed completed builds, provider integrity, rollback scope and stale generations,
+and publication racing rollback through Caddy. Run them through Dash's local
+acceptance recipe rather than an obsolete staging-only Takeoff command.
 The client suite tests post-scan source changes and growth deterministically.
 Don't try to reproduce those by editing files during an upload.
 
-The native scenario library generates its own source and inventories and
-expects a disposable Dash host to supply the site, token, service observations
-and public edge. Once that deferred dependency is connected, its sequence is:
-
-```sh
-# Illustrative fixture-owner configuration; no isolated Takeoff runner supplies it:
-# [tool.takeoff]
-# url = "<actual ephemeral loopback Dash origin>"
-# site = "<run-owned existing external site>"
-# directory = "<isolated generated source, not this config directory>"
-# cdn_prefixes = ["assets/cdn/"]
-takeoff push
-takeoff push                         # unchanged A; zero uploads
-# Generate B in that same source, with inventory outside it:
-takeoff push --dry-run               # A remains selected
-takeoff push                         # publish B using fresh discovery
-# Generate rename revision, then:
-takeoff push
-takeoff releases                    # inspect retained A ID/current generation
-takeoff rollback --release "$A_ID" --expected-generation "$GENERATION"
-```
-
-This example explains the retained scenario contract, not a currently verified
-isolated launch. The future Dash-owned fixture dependency must supply real
-origins and inspected IDs. Don't invent a live target or reuse an expired
-test origin.
+The native scenario library generates its own source and inventories. Dash's
+owned local fixture supplies the real site, token, daemon origin and public edge
+for A, repeat A, dry-run B, B, rename and retained rollback. The attached runner
+below instead requires an explicitly owned running fixture; do not invent a live
+target or reuse an expired test origin.
 
 For manual work in an authorized Dash environment, use its URL, site, and
 token with this guide's configuration and inspection commands. Keep config
@@ -708,23 +665,6 @@ cargo run --locked -p xtask -- website-generate --revision A \
   --inventory .scratch/takeoff-test/inventories/A.json
 ```
 
-Commit only the small revision-A assets, generators, tests, runners, and
-this guide. The six generated `.bin` paths are ignored. Keep plans,
-inventories, config, tokens, and evidence local and outside the public tree.
-All source files deploy, including hidden files. There is no ignore file.
-
-The historical Python final local checks passed six fixture tests, 40 client tests
-with 36 library and four CLI configuration cases, the private staging and
-HTTP smoke test, one website lifecycle test, 65 publication regressions,
-and 16 negative regressions. The scoped Ruff check passed too.
-All 14 invalid-source CLI calls exited 1 without network connections.
-
-The lifecycle reproduced the byte counts and generations above, then
-restored A to 24 files totaling 50,344,065 bytes. Botocore, pytest rewrite,
-and multi-threaded-fork deprecation warnings were left visible.
-These commands made no browser, cloud, public, or prod requests.
-They check local behavior, not appearance, real-provider permissions or
-compatibility, public CDN behavior, or deployed topology.
 
 ### Attached native development publication
 
@@ -831,41 +771,11 @@ See [Dash's recovery runbook](../dash/docs/external-releases.md#attached-native-
 for the exact local commands.
 
 `just down` and `just serve` stop and restart the authorized Overmind group
-without deleting `scratch/takeoff/{transfer,cdn,e2e}` or admitted site state.
-Private receiver plans live in process memory. After restart, status can
-record HTTP 409 `transfer_lost` even when verified CAS bytes survive.
-This does not resume an upload session. Inspect the old session and keep
-cloud and failure evidence before creating a new deployment that can reuse
-stored content. Never reset the persistent database or purge a provider
-prefix to force a cold run.
-
-Task05 tested that restart without another push. All 18 CAS files and three
-private ownership, descriptor, and token files kept their bytes, modes, and
-inodes. The recorded deployment became `transfer_lost`, at generation 0
-with no selected release.
-
-The Caddy startup fix uses its configuration directory so the loaded and
-API-adapted configurations match before reload. Receiver inspection and
-trusted Dash HTTPS returned 200. At the end of that run, the five-process
-`DashNativeTask05Final` group was running and system Caddy was untouched.
-
-The former cloud-free isolated publication/regression entrypoint has been removed.
-Its historical Task05 observations below are retained as history, not new native
-verification. The reusable native checks do not launch that fixture or prove
-Spaces upload compatibility, public CDN publication, or deployed topology.
-Container entrypoints, artifact names, and Cargo package names are unchanged.
-
-Task05 passed 96 Rust tests, strict Clippy, a workspace build, nine
-attached-runner tests, five generator tests, one cloud-free website lifecycle,
-65 publication regressions, 16 negative cases, and 178 Dash native, Unix,
-Caddy, bootstrap, and restart cases. The startup fix added one passing
-real-Caddy regression. Both temporary regression databases were migrated
-and dropped. The persistent database was neither migrated nor reset.
-
-Exact commands, results, and native recipe observations are in
-`.scratch/dash-dev-takeoffd/task05-{summary,scoped,recipe,native,publication}.json`.
-Those results cover the listed regressions, not full native provider-backed
-acceptance.
+without deleting transfer-session storage or retained builds. Sessions persist
+their original upload/publication identities across restart; inspect those IDs
+with fresh authorization before explicit recovery. Restart does not reopen a
+sealed build or authorize a replacement publication. Never reset a persistent
+database, purge provider content or delete uncertain builds to force a cold run.
 
 ## Command options
 
@@ -1083,8 +993,8 @@ use `--socket /run/takeoff/boundary.sock`, mode `0660`, with a provisioned
 `SYNC_UID:APP_GID` parent (`2750`). Unsafe/foreign/live socket entries fail;
 only a stale owned socket may be removed after acquiring the writer lock.
 
-Dash retains publication, SQL and Caddy control. Runtime mounts/permissions await
-the coordinated cutover; the daemon receives only dedicated service/provider files
+Dash retains publication, SQL and Caddy control. The daemon receives shared
+sites storage, separate private session storage, dedicated service/provider files
 and CA material. Its isolated internal bridge has no host gateway; a separate
 TLS-SNI passthrough proxy permits the configured Dash/provider destinations while
 leaving hostname/CA verification enabled. Native Overmind strips inherited
@@ -1126,16 +1036,16 @@ Dash owns completed-build collection; takeoffd owns session/provider cleanup.
 
 ### Dash publication restarts
 
-Dash installs and syncs staged and admitted envelopes before activation.
-Under the site lock, it saves activation intent and prior selection before
-changing Caddy or pointers, then records generation and outcome.
+Dash validates and parses the sealed original build before activation.
+Under the site lock, it durably records publication intent and prior selection
+before changing Caddy or pointers, then records generation and outcome.
 
-After restart, before accepting conflicting publication work, Dash checks
-the candidate, target pointer, and loaded Caddy configuration again. It
-either proves and records success, restores the prior edge and permits the
-same admitted commit, or keeps the intent unresolved and blocks unsafe work.
-Restore an unavailable edge, disabled target, or corrupt or missing candidate.
-Deleting the evidence is not recovery.
+Explicit recovery checks the original build, target pointer and loaded Caddy
+configuration. It proves and records success, restores the prior edge and permits
+the original operation to continue, or leaves the intent unresolved and blocks
+unsafe conflicting work. Status reads never perform this repair. Restore an
+unavailable edge, disabled target, or corrupt or missing build before recovery;
+deleting evidence is not recovery.
 
 A committed result records past success, not current selection. Inspecting or
 recovering an old committed operation after a newer publication will not
@@ -1162,14 +1072,13 @@ power-loss safety, real-provider behavior or deployed topology.
 
 ## HTTP protocol
 
-### Revised generic website publication contract
+### Generic website publication contract
 
 Dash's [website publication contract](../dash/docs/takeoff-boundary.md) is the
-normative schema/layout reference. Dash and the daemon now use generic APIs and
-direct per-deploy builds. Client behavior, runtime launchers and historical-data
-cleanup remain sequential tasks; no real CLI proof is claimed at this stage.
-Do not deploy intermediate task states or add aliases, selectors or feature gates.
-Both Unix and TCP retain authenticated `/v1`; there is no `/v0` fallback.
+normative schema/layout reference. Client, daemon and runtime launchers use generic
+Dash APIs and direct per-deploy builds; Dash owns historical-root migration and
+completed-build cleanup. Both Unix and TCP retain authenticated `/v1`; there is no
+`/v0` fallback, old-protocol alias, selector or feature gate.
 
 `deploy-server`/`deploy-core` own sessions, ordering, bounded writes, file integrity,
 provider work and unfinished-transfer cleanup. `deploy-client` sends its current
@@ -1285,10 +1194,8 @@ pointers, generation and loaded Caddy configuration without overwriting newer wo
 
 The normative contract supplies publication success, private parse rejection,
 identity-conflict and unknown-outcome examples, plus the acceptance-suite mapping.
-Current hook/copy/acknowledgement tests must migrate to behavior assertions for
-direct writes, unchanged file identity, private HTTP nonexposure, no completed-build
-deletion and real CLI failure propagation. Existing-path local verification is
-baseline evidence only, not proof of the new runtime.
+Local acceptance checks direct writes, original build identity, private HTTP
+nonexposure, Dash-owned cleanup and real CLI publication outcome propagation.
 
 
 ## Reproduce local acceptance without cloud access
@@ -1301,6 +1208,8 @@ at `127.0.0.1:5432` with create-database permission. Docker must already cache
 
 ```sh
 cd ../dash
+just takeoff-boundary-test
+# Optional: choose a new private evidence directory.
 just takeoff-boundary-test "$PWD/.scratch/takeoff-boundary-$(date +%s)"
 ```
 
@@ -1317,7 +1226,7 @@ rollback, then rerun warm without clearing storage. Actual missing/upload work
 and provider request categories are recorded separately from HTTP byte readback
 and diagnostics. Other cases cover private-file isolation, publication delays
 and failures reaching the real CLI, response loss, conflicting/duplicate
-callbacks, actual Dash/daemon process restarts, original-ID explicit recovery,
+publication requests, actual Dash/daemon process restarts, original-ID explicit recovery,
 revocation, safe drain and trusted/untrusted local TLS. A container-isolated
 daemon publishes successfully without PostgreSQL or Caddy administration.
 

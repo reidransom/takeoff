@@ -74,17 +74,16 @@ impl Boundary {
             if record.cleanup_complete || record.state == UploadState::Finalizing {
                 continue;
             }
-            if record.state == UploadState::Completed {
-                let _ = self.sessions.close(&session, UploadState::Expired).await;
-            } else if (record.expires_at <= now() || record.state != UploadState::Uploading)
-                && self
-                    .sessions
-                    .begin_close(&session, UploadState::Expired)
-                    .await
-                    .is_ok()
-                && crate::provider_transfers::cleanup(self, &session)
-                    .await
-                    .is_ok()
+            if record.state == UploadState::Completed
+                || ((record.expires_at <= now() || record.state != UploadState::Uploading)
+                    && self
+                        .sessions
+                        .begin_close(&session, UploadState::Expired)
+                        .await
+                        .is_ok()
+                    && crate::provider_transfers::cleanup(self, &session)
+                        .await
+                        .is_ok())
             {
                 let _ = self.sessions.close(&session, UploadState::Expired).await;
             }
