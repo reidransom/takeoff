@@ -1010,7 +1010,7 @@ never writable hard links into retained builds.
 Push failures print safe errors to stderr and exit nonzero. Only a validated
 Dash `committed`/`succeeded` publication with positive release ID, expected
 generation and the exact public/private manifest permits success. Transfer
-completion, handoff release, pending and unknown cannot print `published`.
+completion, pending and unknown cannot print `published`.
 Safe publication `code`, `stage`, `message`, `details` and identity survive
 unchanged. Native/private diagnostics do not.
 
@@ -1255,9 +1255,14 @@ Dash owns completed-build retention/cleanup and rollback from that boundary.
 The daemon can expire/cancel its own unfinished transfer and clean session metadata,
 but cannot delete completed builds after success, failure, timeout or restart.
 No held/released acknowledgement, retention endpoint or service-status response
-authorizes deletion. Dash protects live/loaded/unresolved/rollback references and
-preserves existing retention policies. Existing publication/rollback IDs, old
-retained-root associations and private revisions survive receipt removal.
+authorizes deletion. Dash protects live/loaded/unresolved/rollback references.
+It keeps the existing newest-five retained publications per target, plus a separate
+newest-five budget for verified completed but unregistered builds; unfinished
+transfers never qualify. Existing publication/rollback IDs and private revisions
+survive receipt removal. Its stopped-writer migration relocates historical retained
+roots to website build folders without changing those identities; runtime readers
+then require canonical build paths. Unresolved legacy operations must be resolved
+under their original IDs before schema cleanup.
 
 #### Publication results and failures
 
@@ -1319,8 +1324,8 @@ daemon publishes successfully without PostgreSQL or Caddy administration.
 Private evidence stays in the new directory; fixture teardown removes only
 owned resources and the recipe drops only its new database. On an uncatchable
 kill, retain recorded identities and finish exact-owned cleanup. Never delete
-uncertain handoffs as a substitute for Dash recovery. The runbook includes
-interrupted callback, retirement/drain and stopped-writer cutover/restore steps.
+uncertain completed builds as a substitute for Dash recovery. The runbook includes
+interrupted publication, retirement/drain and stopped-writer cutover/restore steps.
 
 The loopback provider validates bytes/checksum headers, not SigV4, cloud policy,
 real provider permissions or CDN compatibility. Local completion does not claim
