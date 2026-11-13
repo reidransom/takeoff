@@ -1,9 +1,9 @@
 # Using the Takeoff client
 
-Takeoff scans and hashes your built files, uploads missing content, and asks
-Dash to publish a release. It prints `published` only after the returned
-manifest matches the files it planned to deploy. The private local transfer
-service stages files but does not publish them.
+Takeoff scans and hashes your built files, uploads missing content through
+takeoffd, and asks Dash to publish. It prints `published` and exits zero only
+after Dash returns a matching manifest and durable `committed` / `succeeded`
+outcome. Transfer completion alone is not success; takeoffd does not publish.
 
 `cargo build --workspace` builds the client at `target/debug/takeoff` and the
 private transfer service at `target/debug/takeoffd`. Use the Cargo package
@@ -1067,10 +1067,11 @@ and [external release operations](../dash/docs/external-releases.md) for
 initialization, static binary and image commands, and migration with writers
 stopped. These links assume a Dash checkout at `../dash`.
 
-The local Docker and CLI test, `testdb/test_external_sync_topology.py`, uses
-local images you select, disposable mounts and database, ordinary Unix and
-loopback endpoints, and the existing S3 fixture. It does not approve deployed
-topology or a real provider. Those rollout checks are still required.
+Dash's `testdb/test_takeoff_client_publication.py` exercises the native launcher,
+scoped trusted TLS and real isolated Docker daemon. The container publishes
+mixed public/private inputs through Dash APIs while PostgreSQL and Caddy admin
+are unreachable. Cached local images and owned resources are required; no image
+is pulled and no deployed topology or real provider is approved.
 
 ### Private transfer resource limits
 
@@ -1313,50 +1314,53 @@ with a nonzero pending/unknown result. Do not create another upload/publication
 to resolve uncertainty. A historical committed response must not reselect itself
 after a newer publication. Dash continues to own recovery and retained rollback.
 
-The canonical contract includes the behavioral cases tasks 02–07 must implement:
-invalid/revoked credentials and cross-site binding, private input rejection and
-unserved bodies, hook ordering, duplicates/conflicts, delayed publication,
-parse/real-Caddy rejection, unknown outcomes, restarts, explicit recovery and
-acknowledgement-safe cleanup. Task 01's local fixture checks trace only the
-existing path; they do not prove the new protocol or provider/cloud compatibility.
+Executable boundary coverage includes invalid/revoked credentials and cross-site
+binding, private-input rejection and unserved bodies, hook ordering,
+duplicates/conflicts, delayed publication, parse/validation/symlink/real-Caddy
+rejection, unknown outcomes, actual Dash and daemon restarts, original-ID recovery
+and acknowledgement-safe cleanup. All coordination uses APIs/hooks; the daemon
+has no Dash database credentials, SQL dependency or Caddy administration.
 
 
 ## Reproduce local acceptance without cloud access
 
-From the Takeoff checkout:
+Keep this checkout beside Dash at `../dash`. On Linux x86-64 install the locked
+local dependencies, Rust, Just, Goose, OpenSSL, native Caddy, PostgreSQL client
+tools and Docker. Local PostgreSQL needs the synthetic `dashu` / `password` role
+at `127.0.0.1:5432` with create-database permission. Docker must already cache
+`nginx:1.28-alpine`, `alpine/socat:latest` and `python:3.12-slim`.
 
 ```sh
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
-cargo build --workspace
-./target/debug/takeoff --help
-./target/debug/takeoff push --help
-./target/debug/takeoff releases --help
-./target/debug/takeoff status --help
-./target/debug/takeoff recover --help
-./target/debug/takeoff rollback --help
-./target/debug/takeoffd --help
+cd ../dash
+just takeoff-boundary-test "$PWD/.scratch/takeoff-boundary-$(date +%s)"
 ```
 
-The [Dash local acceptance recipe](../dash/docs/external-releases.md#final-reproducible-local-acceptance)
-runs unit, filesystem, and database tests, plus a real-process sequence of
-publish, unchanged repeat, rollback, restart, and recovery. It creates only
-its own `dashdb_test_*` database and uses existing fixtures, real binaries,
-loopback services, and inert storage credentials.
+The [Dash runbook](../dash/docs/external-releases.md#final-reproducible-local-acceptance)
+is the owning command reference. The recipe clears inherited configuration,
+creates/migrates only a unique `dashdb_test_takeoff_boundary_*` database under
+TestConfig, and builds the real native client/daemon/xtask and static daemon.
+It runs focused Python and four-package Rust tests, formatting, scoped Ruff and
+strict Clippy. Locked dependencies are offline; it does not pull images, invoke
+Dash build/CI, reset a checkout-derived/shared database or contact cloud services.
 
-The crash tests need Linux x86-64, GDB with Python support, and local
-PostgreSQL and Caddy. The separate topology test also needs local Docker
-images already present; it never pulls them. You don't need a temporary
-verification script, prod hostname, public debug endpoint, runtime gate,
-or cloud credential.
+The tests run cold A, repeat A, dry-run B, B, deletion/rename and retained-A
+rollback, then rerun warm without clearing storage. Actual missing/upload work
+and provider request categories are recorded separately from HTTP byte readback
+and diagnostics. Other cases cover private-file isolation, publication delays
+and failures reaching the real CLI, response loss, conflicting/duplicate
+callbacks, actual Dash/daemon process restarts, original-ID explicit recovery,
+revocation, safe drain and trusted/untrusted local TLS. A container-isolated
+daemon publishes successfully without PostgreSQL or Caddy administration.
 
-The [phase-1 evidence](.scratch/takeoff-phase-1/tasks.md#task-12-observed-implementation-and-evidence--2026-11-01)
-records commands, results, fixture sizes, request categories, crash outcomes,
-and permissions. Local failure tests check process restarts and sync order,
-not physical power cuts, atomic transactions across systems, real Spaces,
-public CDN behavior, or deployed topology.
-The [remaining rollout checks](.scratch/takeoff-phase-1/plan.md#remaining-rollout-gates)
-are still open. Phase 2 is separate.
+Private evidence stays in the new directory; fixture teardown removes only
+owned resources and the recipe drops only its new database. On an uncatchable
+kill, retain recorded identities and finish exact-owned cleanup. Never delete
+uncertain handoffs as a substitute for Dash recovery. The runbook includes
+interrupted callback, retirement/drain and stopped-writer cutover/restore steps.
+
+The loopback provider validates bytes/checksum headers, not SigV4, cloud policy,
+real provider permissions or CDN compatibility. Local completion does not claim
+live deployment, cloud acceptance or physical power-loss durability.
 
 ## Help
 
