@@ -105,7 +105,7 @@ fn publication_status(
     Ok(publication)
 }
 fn unknown(endpoint: &Endpoint<'_>, target: &str, id: &str) -> PushError {
-    PushError::new("Dash", format!("unknown publication outcome; operation_id: {id}; inspect: takeoff status --publication {id} {} --target {}; explicit recover requires the original deploy and manifest IDs", endpoint.options, endpoint::shell_quote(target)))
+    PushError::new("Dash", format!("unknown publication outcome; operation_id: {id}; inspect: takeoff status --publication {id} {} --branch {}; explicit recover requires the original deploy and manifest IDs", endpoint.options, endpoint::shell_quote(target)))
 }
 pub fn status(
     url: &str,

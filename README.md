@@ -57,18 +57,18 @@ takeoff             # Upload missing content and publish.
 takeoff releases    # Inspect retained releases and current selection.
 ```
 
-You don't need a project configuration file. The defaults are:
+Without project configuration, the defaults are:
 
 | Setting | Default | Command-line override |
 | --- | --- | --- |
 | Dash URL | Credential `api_endpoint`, or `https://r2ware.dev` if unset | `--url https://dash.example` |
 | Website | Current working directory name, such as `my-project` | `--site existing-site` |
-| Target | `live` | `--target preview` |
+| Environment / branch | `default` / current Git branch | `--target dev` / `--branch preview` |
 | Source directory | `./_site` | `--directory ./dist` or positional `./dist` |
 | CDN prefixes | `["assets/"]` | Repeat `--cdn-prefix` to replace the list; `--no-cdn` to disable it |
 
-Takeoff uses the directory name as-is. It doesn't search Git or parent
-directories. If the name isn't a valid site slug, pass `--site`.
+The site is the directory name as-is; pass `--site` if invalid. Outside Git or
+in detached HEAD, supply `--branch` or configure `branch`.
 
 Files under `assets/` go to the CDN by default, not their original site paths.
 Use their canonical CDN URLs in your pages. If your pages expect the original
@@ -77,8 +77,8 @@ cannot exceed 16 MiB.
 
 ## Optional overrides
 
-Command-line options take precedence over `[tool.takeoff]` in `project.toml`,
-then the defaults. To deploy another directory without CDN routing:
+CLI options override the selected `[takeoff.<environment>]` in `project.toml`,
+then builtins. `--target` defaults to `default`; environments never inherit.
 
 ```bash
 takeoff --directory ./dist --site existing-site --no-cdn --dry-run
@@ -95,19 +95,18 @@ Don't combine `--no-cdn` with `--cdn-prefix`, or `--directory` with a positional
 directory. You can also use `takeoff push`; put its options after `push`.
 Don't mix root deployment options with a subcommand.
 
-To save overrides, create `project.toml` in your working directory, outside the
-built output. Include only the settings you want to change:
+Save overrides in `./project.toml`, outside built output. For example:
 
 ```toml
-[tool.takeoff]
-site = "existing-site"
-directory = "./dist"
-cdn_prefixes = []
+[takeoff.default]
+branch = "live"
+[takeoff.dev]
+branch = "preview"
 ```
 
-You can also set `url`, `target`, and `cdn_prefixes` there. An empty prefix list
-disables CDN routing. Use the Dash root URL, not the published website URL.
-Legacy `/v0` endpoints are unsupported on both TCP and Unix listeners.
+Each table accepts `url`, `site`, `branch`, `directory`, and `cdn_prefixes`;
+`[]` disables CDN routing. `default` can use builtins; other missing environments
+and obsolete `[tool.takeoff]` fail. Git names pass verbatim; see Dash limits in [USAGE.md](USAGE.md#command-options).
 
 A successful push prints `published`. Later pushes upload only missing content.
 Files you remove disappear from the new release. Everything in the output

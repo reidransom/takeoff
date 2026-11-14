@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 pub(crate) fn hint(options: &str, view: &View) -> String {
     let target = endpoint::shell_quote(&view.target);
-    format!("inspect: takeoff status {options} --target {target} --upload {}; explicit recovery: takeoff recover {options} --target {target} --upload {}", view.upload_id, view.upload_id)
+    format!("inspect: takeoff status {options} --branch {target} --upload {}; explicit recovery: takeoff recover {options} --branch {target} --upload {}", view.upload_id, view.upload_id)
 }
 pub(crate) fn unresolved(site: &str, view: &View, result: &str) -> PushError {
     PushError::new(

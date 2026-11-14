@@ -5,8 +5,8 @@ use deploy_client::{dry_run_directory, operations, push_directory};
 #[derive(Parser)]
 #[command(
     name = "takeoff",
-    about = "Deploy a site (defaults: ./_site, current directory's site slug, live, assets/ CDN)",
-    after_help = "Settings: CLI flags override [tool.takeoff] in ./project.toml, then built-in defaults. Dash credentials: ~/.config/dash/credentials.toml (DASH_API_TOKEN overrides api_key). With no subcommand, deploy using push."
+    about = "Deploy a site using a named environment and the current Git branch",
+    after_help = "Settings: CLI flags override [takeoff.<target>] in ./project.toml; --target defaults to default. --branch defaults to the configured branch, then the current Git branch. Dash credentials: ~/.config/dash/credentials.toml (DASH_API_TOKEN overrides api_key). With no subcommand, deploy using push."
 )]
 struct Cli {
     #[command(flatten)]
@@ -47,7 +47,7 @@ impl Cli {
 }
 #[derive(Subcommand)]
 enum Command {
-    /// Deploy using flags, project.toml [tool.takeoff] settings, or built-in defaults
+    /// Deploy using flags, project.toml [takeoff.<target>] settings, or built-in defaults
     Push(config::PushArgs),
     /// Inspect retained releases and the current selection/generation snapshot
     Releases(config::ConnectionArgs),
@@ -133,7 +133,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     summary.upload_id,
                     summary.operation_id,
                 );
-                eprintln!("Recorded publication success; use `takeoff releases` with the Dash URL/site/target for current selection.");
+                eprintln!("Recorded publication success; use `takeoff releases` with the same environment/site/branch for current selection.");
             }
         }
         Command::Releases(args) => {
@@ -233,7 +233,8 @@ mod tests {
     fn root_flags_dispatch_push_without_subcommand() {
         let Command::Push(args) = parse(&[
             "--site=example",
-            "--target=live",
+            "--target=dev",
+            "--branch=live",
             "--directory=output",
             "--url=https://dash.dev.example",
             "--cdn-prefix=media/",
@@ -244,7 +245,8 @@ mod tests {
             panic!("root deployment flags must dispatch push");
         };
         assert_eq!(args.site.as_deref(), Some("example"));
-        assert_eq!(args.target.as_deref(), Some("live"));
+        assert_eq!(args.target.as_deref(), Some("dev"));
+        assert_eq!(args.branch.as_deref(), Some("live"));
         assert_eq!(
             args.directory.as_deref(),
             Some(std::path::Path::new("output"))
@@ -339,7 +341,8 @@ mod tests {
     fn root_push_arguments_cannot_be_mixed_with_subcommands() {
         for values in [
             vec!["--site", "example", "releases"],
-            vec!["--target", "live", "push"],
+            vec!["--target", "dev", "push"],
+            vec!["--branch", "live", "push"],
             vec!["--url", "https://dash.dev.example", "releases"],
             vec!["--directory", "output", "releases"],
             vec!["output", "releases"],
@@ -392,7 +395,7 @@ mod tests {
         let cwd = tempfile::tempdir().unwrap();
         std::fs::write(
             cwd.path().join("project.toml"),
-            "[tool.takeoff]\nurl = 'https://configured.example'\nsite = 'configured'\ntarget = 'preview'\ndirectory = 'output'\ncdn_prefixes = ['media/']\n",
+            "[takeoff.default]\nurl = 'https://configured.example'\nsite = 'configured'\nbranch = 'preview'\ndirectory = 'output'\ncdn_prefixes = ['media/']\n",
         )
         .unwrap();
         for prefix in [vec![], vec!["push"]] {
@@ -412,7 +415,7 @@ mod tests {
                 "https://explicit.example",
                 "--site",
                 "explicit",
-                "--target",
+                "--branch",
                 "live",
                 "--directory",
                 "explicit-output",
@@ -442,7 +445,7 @@ mod tests {
                     "https://explicit.example",
                     "--site",
                     "explicit",
-                    "--target",
+                    "--branch",
                     "live",
                 ],
                 "https://explicit.example",

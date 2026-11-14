@@ -1,14 +1,13 @@
 use clap::Args;
 use deploy_client::PushOptions;
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-
-#[cfg(test)]
-const DEFAULT_DASH_URL: &str = "https://r2ware.dev";
+use std::process::Command;
 
 #[derive(Args, Default)]
 pub(super) struct PushArgs {
-    /// Source directory; overrides tool.takeoff.directory (default ./_site)
+    /// Source directory; overrides the selected takeoff environment (default ./_site)
     #[arg(value_name = "DIRECTORY")]
     pub positional_directory: Option<PathBuf>,
     /// Source directory; alternative to positional DIRECTORY (default ./_site)
@@ -24,9 +23,12 @@ pub(super) struct PushArgs {
     /// Existing Dash website slug (default: current working-directory basename)
     #[arg(long)]
     pub site: Option<String>,
-    /// Publishing target (defaults to live after config resolution)
+    /// Configuration environment from project.toml (default default)
     #[arg(long)]
     pub target: Option<String>,
+    /// Existing Dash publication branch (default: configured branch, then Git branch)
+    #[arg(long)]
+    pub branch: Option<String>,
     /// Literal relative-path prefix; repeat to replace the list (default assets/)
     #[arg(long)]
     pub cdn_prefix: Vec<String>,
@@ -43,21 +45,43 @@ pub(super) struct PushArgs {
 #[derive(Default, Deserialize)]
 struct Project {
     #[serde(default, deserialize_with = "deserialize_table")]
+    takeoff: BTreeMap<String, Table<TakeoffConfig>>,
+    #[serde(default, deserialize_with = "deserialize_table")]
     tool: ProjectTools,
 }
 #[derive(Default, Deserialize)]
 struct ProjectTools {
-    #[serde(default, deserialize_with = "deserialize_table")]
-    takeoff: TakeoffConfig,
+    takeoff: Option<serde::de::IgnoredAny>,
 }
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TakeoffConfig {
     url: Option<String>,
     site: Option<String>,
-    target: Option<String>,
+    branch: Option<String>,
     directory: Option<PathBuf>,
     cdn_prefixes: Option<Vec<String>>,
+}
+
+struct Table<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Table<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_table(deserializer).map(Self)
+    }
+}
+
+impl Project {
+    fn select(mut self, target: Option<&str>) -> Result<TakeoffConfig, String> {
+        let name = target.unwrap_or("default");
+        match self.takeoff.remove(name) {
+            Some(config) => Ok(config.0),
+            None if name == "default" => Ok(TakeoffConfig::default()),
+            None => Err(format!(
+                "unknown takeoff environment {name:?}; configure [takeoff.{name}] in project.toml"
+            )),
+        }
+    }
 }
 
 // Serde's derived structs also accept sequences; these namespaces must be TOML tables.
@@ -91,9 +115,12 @@ pub(super) struct ConnectionArgs {
     /// Existing Dash website slug (default: current working-directory basename)
     #[arg(long)]
     pub site: Option<String>,
-    /// Publishing target (default live)
+    /// Configuration environment from project.toml (default default)
     #[arg(long)]
     pub target: Option<String>,
+    /// Existing Dash publication branch (default: configured branch, then Git branch)
+    #[arg(long)]
+    pub branch: Option<String>,
 }
 pub(super) struct Connection {
     pub url: String,
@@ -102,7 +129,8 @@ pub(super) struct Connection {
 }
 impl ConnectionArgs {
     pub fn resolve(self, cwd: &Path) -> Result<Connection, String> {
-        self.resolve_with(cwd, load_project(cwd)?.tool.takeoff)
+        let config = load_project(cwd)?.select(self.target.as_deref())?;
+        self.resolve_with(cwd, config)
     }
 
     fn resolve_with(self, cwd: &Path, config: TakeoffConfig) -> Result<Connection, String> {
@@ -122,18 +150,52 @@ impl ConnectionArgs {
                 None => deploy_client::credentials::default_url().map_err(str::to_owned)?,
             },
             site,
-            target: self
-                .target
-                .or(config.target)
-                .unwrap_or_else(|| "live".into()),
+            target: match self.branch.or(config.branch) {
+                Some(branch) => branch,
+                None => git_branch(cwd)?,
+            },
         })
     }
 }
+
+fn git_branch(cwd: &Path) -> Result<String, String> {
+    let error = || {
+        "cannot infer publication branch from Git (detached HEAD or no repository); use --branch or configure branch in project.toml".to_owned()
+    };
+    let output = Command::new("git")
+        .args(["symbolic-ref", "--quiet", "HEAD"])
+        .current_dir(cwd)
+        .output()
+        .map_err(|_| error())?;
+    if !output.status.success() {
+        return Err(error());
+    }
+    let mut branch = String::from_utf8(output.stdout).map_err(|_| error())?;
+    if branch.ends_with('\n') {
+        branch.pop();
+    }
+    if !branch.starts_with("refs/heads/") || branch.len() == "refs/heads/".len() {
+        return Err(error());
+    }
+    branch.drain(.."refs/heads/".len());
+    Ok(branch)
+}
+
 fn load_project(cwd: &Path) -> Result<Project, String> {
     match std::fs::read_to_string(cwd.join("project.toml")) {
-        Ok(text) => toml::from_str(&text).map_err(|_| {
-            "invalid project.toml: expected supported [tool.takeoff] fields".to_owned()
-        }),
+        Ok(text) => {
+            let project: Project = toml::from_str(&text).map_err(|_| {
+                "invalid project.toml: expected supported fields in [takeoff.<environment>] tables"
+                    .to_owned()
+            })?;
+            if project.tool.takeoff.is_some() {
+                return Err(
+                    "obsolete [tool.takeoff] configuration; use [takeoff.default] and branch instead of target"
+                        .into(),
+                );
+            }
+            Ok(project)
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Project::default()),
         Err(_) => Err("cannot read project.toml".into()),
     }
@@ -147,7 +209,7 @@ pub(super) struct Resolved {
 }
 impl PushArgs {
     pub fn resolve(self, cwd: &Path) -> Result<Resolved, String> {
-        let mut config = load_project(cwd)?.tool.takeoff;
+        let mut config = load_project(cwd)?.select(self.target.as_deref())?;
         let directory = self
             .directory
             .or(self.positional_directory)
@@ -170,6 +232,7 @@ impl PushArgs {
             url: self.url,
             site: self.site,
             target: self.target,
+            branch: self.branch,
         }
         .resolve_with(cwd, config)?;
         Ok(Resolved {
@@ -196,11 +259,25 @@ mod tests {
         #[command(flatten)]
         args: PushArgs,
     }
+
+    #[derive(Parser)]
+    struct InspectionCli {
+        #[command(flatten)]
+        args: ConnectionArgs,
+    }
+
     fn args(values: &[&str]) -> PushArgs {
         Cli::try_parse_from(std::iter::once("push").chain(values.iter().copied()))
             .unwrap()
             .args
     }
+
+    fn connection_args(values: &[&str]) -> ConnectionArgs {
+        InspectionCli::try_parse_from(std::iter::once("inspect").chain(values.iter().copied()))
+            .unwrap()
+            .args
+    }
+
     fn project() -> (tempfile::TempDir, PathBuf) {
         let root = tempfile::tempdir().unwrap();
         let cwd = root.path().join("project-name");
@@ -208,247 +285,263 @@ mod tests {
         (root, cwd)
     }
 
+    fn config(cwd: &Path, text: &str) {
+        std::fs::write(cwd.join("project.toml"), text).unwrap();
+    }
+
+    fn git(cwd: &Path, values: &[&str]) {
+        let output = Command::new("git")
+            .args(values)
+            .current_dir(cwd)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {values:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn repository() -> (tempfile::TempDir, PathBuf) {
+        let (root, cwd) = project();
+        git(&cwd, &["init", "--initial-branch=feature/initial"]);
+        git(
+            &cwd,
+            &[
+                "-c",
+                "user.name=Takeoff Test",
+                "-c",
+                "user.email=takeoff@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "initial",
+            ],
+        );
+        (root, cwd)
+    }
+
     #[test]
-    fn no_config_uses_project_defaults_for_push_and_connection() {
+    fn environment_selection_and_cli_overrides_apply_to_push_and_inspection() {
         let (_root, cwd) = project();
-        let resolved = args(&[]).resolve(&cwd).unwrap();
-        assert_eq!(resolved.directory, cwd.join("./_site"));
-        assert_eq!(resolved.url, DEFAULT_DASH_URL);
+        config(
+            &cwd,
+            r#"
+name = "shared-project"
+version = 42
+[project]
+description = "metadata owned by another tool"
+[tool.formatter]
+unknown = { nested = true }
+[takeoff.default]
+url = "https://production.example"
+site = "production"
+branch = "live"
+directory = "production-output"
+cdn_prefixes = ["production/"]
+[takeoff.dev]
+url = "https://development.example"
+site = "development"
+branch = "preview"
+directory = "development-output"
+cdn_prefixes = ["media/", "scripts/"]
+"#,
+        );
+        for (flags, url, site, branch, directory, prefixes) in [
+            (
+                vec![],
+                "https://production.example",
+                "production",
+                "live",
+                "production-output",
+                vec!["production/"],
+            ),
+            (
+                vec!["--target", "default"],
+                "https://production.example",
+                "production",
+                "live",
+                "production-output",
+                vec!["production/"],
+            ),
+            (
+                vec!["--target", "dev"],
+                "https://development.example",
+                "development",
+                "preview",
+                "development-output",
+                vec!["media/", "scripts/"],
+            ),
+        ] {
+            let resolved = args(&flags).resolve(&cwd).unwrap();
+            assert_eq!(resolved.url, url);
+            assert_eq!(resolved.options.site, site);
+            assert_eq!(resolved.options.target, branch);
+            assert_eq!(resolved.directory, cwd.join(directory));
+            assert_eq!(resolved.options.cdn_prefixes, prefixes);
+            let connection = connection_args(&flags).resolve(&cwd).unwrap();
+            assert_eq!(connection.url, url);
+            assert_eq!(connection.site, site);
+            assert_eq!(connection.target, branch);
+        }
+        let flags = [
+            "--target", "dev", "--url", "http://localhost/v0",
+            "--site", "explicit", "--branch", "release",
+        ];
+        let connection = connection_args(&flags).resolve(&cwd).unwrap();
+        assert_eq!(connection.url, "http://localhost/v0");
+        assert_eq!(connection.site, "explicit");
+        assert_eq!(connection.target, "release");
+        let mut push_flags = flags.to_vec();
+        push_flags.extend(["output", "--cdn-prefix", "one/", "--cdn-prefix", "two/"]);
+        let resolved = args(&push_flags).resolve(&cwd).unwrap();
+        assert_eq!(resolved.url, connection.url);
+        assert_eq!(resolved.options.site, connection.site);
+        assert_eq!(resolved.options.target, connection.target);
+        assert_eq!(resolved.directory, cwd.join("output"));
+        assert_eq!(resolved.options.cdn_prefixes, ["one/", "two/"]);
+    }
+
+    #[test]
+    fn selected_environment_never_inherits_default_environment() {
+        let (_root, cwd) = repository();
+        config(
+            &cwd,
+            r#"
+[takeoff.default]
+url = "https://production.example"
+site = "production"
+branch = "live"
+directory = "production-output"
+cdn_prefixes = ["production/"]
+[takeoff.dev]
+"#,
+        );
+        let resolved = args(&["--target", "dev"]).resolve(&cwd).unwrap();
+        assert_eq!(resolved.url, deploy_client::credentials::default_url().unwrap());
         assert_eq!(resolved.options.site, "project-name");
-        assert_eq!(resolved.options.target, "live");
+        assert_eq!(resolved.options.target, "feature/initial");
+        assert_eq!(resolved.directory, cwd.join("./_site"));
         assert_eq!(resolved.options.cdn_prefixes, ["assets/"]);
-        let connection = ConnectionArgs::default().resolve(&cwd).unwrap();
+        let connection = connection_args(&["--target", "dev"]).resolve(&cwd).unwrap();
         assert_eq!(connection.url, resolved.url);
         assert_eq!(connection.site, resolved.options.site);
         assert_eq!(connection.target, resolved.options.target);
     }
 
     #[test]
-    fn shared_project_without_takeoff_settings_uses_defaults() {
-        let (_root, cwd) = project();
+    fn absent_default_environment_is_the_same_when_selected_explicitly() {
+        let (_root, cwd) = repository();
         for text in [
             "",
-            "name = 'shared-project'\nversion = 42\n",
-            "[project]\nname = 'shared-project'\n",
-            "[tool]\n",
-            "[tool]\nother = 'not-takeoff-settings'\n",
-            "[tool.other]\nurl = 42\nunknown = { nested = [true, 'anything'] }\n",
-            "[deploy]\nsite = 'not-a-takeoff-config'\n",
+            "name = 'shared-project'\n[tool.other]\nurl = 42\n",
+            "[takeoff.dev]\nurl = 'https://development.example'\nbranch = 'preview'\n",
         ] {
-            std::fs::write(cwd.join("project.toml"), text).unwrap();
-            let resolved = args(&[]).resolve(&cwd).unwrap();
-            assert_eq!(resolved.directory, cwd.join("./_site"));
-            assert_eq!(resolved.url, DEFAULT_DASH_URL);
-            assert_eq!(resolved.options.site, "project-name");
-            assert_eq!(resolved.options.target, "live");
-            assert_eq!(resolved.options.cdn_prefixes, ["assets/"]);
-            let connection = ConnectionArgs::default().resolve(&cwd).unwrap();
-            assert_eq!(connection.url, resolved.url);
-            assert_eq!(connection.site, resolved.options.site);
-            assert_eq!(connection.target, resolved.options.target);
+            config(&cwd, text);
+            let implicit = args(&[]).resolve(&cwd).unwrap();
+            let explicit = args(&["--target", "default"]).resolve(&cwd).unwrap();
+            assert_eq!(explicit.url, implicit.url);
+            assert_eq!(explicit.directory, implicit.directory);
+            assert_eq!(explicit.options.site, implicit.options.site);
+            assert_eq!(explicit.options.target, "feature/initial");
+            assert_eq!(explicit.options.cdn_prefixes, implicit.options.cdn_prefixes);
+            let connection = connection_args(&["--target", "default"]).resolve(&cwd).unwrap();
+            assert_eq!(connection.url, implicit.url);
+            assert_eq!(connection.site, implicit.options.site);
+            assert_eq!(connection.target, implicit.options.target);
         }
     }
 
     #[test]
-    fn legacy_filename_is_never_read_or_used_as_fallback() {
+    fn unknown_environment_errors_even_with_all_cli_overrides() {
         let (_root, cwd) = project();
-        for legacy in [
-            "[deploy]\nsite = 'legacy'\nurl = 'https://legacy.example'\n",
-            "[tool.takeoff]\nsite = 'legacy'\n",
-            "not valid TOML = [",
-        ] {
-            std::fs::write(cwd.join("deploy.toml"), legacy).unwrap();
-            assert_eq!(
-                args(&[]).resolve(&cwd).unwrap().options.site,
-                "project-name"
-            );
-            assert_eq!(
-                ConnectionArgs::default().resolve(&cwd).unwrap().url,
-                DEFAULT_DASH_URL
-            );
-        }
-        for text in [
-            "[tool.other]\nsite = 'other'\n",
-            "[tool.takeoff]\ntarget = 'preview'\n",
-        ] {
-            std::fs::write(cwd.join("project.toml"), text).unwrap();
-            let resolved = args(&[]).resolve(&cwd).unwrap();
-            assert_eq!(resolved.options.site, "project-name");
-            assert_eq!(resolved.url, DEFAULT_DASH_URL);
-            assert_eq!(
-                ConnectionArgs::default().resolve(&cwd).unwrap().site,
-                "project-name"
-            );
-        }
+        config(&cwd, "[takeoff.default]\nbranch = 'live'\n");
+        let flags = [
+            "--target", "missing", "--url", "https://explicit.example",
+            "--site", "explicit", "--branch", "release",
+        ];
+        let error = args(&flags).resolve(&cwd).err().unwrap();
+        assert!(error.contains("unknown takeoff environment"));
+        assert!(error.contains("missing"));
+        assert_eq!(connection_args(&flags).resolve(&cwd).err().unwrap(), error);
     }
 
     #[test]
-    fn partial_configs_override_only_present_fields() {
-        let (_root, cwd) = project();
-        for text in [
-            "[tool.takeoff]\n",
-            "[tool.takeoff]\ntarget = 'preview'\n",
-            "[tool.takeoff]\ndirectory = 'generated'\n",
-            "[tool.takeoff]\nurl = 'https://dash.dev.example'\n",
-            "[tool.takeoff]\nsite = 'configured'\n",
-            "[tool.takeoff]\ncdn_prefixes = ['media/']\n",
-        ] {
-            std::fs::write(cwd.join("project.toml"), text).unwrap();
-            let configured = toml::from_str::<Project>(text).unwrap().tool.takeoff;
-            let resolved = args(&[]).resolve(&cwd).unwrap();
-            assert_eq!(
-                resolved.url,
-                configured.url.as_deref().unwrap_or(DEFAULT_DASH_URL)
-            );
-            assert_eq!(
-                resolved.options.site,
-                configured.site.as_deref().unwrap_or("project-name")
-            );
-            assert_eq!(
-                resolved.options.target,
-                configured.target.as_deref().unwrap_or("live")
-            );
-            assert_eq!(
-                resolved.directory,
-                cwd.join(configured.directory.unwrap_or_else(|| "./_site".into()))
-            );
-            assert_eq!(
-                resolved.options.cdn_prefixes,
-                configured
-                    .cdn_prefixes
-                    .unwrap_or_else(|| vec!["assets/".into()])
-            );
-            let connection = ConnectionArgs::default().resolve(&cwd).unwrap();
-            assert_eq!(connection.url, resolved.url);
-            assert_eq!(connection.site, resolved.options.site);
-            assert_eq!(connection.target, resolved.options.target);
-        }
-    }
-    #[test]
-    fn url_precedence_is_explicit_then_project_then_builtin() {
-        for (configured, explicit, expected) in [
-            (None, None, "https://r2ware.dev"),
-            (
-                Some("https://project.example"),
-                None,
-                "https://project.example",
-            ),
-            (
-                Some("https://project.example"),
-                Some("https://cli.example"),
-                "https://cli.example",
-            ),
-            (
-                None,
-                Some("http://127.0.0.1:8788/v0"),
-                "http://127.0.0.1:8788/v0",
-            ),
-            (Some(""), None, ""),
-            (Some("https://project.example"), Some(""), ""),
-        ] {
-            let dir = tempfile::tempdir().unwrap();
-            if let Some(url) = configured {
-                std::fs::write(
-                    dir.path().join("project.toml"),
-                    format!("[tool.takeoff]\nurl = {url:?}\n"),
-                )
-                .unwrap();
+    fn current_git_branch_is_resolved_each_time_and_preserved_verbatim() {
+        let (_root, cwd) = repository();
+        // Matching tags must not turn the branch into heads/feature/initial.
+        git(&cwd, &["tag", "feature/initial"]);
+        for branch in ["feature/initial", "release-candidate"] {
+            if branch == "release-candidate" {
+                git(&cwd, &["switch", "-c", branch]);
             }
-            let mut push = args(&[".", "--site", "example"]);
-            push.url = explicit.map(str::to_owned);
-            assert_eq!(push.resolve(dir.path()).unwrap().url, expected);
-            let connection = ConnectionArgs {
-                url: explicit.map(str::to_owned),
-                site: Some("example".into()),
-                target: None,
-            };
-            assert_eq!(connection.resolve(dir.path()).unwrap().url, expected);
+            assert_eq!(args(&[]).resolve(&cwd).unwrap().options.target, branch);
+            assert_eq!(ConnectionArgs::default().resolve(&cwd).unwrap().target, branch);
         }
     }
+
     #[test]
-    fn config_defaults_and_explicit_overrides() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join("project.toml"),
-            r#"
-name = "shared-project"
-version = 42
-
-[project]
-description = "metadata owned by another tool"
-
-[tool]
-other = ["arbitrary", { site = false }]
-
-[tool.formatter]
-url = 42
-unknown = { nested = true }
-
-[tool.takeoff]
-url = "https://configured.example"
-site = "configured"
-target = "preview"
-directory = "output"
-cdn_prefixes = ["assets/", "media/"]
-"#,
-        )
-        .unwrap();
-        let resolved = args(&[]).resolve(dir.path()).unwrap();
-        assert_eq!(resolved.directory, dir.path().join("output"));
-        assert_eq!(resolved.url, "https://configured.example");
-        assert_eq!(resolved.options.site, "configured");
-        assert_eq!(resolved.options.target, "preview");
-        assert_eq!(resolved.options.cdn_prefixes, ["assets/", "media/"]);
-        let overridden = args(&[
-            "other",
-            "--url",
-            "http://127.0.0.1/v0",
-            "--site",
-            "other",
-            "--target",
-            "live",
-            "--cdn-prefix",
-            "new/",
-            "--cdn-prefix",
-            "another/",
-        ])
-        .resolve(dir.path())
-        .unwrap();
-        assert_eq!(overridden.directory, dir.path().join("other"));
-        assert_eq!(overridden.url, "http://127.0.0.1/v0");
-        assert_eq!(overridden.options.site, "other");
-        assert_eq!(overridden.options.target, "live");
-        assert_eq!(overridden.options.cdn_prefixes, ["new/", "another/"]);
+    fn detached_head_and_non_repository_require_branch_but_allow_overrides() {
+        for detached in [false, true] {
+            let (_root, cwd) = if detached {
+                let result = repository();
+                git(&result.1, &["switch", "--detach"]);
+                result
+            } else {
+                project()
+            };
+            let error = args(&[]).resolve(&cwd).err().unwrap();
+            assert!(error.contains("--branch"));
+            assert_eq!(ConnectionArgs::default().resolve(&cwd).err().unwrap(), error);
+            assert_eq!(
+                args(&["--branch", "explicit"]).resolve(&cwd).unwrap().options.target,
+                "explicit"
+            );
+            assert_eq!(
+                connection_args(&["--branch", "explicit"]).resolve(&cwd).unwrap().target,
+                "explicit"
+            );
+            config(&cwd, "[takeoff.default]\nbranch = 'configured'\n");
+            assert_eq!(args(&[]).resolve(&cwd).unwrap().options.target, "configured");
+            assert_eq!(ConnectionArgs::default().resolve(&cwd).unwrap().target, "configured");
+            assert_eq!(
+                args(&["--branch", "override"]).resolve(&cwd).unwrap().options.target,
+                "override"
+            );
+            assert_eq!(
+                connection_args(&["--branch", "override"]).resolve(&cwd).unwrap().target,
+                "override"
+            );
+        }
     }
+
     #[test]
-    fn no_ancestor_discovery_uses_cwd_basename() {
-        let (_root, cwd) = project();
-        std::fs::write(
-            cwd.parent().unwrap().join("project.toml"),
-            "[tool.takeoff]\nsite = 'parent'\ntarget = 'preview'\ndirectory = 'parent-output'\ncdn_prefixes = []\n",
-        )
-        .unwrap();
-        let resolved = args(&[]).resolve(&cwd).unwrap();
-        assert_eq!(resolved.options.site, "project-name");
-        assert_eq!(resolved.options.target, "live");
-        assert_eq!(resolved.options.cdn_prefixes, ["assets/"]);
-        assert_eq!(resolved.directory, cwd.join("./_site"));
-        assert_eq!(
-            ConnectionArgs::default().resolve(&cwd).unwrap().site,
-            "project-name"
+    fn no_ancestor_config_discovery_but_git_uses_enclosing_repository() {
+        let (_root, repository) = repository();
+        config(
+            &repository,
+            "[takeoff.default]\nsite = 'parent'\nbranch = 'live'\ndirectory = 'parent-output'\ncdn_prefixes = []\n",
         );
+        let cwd = repository.join("nested-site");
+        std::fs::create_dir(&cwd).unwrap();
+        let resolved = args(&[]).resolve(&cwd).unwrap();
+        assert_eq!(resolved.options.site, "nested-site");
+        assert_eq!(resolved.options.target, "feature/initial");
+        assert_eq!(resolved.directory, cwd.join("./_site"));
+        assert_eq!(resolved.options.cdn_prefixes, ["assets/"]);
+        let connection = ConnectionArgs::default().resolve(&cwd).unwrap();
+        assert_eq!(connection.site, "nested-site");
+        assert_eq!(connection.target, "feature/initial");
     }
 
     #[test]
     fn source_path_does_not_choose_site_or_config() {
-        let (_root, cwd) = project();
+        let (_root, cwd) = repository();
         let output = cwd.join("different-site");
         std::fs::create_dir(&output).unwrap();
-        std::fs::write(
-            output.join("project.toml"),
-            "[tool.takeoff]\nsite = 'output'\n",
-        )
-        .unwrap();
+        config(&output, "[takeoff.default]\nsite = 'output'\nbranch = 'live'\n");
         for values in [
             vec!["different-site"],
             vec!["--directory", "different-site"],
@@ -456,57 +549,41 @@ cdn_prefixes = ["assets/", "media/"]
             let resolved = args(&values).resolve(&cwd).unwrap();
             assert_eq!(resolved.directory, output);
             assert_eq!(resolved.options.site, "project-name");
+            assert_eq!(resolved.options.target, "feature/initial");
         }
     }
 
     #[test]
-    fn directory_flag_and_positional_override_config() {
+    fn directory_flag_and_positional_override_selected_environment() {
         let (_root, cwd) = project();
-        std::fs::write(
-            cwd.join("project.toml"),
-            "[tool.takeoff]\ndirectory = 'configured'\n",
-        )
-        .unwrap();
-        for values in [vec!["explicit"], vec!["--directory", "explicit"]] {
-            assert_eq!(
-                args(&values).resolve(&cwd).unwrap().directory,
-                cwd.join("explicit")
-            );
+        config(&cwd, "[takeoff.dev]\nbranch = 'preview'\ndirectory = 'configured'\n");
+        for values in [
+            vec!["--target", "dev", "explicit"],
+            vec!["--target", "dev", "--directory", "explicit"],
+        ] {
+            assert_eq!(args(&values).resolve(&cwd).unwrap().directory, cwd.join("explicit"));
         }
+        assert!(Cli::try_parse_from(["push", "one", "--directory", "two"]).is_err());
     }
 
     #[test]
-    fn cdn_empty_config_and_no_cdn_disable_defaults() {
+    fn cdn_empty_config_and_cli_overrides_replace_prefix_list() {
         let (_root, cwd) = project();
-        assert!(args(&["--no-cdn"])
-            .resolve(&cwd)
-            .unwrap()
-            .options
-            .cdn_prefixes
-            .is_empty());
         for prefixes in ["[]", "['configured/']"] {
-            std::fs::write(
-                cwd.join("project.toml"),
-                format!("[tool.takeoff]\ncdn_prefixes = {prefixes}\n"),
-            )
-            .unwrap();
+            config(
+                &cwd,
+                &format!("[takeoff.default]\nbranch = 'live'\ncdn_prefixes = {prefixes}\n"),
+            );
             let configured = args(&[]).resolve(&cwd).unwrap();
             assert_eq!(configured.options.cdn_prefixes.is_empty(), prefixes == "[]");
-            assert!(args(&["--no-cdn"])
-                .resolve(&cwd)
-                .unwrap()
-                .options
-                .cdn_prefixes
-                .is_empty());
+            assert!(args(&["--no-cdn"]).resolve(&cwd).unwrap().options.cdn_prefixes.is_empty());
             assert_eq!(
                 args(&["--cdn-prefix", "one/", "--cdn-prefix", "two/"])
-                    .resolve(&cwd)
-                    .unwrap()
-                    .options
-                    .cdn_prefixes,
+                    .resolve(&cwd).unwrap().options.cdn_prefixes,
                 ["one/", "two/"]
             );
         }
+        assert!(Cli::try_parse_from(["push", "--no-cdn", "--cdn-prefix", "one/"]).is_err());
     }
 
     #[test]
@@ -515,14 +592,11 @@ cdn_prefixes = ["assets/", "media/"]
         for basename in ["Uppercase", "has space", "-leading", "trailing."] {
             let cwd = root.path().join(basename);
             std::fs::create_dir(&cwd).unwrap();
+            config(&cwd, "[takeoff.default]\nbranch = 'live'\n");
             assert!(args(&[]).resolve(&cwd).err().unwrap().contains("--site"));
             assert!(ConnectionArgs::default().resolve(&cwd).is_err());
             assert_eq!(
-                args(&["--site", "valid-site"])
-                    .resolve(&cwd)
-                    .unwrap()
-                    .options
-                    .site,
+                args(&["--site", "valid-site"]).resolve(&cwd).unwrap().options.site,
                 "valid-site"
             );
         }
@@ -534,18 +608,13 @@ cdn_prefixes = ["assets/", "media/"]
         use std::os::unix::ffi::OsStringExt;
 
         let root = tempfile::tempdir().unwrap();
-        let cwd = root
-            .path()
-            .join(std::ffi::OsString::from_vec(vec![b'a', 0xff]));
+        let cwd = root.path().join(std::ffi::OsString::from_vec(vec![b'a', 0xff]));
         std::fs::create_dir(&cwd).unwrap();
+        config(&cwd, "[takeoff.default]\nbranch = 'live'\n");
         assert!(args(&[]).resolve(&cwd).is_err());
         assert!(ConnectionArgs::default().resolve(&cwd).is_err());
         assert_eq!(
-            args(&["--site", "explicit"])
-                .resolve(&cwd)
-                .unwrap()
-                .options
-                .site,
+            args(&["--site", "explicit"]).resolve(&cwd).unwrap().options.site,
             "explicit"
         );
     }
@@ -553,32 +622,21 @@ cdn_prefixes = ["assets/", "media/"]
     #[test]
     fn explicit_empty_values_do_not_fall_back() {
         let (_root, cwd) = project();
-        for text in [
-            "[tool.takeoff]\nsite = ''\n",
-            "[tool.takeoff]\ndirectory = ''\n",
-        ] {
-            std::fs::write(cwd.join("project.toml"), text).unwrap();
+        for field in ["site", "directory"] {
+            config(&cwd, &format!("[takeoff.default]\nbranch = 'live'\n{field} = ''\n"));
             assert!(args(&[]).resolve(&cwd).is_err());
-            assert!(args(&["--site", "valid", "--directory", "output"])
-                .resolve(&cwd)
-                .is_ok());
+            assert!(args(&["--site", "valid", "--directory", "output"]).resolve(&cwd).is_ok());
         }
-        std::fs::write(
-            cwd.join("project.toml"),
-            "[tool.takeoff]\nsite = 'configured'\n",
-        )
-        .unwrap();
-        let connection = ConnectionArgs {
-            site: Some(String::new()),
-            ..ConnectionArgs::default()
-        };
-        assert!(connection.resolve(&cwd).is_err());
+        config(&cwd, "[takeoff.default]\nbranch = 'live'\nsite = 'configured'\n");
+        assert!(connection_args(&["--site", ""]).resolve(&cwd).is_err());
         assert!(args(&["--site", ""]).resolve(&cwd).is_err());
         for values in [vec!["--directory", ""], vec![""]] {
             let result = Cli::try_parse_from(std::iter::once("push").chain(values))
                 .map(|cli| cli.args.resolve(&cwd));
             assert!(!matches!(result, Ok(Ok(_))));
         }
+        assert_eq!(args(&["--url", ""]).resolve(&cwd).unwrap().url, "");
+        assert_eq!(connection_args(&["--url", ""]).resolve(&cwd).unwrap().url, "");
     }
 
     #[test]
@@ -586,80 +644,87 @@ cdn_prefixes = ["assets/", "media/"]
         use std::error::Error;
 
         let (_root, cwd) = project();
+        config(&cwd, "[takeoff.default]\nbranch = 'live'\n");
         let resolved = args(&[]).resolve(&cwd).unwrap();
         let error =
             deploy_client::dry_run_directory(&resolved.directory, &resolved.url, &resolved.options)
                 .unwrap_err();
         assert_eq!(
-            error
-                .source()
-                .unwrap()
-                .downcast_ref::<std::io::Error>()
-                .unwrap()
-                .kind(),
+            error.source().unwrap().downcast_ref::<std::io::Error>().unwrap().kind(),
             std::io::ErrorKind::NotFound
         );
     }
+
     #[test]
-    fn inspection_uses_connection_config_without_source_directory() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("project.toml"),
-            "[tool.takeoff]\nurl = 'https://configured.example'\nsite = 'configured'\ntarget = 'preview'\n").unwrap();
-        let configured = ConnectionArgs::default().resolve(dir.path()).unwrap();
-        assert_eq!(configured.site, "configured");
-        assert_eq!(configured.target, "preview");
-        let explicit = ConnectionArgs {
-            url: Some("https://explicit.example".into()),
-            site: Some("explicit".into()),
-            target: Some("live".into()),
-        }
-        .resolve(dir.path())
-        .unwrap();
-        assert_eq!(explicit.url, "https://explicit.example");
-        assert_eq!(explicit.site, "explicit");
-        assert_eq!(explicit.target, "live");
-    }
-    #[test]
-    fn invalid_config_never_echoes_values() {
-        let dir = tempfile::tempdir().unwrap();
+    fn obsolete_namespace_is_rejected_instead_of_ignored_or_merged() {
+        let (_root, cwd) = project();
         for text in [
-            "[tool.takeoff",
-            "tool = 'secret-value'",
-            "tool = []",
-            "[tool]\ntakeoff = []",
-            "[tool]\ntakeoff = [[], [], [], [], []]",
-            "[tool]\ntakeoff = 'secret-value'",
-            "[[tool]]\ntakeoff = { site = 'secret-value' }",
-            "[[tool.takeoff]]\nsite = 'secret-value'",
-            "[tool.takeoff]\nurl = ['secret-value']",
-            "[tool.takeoff]\nsite = 42",
-            "[tool.takeoff]\ntarget = { secret = 'secret-value' }",
-            "[tool.takeoff]\ndirectory = false",
-            "[tool.takeoff]\nDASH_API_TOKEN = 'secret-value'",
-            "[tool.takeoff]\ntoken = 'secret-value'",
-            "[tool.takeoff]\ncdn_prefixes = 'secret-value'",
-            "[tool.takeoff]\ncdn_prefixes = ['assets/', 42]",
-            "[tool.takeoff]\nsite = 'secret-value'\nsite = 'duplicate'",
+            "[tool.takeoff]\n",
+            "[tool.takeoff]\nbranch = 'secret-value'\n",
+            "[tool]\ntakeoff = []\n",
+            "[tool.takeoff]\ntarget = 'old'\n[takeoff.default]\nbranch = 'live'\n",
         ] {
-            std::fs::write(dir.path().join("project.toml"), text).unwrap();
+            config(&cwd, text);
+            let error = args(&["--branch", "explicit"]).resolve(&cwd).err().unwrap();
+            assert!(error.contains("obsolete [tool.takeoff]"));
+            assert!(error.contains("[takeoff.default]"));
+            assert!(!error.contains("secret-value"));
+            assert_eq!(ConnectionArgs::default().resolve(&cwd).err().unwrap(), error);
+        }
+    }
+
+    #[test]
+    fn legacy_filename_is_never_read_or_used_as_fallback() {
+        let (_root, cwd) = repository();
+        for legacy in [
+            "[deploy]\nsite = 'legacy'\nurl = 'https://legacy.example'\n",
+            "[tool.takeoff]\nsite = 'legacy'\n",
+            "not valid TOML = [",
+        ] {
+            std::fs::write(cwd.join("deploy.toml"), legacy).unwrap();
+            let resolved = args(&[]).resolve(&cwd).unwrap();
+            assert_eq!(resolved.options.site, "project-name");
+            assert_eq!(resolved.options.target, "feature/initial");
+            assert_eq!(ConnectionArgs::default().resolve(&cwd).unwrap().site, "project-name");
+        }
+    }
+
+    #[test]
+    fn invalid_config_never_echoes_values_or_accepts_obsolete_target_field() {
+        let (_root, cwd) = project();
+        for text in [
+            "[takeoff.default",
+            "takeoff = 'secret-value'",
+            "takeoff = []",
+            "[takeoff]\ndefault = []",
+            "[takeoff]\ndefault = [[], [], [], [], []]",
+            "[takeoff]\ndefault = 'secret-value'",
+            "[[takeoff]]\ndefault = { site = 'secret-value' }",
+            "[[takeoff.default]]\nsite = 'secret-value'",
+            "[takeoff.default]\nurl = ['secret-value']",
+            "[takeoff.default]\nsite = 42",
+            "[takeoff.default]\nbranch = { secret = 'secret-value' }",
+            "[takeoff.default]\ntarget = 'secret-value'",
+            "[takeoff.default]\ndirectory = false",
+            "[takeoff.default]\nDASH_API_TOKEN = 'secret-value'",
+            "[takeoff.default]\ntoken = 'secret-value'",
+            "[takeoff.default]\ncdn_prefixes = 'secret-value'",
+            "[takeoff.default]\ncdn_prefixes = ['assets/', 42]",
+            "[takeoff.default]\nsite = 'secret-value'\nsite = 'duplicate'",
+            "[takeoff]\nurl = 'secret-value'",
+        ] {
+            config(&cwd, text);
             let error = args(&[
-                ".",
-                "--url",
-                "https://explicit.example",
-                "--site",
-                "explicit",
+                "--url", "https://explicit.example", "--site", "explicit", "--branch", "explicit",
             ])
-            .resolve(dir.path())
+            .resolve(&cwd)
             .err()
             .unwrap();
             assert_eq!(
                 error,
-                "invalid project.toml: expected supported [tool.takeoff] fields"
+                "invalid project.toml: expected supported fields in [takeoff.<environment>] tables"
             );
-            assert_eq!(
-                ConnectionArgs::default().resolve(dir.path()).err().unwrap(),
-                error
-            );
+            assert_eq!(ConnectionArgs::default().resolve(&cwd).err().unwrap(), error);
         }
     }
 }

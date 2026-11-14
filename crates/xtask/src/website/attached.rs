@@ -783,7 +783,7 @@ impl AttachedRun {
             },
             "--site".into(),
             text(&self.descriptor, "site")?.to_owned(),
-            "--target".into(),
+            "--branch".into(),
             "live".into(),
         ]);
         let cwd = self.args.run_dir.clone();

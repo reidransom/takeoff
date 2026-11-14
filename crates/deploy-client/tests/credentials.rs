@@ -215,6 +215,8 @@ impl Fixture {
                 "site",
                 "--url",
                 &self.origin,
+                "--branch",
+                "live",
                 "--concurrency",
                 "1",
             ]);

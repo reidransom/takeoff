@@ -9,6 +9,9 @@ outcome. Transfer completion alone is not success; takeoffd does not publish.
 private transfer service at `target/debug/takeoffd`. Use the Cargo package
 names `deploy-client` and `deploy-server` for package-specific builds and tests.
 
+Run `just build` to build only the optimized client at `target/release/takeoff`
+with the checked-in dependency lockfile. Requires Just and Rust/Cargo.
+
 ## Independent Docker images
 
 Build the images from this checkout with Docker, BuildKit/buildx, and a working
@@ -63,13 +66,14 @@ export DASH_API_TOKEN='your-api-token'
 docker run --rm --user "$(id -u):$(id -g)" \
   --mount "type=bind,src=$PWD,dst=/work,readonly" \
   --env DASH_API_TOKEN \
-  takeoff:local --site existing-site --dry-run
+  takeoff:local --site existing-site --branch live --dry-run
 ```
 
 Remove `--dry-run` to publish. The mount includes `project.toml` and `./_site`,
 but neither enters the image build. Pass `--site` unless you've set it in
 configuration. Otherwise Takeoff uses the container directory name, `work`,
-instead of your host project name.
+instead of your host project name. Set `--branch` or configure `branch` when
+the mounted directory has no usable Git branch.
 
 Docker resolves bind paths on the daemon host, which may differ from the CLI
 host. For a remote daemon, put the files there or use a populated Docker
@@ -85,7 +89,7 @@ docker run --rm --user "$(id -u):$(id -g)" \
   --mount "type=bind,src=$PWD,dst=/work,readonly" \
   --mount "type=bind,src=$PWD/ca-bundle.pem,dst=/certs/ca-bundle.pem,readonly" \
   --env SSL_CERT_FILE=/certs/ca-bundle.pem --env DASH_API_TOKEN \
-  takeoff:local --url https://dash.example.test --site existing-site --dry-run
+  takeoff:local --url https://dash.example.test --site existing-site --branch live --dry-run
 ```
 
 Keep any public roots needed for CDN or provider HTTPS requests in that bundle.
@@ -422,9 +426,10 @@ takeoff --url "$TAKEOFF_ORIGIN" --dry-run
 takeoff --url "$TAKEOFF_ORIGIN"
 ```
 
-Defaults are `./_site`, the current directory's exact basename as the website,
-target `live`, CDN prefix `assets/`, and four transfer workers. The website and
-target must already exist. There is no ancestor or Git-directory discovery.
+Defaults are environment `default`, `./_site`, the current directory's exact
+basename as the website, the current Git branch, CDN prefix `assets/`, and four
+transfer workers. The website and publication target must already exist in Dash.
+Site/config lookup does not search ancestor directories.
 Use `--site` for an invalid directory-name slug, `--no-cdn` for site-local
 assets, or repeated literal `--cdn-prefix` options to replace the prefix list.
 `_emails/` always stays private, even when a CDN prefix would otherwise match.
@@ -444,8 +449,8 @@ or invalid override fails rather than falling back. Every daemon request needs
 the current token, including status and bytes. No URL suffix bypasses auth.
 `/v0` and direct-Flask upload protocols are unsupported.
 
-Endpoint precedence remains `--url`, `[tool.takeoff].url`, credential
-`api_endpoint` (normalized to its origin), then `https://r2ware.dev`.
+Endpoint precedence is `--url`, the selected `[takeoff.<environment>].url`,
+credential `api_endpoint` (normalized to its origin), then `https://r2ware.dev`.
 Push and dry-run require the **takeoffd origin**, without a path. The default
 public origin must route `/v1` to the daemon; use `--url` for a separate
 listener. Direct Dash inspection, retained releases and rollback instead use
@@ -463,25 +468,39 @@ Malformed/unreadable configuration errors do not print private values.
 
 ### Project configuration and dry-run
 
-Only `./project.toml` is read:
+Only `./project.toml` is read. All fields in each environment are optional:
 
 ```toml
-[tool.takeoff]
+[takeoff.default]
 site = "existing-site"
 directory = "./dist"
-target = "live"
+branch = "live"
 cdn_prefixes = ["assets/rev/", "media/"]
+
+[takeoff.dev]
+url = "https://dev.example.test"
+site = "development-site"
+branch = "preview"
 ```
 
-CLI overrides project settings, then defaults. Relative source paths resolve
-against the working directory; positional `DIRECTORY` and `--directory`
-conflict. Unknown Takeoff settings or malformed tables fail before network
-work. Other top-level keys and `[tool.*]` sections are allowed. Missing config
-uses defaults. API tokens belong only in credentials/environment, never project
-configuration or output. `cdn_prefixes = []` disables CDN routing.
+`--target` selects an environment, defaulting to `default`. Environments do not
+inherit from `default` or each other: omitted fields use builtins. Missing
+`default` uses builtins, including with `--target default`; other unknown
+explicit environments fail.
+CLI options override the selected environment. `--branch` selects the existing
+Dash publication target; otherwise the configured `branch`, then the current
+Git symbolic branch is used verbatim, including slashes. Outside a repository
+or in detached HEAD, supply `--branch` or configure `branch`.
+
+Relative source paths resolve against the working directory; positional
+`DIRECTORY` and `--directory` conflict. Unknown Takeoff settings, malformed
+tables, and obsolete `[tool.takeoff]` fail before network work. Other top-level
+keys and unrelated `[tool.*]` sections are allowed. API tokens belong only in
+credentials/environment, never project configuration or output.
+`cdn_prefixes = []` disables CDN routing.
 
 ```sh
-takeoff push ./dist --url "$TAKEOFF_ORIGIN" --target preview --dry-run
+takeoff push ./dist --url "$TAKEOFF_ORIGIN" --branch preview --dry-run
 ```
 
 Dry-run scans/hashes the same public/private/asset sources, then calls the
@@ -788,7 +807,7 @@ database, purge provider content or delete uncertain builds to force a cold run.
 ./target/debug/takeoff push DIRECTORY \
   --url https://r2ware.dev \
   --site my-site \
-  --target live \
+  --branch live \
   --cdn-prefix 'assets/' \
   --cdn-prefix 'media/' \
   --concurrency 4
@@ -796,10 +815,11 @@ database, purge provider content or delete uncertain builds to force a cold run.
 
 | Argument or option | Meaning |
 | --- | --- |
-| `DIRECTORY` / `--directory` | Source directory, default `./_site`. Overrides `tool.takeoff.directory`. Supply one form, not both. |
+| `DIRECTORY` / `--directory` | Source directory, default `./_site`. Overrides the selected environment's `directory`. Supply one form, not both. |
 | `--url` | Service origin: takeoffd for push/dry-run and upload-ID commands; Dash for publication-ID commands, releases and rollback. Overrides project/credential origin, then defaults to `https://r2ware.dev`. No `/v0` bypass. |
-| `--site` | Site identifier, defaulting to the working directory name as-is. Use 1 to 64 lowercase ASCII letters, digits, or hyphens, starting with a letter or digit. If the directory name is invalid, set `--site` or `tool.takeoff.site`. The website must exist in Dash. |
-| `--target` | Target identifier, default `live`. Dash checks the target's existence, name, and authorization. Local target names follow the same general slug rules as sites. |
+| `--site` | Site identifier, defaulting to the working directory name as-is. Use 1 to 64 lowercase ASCII letters, digits, or hyphens, starting with a letter or digit. If invalid, set `--site` or the selected environment's `site`. The website must exist in Dash. |
+| `--target` | Configuration environment, default `default`. Missing `default` uses builtins even when explicitly selected; other unknown environments fail. Environments never inherit settings from each other. |
+| `--branch` | Existing Dash publication target. Overrides configured `branch`, then the current Git symbolic branch (verbatim, without slash normalization). Required outside Git or in detached HEAD unless configured. Dash requires an existing authorized target of 1–64 lowercase ASCII letters, digits, or hyphens, starting alphanumeric. Git names such as `feature/foo` need an explicit supported `--branch` override. |
 | `--cdn-prefix` | Literal source-relative prefix, not a glob. Repeat it to form a new list, replacing configured or default prefixes. The default is `["assets/"]`. Matching files go to the CDN. |
 | `--no-cdn` | Use an empty prefix list so all files stay site-local. Cannot be combined with `--cdn-prefix`. |
 | `--concurrency` | Positive integer, default `4`. Bounds file/part transfer workers; provider operations remain daemon-owned. |
