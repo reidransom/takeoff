@@ -43,8 +43,14 @@ fn selection(client: &Client, endpoint: &Endpoint<'_>, target: &str) -> Result<V
             .query(&[("target", target)]),
     )
 }
-pub fn releases(url: &str, site: &str, target: &str) -> Result<Value, PushError> {
-    let token = crate::credentials::token().map_err(|e| PushError::new("credentials", e))?;
+pub fn releases(
+    url: &str,
+    site: &str,
+    target: &str,
+    api_key_env: Option<&str>,
+) -> Result<Value, PushError> {
+    let token =
+        crate::credentials::token(api_key_env).map_err(|e| PushError::new("credentials", e))?;
     selection(
         &endpoint::client()?,
         &Endpoint::dash(url, site, &token)?,
@@ -113,9 +119,11 @@ pub fn status(
     target: &str,
     id: &str,
     rollback: bool,
+    api_key_env: Option<&str>,
 ) -> Result<OperationResult, PushError> {
     identifier(id)?;
-    let token = crate::credentials::token().map_err(|e| PushError::new("credentials", e))?;
+    let token =
+        crate::credentials::token(api_key_env).map_err(|e| PushError::new("credentials", e))?;
     let endpoint = Endpoint::dash(url, site, &token)?;
     let client = endpoint::client()?;
     let outcome = if rollback {
@@ -144,11 +152,13 @@ pub fn recover(
     id: &str,
     deploy_id: &str,
     manifest_id: &str,
+    api_key_env: Option<&str>,
 ) -> Result<OperationResult, PushError> {
     identifier(id)?;
     identifier(deploy_id)?;
     validate_digest(manifest_id).map_err(|e| PushError::new("Dash", e))?;
-    let token = crate::credentials::token().map_err(|e| PushError::new("credentials", e))?;
+    let token =
+        crate::credentials::token(api_key_env).map_err(|e| PushError::new("credentials", e))?;
     let endpoint = Endpoint::dash(url, site, &token)?;
     let client = endpoint::client()?;
     // Inspect first so a wrong supplied build/digest can never trigger recovery.
@@ -189,6 +199,7 @@ pub fn rollback(
     url: &str,
     site: &str,
     request: &RollbackRequest<'_>,
+    api_key_env: Option<&str>,
 ) -> Result<OperationResult, PushError> {
     identifier(request.operation_id)?;
     validate_site(request.target).map_err(|e| PushError::new("Dash", e))?;
@@ -198,7 +209,8 @@ pub fn rollback(
     {
         return Err(PushError::new("Dash", "invalid release/generation"));
     }
-    let token = crate::credentials::token().map_err(|e| PushError::new("credentials", e))?;
+    let token =
+        crate::credentials::token(api_key_env).map_err(|e| PushError::new("credentials", e))?;
     let endpoint = Endpoint::dash(url, site, &token)?;
     let client = endpoint::client()?;
     eprintln!("operation_id: {}; inspect: takeoff status --operation {} {}; retry: takeoff rollback {} --release {} --expected-generation {} --operation-id {}", request.operation_id, request.operation_id, endpoint.options, endpoint.options, request.release_id, request.expected_generation, request.operation_id);
@@ -259,9 +271,16 @@ fn bound_upload(
     Ok(view)
 }
 /// Read through the daemon; its embedded outcome is still authoritative Dash data.
-pub fn upload_status(url: &str, site: &str, target: &str, id: &str) -> Result<Value, PushError> {
+pub fn upload_status(
+    url: &str,
+    site: &str,
+    target: &str,
+    id: &str,
+    api_key_env: Option<&str>,
+) -> Result<Value, PushError> {
     identifier(id)?;
-    let token = crate::credentials::token().map_err(|e| PushError::new("credentials", e))?;
+    let token =
+        crate::credentials::token(api_key_env).map_err(|e| PushError::new("credentials", e))?;
     let endpoint = Endpoint::daemon(url, site, &token)?;
     let client = endpoint::client()?;
     let view = bound_upload(&client, &endpoint, target, id)?;
@@ -275,9 +294,11 @@ pub fn recover_upload(
     site: &str,
     target: &str,
     id: &str,
+    api_key_env: Option<&str>,
 ) -> Result<Publication, PushError> {
     identifier(id)?;
-    let token = crate::credentials::token().map_err(|e| PushError::new("credentials", e))?;
+    let token =
+        crate::credentials::token(api_key_env).map_err(|e| PushError::new("credentials", e))?;
     let endpoint = Endpoint::daemon(url, site, &token)?;
     let client = endpoint::client()?;
     let view = bound_upload(&client, &endpoint, target, id)?;

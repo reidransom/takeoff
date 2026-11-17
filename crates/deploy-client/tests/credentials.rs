@@ -84,11 +84,12 @@ impl Fixture {
                 }
                 let mut bytes = vec![0; length];
                 reader.read_exact(&mut bytes).unwrap();
-                assert!(headers.contains(if fault == "environment" {
-                    "authorization: bearer environment-token\r\n"
-                } else {
-                    "authorization: bearer file-token\r\n"
-                }));
+                let expected_token = match fault {
+                    "environment" => "environment-token",
+                    "alternate" => "alternate-token",
+                    _ => "file-token",
+                };
+                assert!(headers.contains(&format!("authorization: bearer {expected_token}\r\n")));
                 assert!(!headers.contains("x-takeoff-service"));
                 assert!(!bytes.windows(10).any(|s| s == b"file-token"));
                 let payload = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
@@ -204,22 +205,22 @@ impl Fixture {
         }
     }
     fn command(&self) -> Command {
+        self.command_for(None)
+    }
+    fn command_for(&self, operation: Option<&str>) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_takeoff"));
         command
             .current_dir(self.home.path())
             .env_clear()
             .env("HOME", self.home.path())
-            .env("PATH", std::env::var_os("PATH").unwrap())
-            .args([
-                "--site",
-                "site",
-                "--url",
-                &self.origin,
-                "--branch",
-                "live",
-                "--concurrency",
-                "1",
-            ]);
+            .env("PATH", std::env::var_os("PATH").unwrap());
+        if let Some(operation) = operation {
+            command.arg(operation);
+        }
+        command.args(["--site", "site", "--url", &self.origin, "--branch", "live"]);
+        if operation != Some("releases") {
+            command.args(["--concurrency", "1"]);
+        }
         command
     }
 }
@@ -347,5 +348,122 @@ fn missing_credentials_and_v0_are_rejected_before_network() {
         let output = command.output().unwrap();
         assert!(!output.status.success());
         assert!(fixture.calls.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn project_environment_selects_auth_for_push_dry_run_and_releases() {
+    for operation in ["push", "dry-run", "releases"] {
+        for (target, configured, default_token) in [
+            ("default", "dev", true),
+            ("dev", "dev", true),
+            ("default", "default", true),
+            ("dev", "default", true),
+            ("default", "dev", false),
+            ("dev", "default", false),
+        ] {
+            let fixture = Fixture::new(if target == configured {
+                "alternate"
+            } else if default_token {
+                "environment"
+            } else {
+                "success"
+            });
+            std::fs::write(
+                fixture.home.path().join("project.toml"),
+                format!(
+                    "[takeoff.{}]\n[takeoff.{configured}]\napi_key_env = \"TAKEOFF_DEV_TOKEN\"\n",
+                    if configured == "dev" {
+                        "default"
+                    } else {
+                        "dev"
+                    }
+                ),
+            )
+            .unwrap();
+            let mut command = fixture.command_for(if operation == "dry-run" {
+                Some("push")
+            } else {
+                Some(operation)
+            });
+            command
+                .args(["--target", target])
+                .env("TAKEOFF_DEV_TOKEN", "alternate-token");
+            if default_token {
+                command.env("DASH_API_TOKEN", "environment-token");
+            }
+            if operation == "dry-run" {
+                command.arg("--dry-run");
+            }
+            let output = command.output().unwrap();
+            assert!(
+                output.status.success(),
+                "{operation}/{target}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let calls = fixture.calls.lock().unwrap();
+            assert!(!calls.is_empty());
+            if operation == "releases" {
+                assert_eq!(calls.len(), 1);
+                assert!(calls[0].0.ends_with("/sync/releases?target=live"));
+            } else if operation == "dry-run" {
+                assert_eq!(calls.len(), 1);
+                assert_eq!(calls[0].0, "POST /v1/websites/site/plan");
+            } else {
+                assert!(calls.iter().any(|(route, _)| route.ends_with("/finalize")));
+            }
+            for token in ["file-token", "environment-token", "alternate-token"] {
+                assert!(!String::from_utf8_lossy(&output.stdout).contains(token));
+                assert!(!String::from_utf8_lossy(&output.stderr).contains(token));
+            }
+        }
+    }
+}
+
+#[test]
+fn configured_token_is_required_without_default_or_file_fallback() {
+    for operation in ["push", "dry-run", "releases"] {
+        for target in ["default", "dev"] {
+            for variable in ["TAKEOFF_DEV_TOKEN", "DASH_API_TOKEN"] {
+                for value in [None, Some(""), Some("invalid\ntoken")] {
+                    let fixture = Fixture::new("success");
+                    std::fs::write(
+                        fixture.home.path().join("project.toml"),
+                        format!(
+                            "[takeoff.default]\napi_key_env = \"{variable}\"\n\
+                             [takeoff.dev]\napi_key_env = \"{variable}\"\n"
+                        ),
+                    )
+                    .unwrap();
+                    let mut command = fixture.command_for(if operation == "dry-run" {
+                        Some("push")
+                    } else {
+                        Some(operation)
+                    });
+                    command.args(["--target", target]);
+                    if variable != "DASH_API_TOKEN" {
+                        command.env("DASH_API_TOKEN", "environment-token");
+                    }
+                    if let Some(value) = value {
+                        command.env(variable, value);
+                    }
+                    if operation == "dry-run" {
+                        command.arg("--dry-run");
+                    }
+                    let output = command.output().unwrap();
+                    assert!(
+                        !output.status.success(),
+                        "{operation}/{target}/{variable}/{value:?}"
+                    );
+                    assert!(fixture.calls.lock().unwrap().is_empty());
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    assert!(stderr.contains(variable));
+                    for token in ["file-token", "environment-token", "invalid\ntoken"] {
+                        assert!(!stderr.contains(token));
+                        assert!(!String::from_utf8_lossy(&output.stdout).contains(token));
+                    }
+                }
+            }
+        }
     }
 }

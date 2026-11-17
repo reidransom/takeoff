@@ -6,7 +6,7 @@ use deploy_client::{dry_run_directory, operations, push_directory};
 #[command(
     name = "takeoff",
     about = "Deploy a site using a named environment and the current Git branch",
-    after_help = "Settings: CLI flags override [takeoff.<target>] in ./project.toml; --target defaults to default. --branch defaults to the configured branch, then the current Git branch. Dash credentials: ~/.config/dash/credentials.toml (DASH_API_TOKEN overrides api_key). With no subcommand, deploy using push."
+    after_help = "Settings: CLI flags override [takeoff.<target>] in ./project.toml; --target defaults to default. --branch defaults to the configured branch, then the current Git branch. Authentication: configured api_key_env selects a required token variable; otherwise DASH_API_TOKEN overrides api_key in ~/.config/dash/credentials.toml. With no subcommand, deploy using push."
 )]
 struct Cli {
     #[command(flatten)]
@@ -138,7 +138,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         Command::Releases(args) => {
             let c = args.resolve(&cwd)?;
-            print_json(&operations::releases(&c.url, &c.site, &c.target)?)?;
+            print_json(&operations::releases(
+                &c.url,
+                &c.site,
+                &c.target,
+                c.api_key_env.as_deref(),
+            )?)?;
         }
         Command::Status(args) => {
             let c = args.connection.resolve(&cwd)?;
@@ -148,6 +153,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     &c.site,
                     &c.target,
                     &upload.to_string(),
+                    c.api_key_env.as_deref(),
                 )?)?;
             } else {
                 let rollback = args.identifier.operation.is_some();
@@ -162,6 +168,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     &c.target,
                     &id.to_string(),
                     rollback,
+                    c.api_key_env.as_deref(),
                 )?)?;
             }
         }
@@ -175,6 +182,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     &publication.to_string(),
                     &args.deploy.expect("required deploy").to_string(),
                     args.manifest.as_deref().expect("required manifest"),
+                    c.api_key_env.as_deref(),
                 )?)?;
             } else {
                 print_json(&operations::recover_upload(
@@ -182,6 +190,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     &c.site,
                     &c.target,
                     &args.upload.expect("required upload").to_string(),
+                    c.api_key_env.as_deref(),
                 )?)?;
             }
         }
@@ -200,6 +209,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     release_id: args.release,
                     expected_generation: args.expected_generation,
                 },
+                c.api_key_env.as_deref(),
             )?)?;
         }
     }

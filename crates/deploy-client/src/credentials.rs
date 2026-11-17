@@ -75,14 +75,34 @@ pub fn default_url() -> Result<String, &'static str> {
     Ok(root.strip_suffix("/api/v2").unwrap_or(root).to_owned())
 }
 
-pub(crate) fn token() -> Result<String, &'static str> {
-    let token = match std::env::var("DASH_API_TOKEN") {
-        Ok(token) => Some(token),
-        Err(std::env::VarError::NotPresent) => load()?.api_key,
-        Err(_) => return Err("DASH_API_TOKEN must be valid Unicode"),
+pub(crate) fn token(api_key_env: Option<&str>) -> Result<String, String> {
+    let token = if let Some(name) = api_key_env {
+        let mut bytes = name.bytes();
+        if !bytes
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+            || !bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return Err("invalid api_key_env: expected an environment variable name".into());
+        }
+        Some(std::env::var(name).map_err(|_| {
+            format!("Dash API key required: environment variable {name} must be set to a valid Unicode token")
+        })?)
+    } else {
+        match std::env::var("DASH_API_TOKEN") {
+            Ok(token) => Some(token),
+            Err(std::env::VarError::NotPresent) => load().map_err(str::to_owned)?.api_key,
+            Err(_) => return Err("DASH_API_TOKEN must be valid Unicode".into()),
+        }
     };
-    token.filter(|t| !t.is_empty() && t.len() <= 8192 && t.bytes().all(|b| b.is_ascii_graphic()))
-        .ok_or("Dash API key required: set api_key in ~/.config/dash/credentials.toml or DASH_API_TOKEN")
+    token
+        .filter(|t| !t.is_empty() && t.len() <= 8192 && t.bytes().all(|b| b.is_ascii_graphic()))
+        .ok_or_else(|| match api_key_env {
+            Some(name) => format!(
+                "Dash API key required: environment variable {name} must contain a nonempty ASCII token of at most 8192 bytes"
+            ),
+            None => "Dash API key required: set api_key in ~/.config/dash/credentials.toml or DASH_API_TOKEN".into(),
+        })
 }
 
 #[cfg(test)]

@@ -167,6 +167,7 @@ mod tests {
             target: "live".into(),
             cdn_prefixes: vec!["_emails/".into()],
             concurrency: 4,
+            api_key_env: None,
         };
         let request = scan(root.path(), &options).unwrap();
         assert_eq!(request.files[0].role, FileRole::Private);
@@ -186,6 +187,7 @@ mod tests {
             target: "live".into(),
             cdn_prefixes: vec![],
             concurrency: 1,
+            api_key_env: None,
         };
         assert!(scan(root.path(), &o).is_err());
         o.cdn_prefixes.push("asset".into());

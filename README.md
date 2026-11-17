@@ -102,11 +102,13 @@ Save overrides in `./project.toml`, outside built output. For example:
 branch = "live"
 [takeoff.dev]
 branch = "preview"
+api_key_env = "TAKEOFF_DEV_TOKEN"
 ```
 
-Each table accepts `url`, `site`, `branch`, `directory`, and `cdn_prefixes`;
-`[]` disables CDN routing. `default` can use builtins; other missing environments
-and obsolete `[tool.takeoff]` fail. Git names pass verbatim; see Dash limits in [USAGE.md](USAGE.md#command-options).
+Tables accept `url`, `site`, `branch`, `directory`, `cdn_prefixes` (`[]` disables CDN),
+and `api_key_env`: a required token variable name, with no CLI flag or fallback.
+Omit it to use `DASH_API_TOKEN`, then credential `api_key`. Missing non-default
+environments and obsolete `[tool.takeoff]` fail; see [USAGE.md](USAGE.md#command-options).
 
 A successful push prints `published`. Later pushes upload only missing content.
 Files you remove disappear from the new release. Everything in the output

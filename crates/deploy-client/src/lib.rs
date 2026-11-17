@@ -50,6 +50,7 @@ pub struct PushOptions {
     pub target: String,
     pub cdn_prefixes: Vec<String>,
     pub concurrency: usize,
+    pub api_key_env: Option<String>,
 }
 #[derive(Debug, serde::Deserialize, serde::Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -67,7 +68,8 @@ pub fn dry_run_directory(
     options: &PushOptions,
 ) -> Result<DryRunSummary, PushError> {
     let request = source::scan(directory.as_ref(), options)?;
-    let token = credentials::token().map_err(|e| PushError::new("credentials", e))?;
+    let token = credentials::token(options.api_key_env.as_deref())
+        .map_err(|e| PushError::new("credentials", e))?;
     let endpoint = endpoint::Endpoint::daemon(base_url, &options.site, &token)?;
     let summary: DryRunSummary =
         endpoint::json(endpoint.post(&endpoint::client()?, "plan").json(&request))?;
@@ -83,7 +85,8 @@ pub fn push_directory(
     options: &PushOptions,
 ) -> Result<PushSummary, PushError> {
     let request = source::scan(directory.as_ref(), options)?;
-    let token = credentials::token().map_err(|e| PushError::new("credentials", e))?;
+    let token = credentials::token(options.api_key_env.as_deref())
+        .map_err(|e| PushError::new("credentials", e))?;
     let endpoint = endpoint::Endpoint::daemon(base_url, &options.site, &token)?;
     upload::push(directory.as_ref(), &endpoint, options, &request)
 }

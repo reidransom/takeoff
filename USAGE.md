@@ -444,9 +444,14 @@ api_key = "your-api-key"
 ```
 
 Unquoted Dash credential values remain supported. Keep this file mode `600`
-and outside the project/output. `DASH_API_TOKEN` overrides `api_key`; an empty
-or invalid override fails rather than falling back. Every daemon request needs
-the current token, including status and bytes. No URL suffix bypasses auth.
+and outside the project/output. Unless the selected environment sets
+`api_key_env`, `DASH_API_TOKEN` overrides `api_key`; an empty or invalid override
+fails rather than falling back. With `api_key_env`, only that named variable
+is used: missing, empty, or invalid values fail without falling back to
+`DASH_API_TOKEN` or the credentials file. Explicit `api_key_env = "DASH_API_TOKEN"`
+also requires the variable. This applies to push, dry-run, and all inspection
+and recovery commands. Every daemon request needs the current token, including
+status and bytes. No URL suffix bypasses auth.
 `/v0` and direct-Flask upload protocols are unsupported.
 
 Endpoint precedence is `--url`, the selected `[takeoff.<environment>].url`,
@@ -463,7 +468,7 @@ provider URLs returned in an inventory: public/private files, single objects
 and multipart slices all use authenticated daemon routes. Only takeoffd has
 provider credentials and contacts provider storage.
 
-An explicit CLI/project URL and `DASH_API_TOKEN` bypass credential-file lookup.
+An explicit CLI/project URL and an environment token bypass credential-file lookup.
 Malformed/unreadable configuration errors do not print private values.
 
 ### Project configuration and dry-run
@@ -481,6 +486,7 @@ cdn_prefixes = ["assets/rev/", "media/"]
 url = "https://dev.example.test"
 site = "development-site"
 branch = "preview"
+api_key_env = "TAKEOFF_DEV_TOKEN"
 ```
 
 `--target` selects an environment, defaulting to `default`. Environments do not
@@ -497,6 +503,10 @@ Relative source paths resolve against the working directory; positional
 tables, and obsolete `[tool.takeoff]` fail before network work. Other top-level
 keys and unrelated `[tool.*]` sections are allowed. API tokens belong only in
 credentials/environment, never project configuration or output.
+`api_key_env` names a process environment variable, not a token; it has no CLI
+flag. For the example above, export `TAKEOFF_DEV_TOKEN`, then use
+`takeoff --target dev --dry-run` or `takeoff releases --target dev`.
+An omitted `api_key_env` uses the default auth lookup, not another table's setting.
 `cdn_prefixes = []` disables CDN routing.
 
 ```sh
