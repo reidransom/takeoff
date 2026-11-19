@@ -37,7 +37,11 @@ impl Fixture {
         std::fs::write(home.path().join("_site/assets/file.bin"), "asset").unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
-        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let origin = if fault == "hostname" {
+            format!("http://localhost:{}", listener.local_addr().unwrap().port())
+        } else {
+            format!("http://{}", listener.local_addr().unwrap())
+        };
         std::fs::write(
             home.path().join(".config/dash/credentials.toml"),
             format!("api_endpoint = {origin}/api/v2\napi_key = file-token\n"),
@@ -332,18 +336,20 @@ fn pending_cli_does_not_exit_before_publication_succeeds() {
 }
 #[test]
 fn dry_run_uses_authenticated_daemon_and_has_no_upload_side_effects() {
-    let fixture = Fixture::new("success");
-    let output = fixture.command().arg("--dry-run").output().unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(fixture.calls.lock().unwrap().len(), 1);
-    assert_eq!(
-        fixture.calls.lock().unwrap()[0].0,
-        "POST /v1/websites/site/plan"
-    );
+    for fault in ["success", "hostname"] {
+        let fixture = Fixture::new(fault);
+        let output = fixture.command().arg("--dry-run").output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(fixture.calls.lock().unwrap().len(), 1);
+        assert_eq!(
+            fixture.calls.lock().unwrap()[0].0,
+            "POST /v1/websites/site/plan"
+        );
+    }
 }
 #[test]
 fn missing_credentials_and_v0_are_rejected_before_network() {

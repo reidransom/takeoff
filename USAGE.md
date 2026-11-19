@@ -9,6 +9,9 @@ state or allocate a replacement operation to conceal an unknown outcome.
 Every request declares `X-Website-Protocol-Version: 2`, including binary PUT and
 bodyless requests; JSON bodies also declare integer `version: 2`. Old/mixed
 responses fail closed without downgrade, aliases or replacement retries.
+For standalone Linux clients, use 0.2.1 or later: its musl build avoids the
+0.2.0 client's host-glibc NSS incompatibility. The revision-2 wire contract
+remains compatible with the 0.2.0 daemon.
 
 `--target` still selects the project configuration environment. `--branch`
 overrides configured `branch`, then the current Git branch. Git `main` publishes
@@ -23,6 +26,10 @@ is not success. Inspect the original ID after transport loss, then explicitly
 recover that same operation if authorized. Historical reads preserve original
 manifests/outcomes and `original_evidence`; they are not new publication inputs
 or current edge-health assertions, and historical IDs cannot be recovered.
+Legacy upload history may preserve one UUID as both operation and upload ID
+when sealed `original_evidence` identifies it; new revision-2 operations still
+require distinct identities. Never replace a historical UUID to satisfy a
+current-operation constraint.
 
 For example, an existing external site `example` with its initial default `main`
 needs only an environment connection in a local Git `main` checkout:
@@ -82,8 +89,8 @@ docker build --target takeoffd --tag takeoffd:local .
 ```
 
 The `test` target runs locked workspace tests and strict Clippy for the
-workspace and all targets. An explicit native target keeps static-linking
-flags off host procedural macros. It builds the standalone native tooling at
+workspace and all targets. An explicit musl target keeps host procedural macros
+on the builder's native toolchain. It builds the standalone native tooling at
 `/out/xtask`, outside compiler cache mounts, for extraction and Unix/TCP probes.
 Neither probes nor runtime images need Python.
 
@@ -97,14 +104,14 @@ docker buildx build --load --no-cache-filter test \
 
 Both runtime targets share one locked release build of `takeoff` and
 `takeoffd`. The builder pins Rust 1.90.0 on Debian Bookworm by multi-platform
-image digest. It reads the native target from `rustc -vV` and builds static
-glibc Linux executables with `--target` and
-`RUSTFLAGS="-C target-feature=+crt-static"`. This keeps the existing
-`renameat2` interface without application changes.
+image digest. It derives the matching musl target from `rustc -vV` and builds
+static musl Linux executables with `--target`. Rust's self-contained linker
+inputs avoid loading host glibc NSS modules during hostname resolution.
+The existing `renameat2` interface is unchanged.
 
 The build strips release symbols. Before packaging either binary, `readelf`
 checks that it has no ELF interpreter or dynamic-library dependency. Cargo
-registry, Git, and architecture-specific static glibc caches are build-only
+registry, Git, and architecture-specific musl caches are build-only
 mounts. The `scratch` runtime images have no shell, package manager, source
 tree, or compiler.
 
@@ -293,7 +300,7 @@ Add `~/.local/bin` to `PATH`.
 To pin a release or choose another writable directory:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/reidransom/takeoff/main/install.sh | sh -s -- --version v0.2.0 --install-dir "$HOME/.local/bin"
+curl -fsSL https://raw.githubusercontent.com/reidransom/takeoff/main/install.sh | sh -s -- --version v0.2.1 --install-dir "$HOME/.local/bin"
 ```
 
 Public use requires `install.sh` on the repository's `main` branch and public
@@ -303,15 +310,15 @@ instead. No repository token is requested or stored by the installer.
 
 #### Manual installation
 
-Download `takeoff-v0.2.0-linux-amd64.tar.gz` and `SHA256SUMS` from
-[Releases](https://github.com/reidransom/takeoff/releases). Sign in if needed.
+Download `takeoff-v0.2.1-linux-amd64.tar.gz` and `SHA256SUMS` from
+[Forgejo releases](https://src.r2ware.dev/reid/takeoff/releases). Sign in if needed.
 The prebuilt client needs no Rust toolchain, Python, or curl.
 
 In the download directory:
 
 ```sh
 sha256sum --check --ignore-missing SHA256SUMS
-tar -xzf takeoff-v0.2.0-linux-amd64.tar.gz
+tar -xzf takeoff-v0.2.1-linux-amd64.tar.gz
 install -Dm0755 takeoff "$HOME/.local/bin/takeoff"
 "$HOME/.local/bin/takeoff" --help
 ```
@@ -320,18 +327,18 @@ install -Dm0755 takeoff "$HOME/.local/bin/takeoff"
 Add `~/.local/bin` to `PATH`. To publish, the client needs an existing Dash
 site and API token.
 
-Releases support Linux/amd64 only. They contain the same static glibc binaries
+Releases support Linux/amd64 only. They contain the same static musl binaries
 as the runtime images, built with the pinned Rust 1.90.0 Debian Bookworm
 builder, not copies from host `target/`. Each archive contains one executable
 with mode `0755`, without certificates or service configuration. There are no
 macOS, Windows, ARM, or other platform packages.
 
-For the private daemon, download `takeoffd-v0.2.0-linux-amd64.tar.gz` from the
+For the private daemon, download `takeoffd-v0.2.1-linux-amd64.tar.gz` from the
 same release. Check its checksum before extracting it:
 
 ```sh
 sha256sum --check --ignore-missing SHA256SUMS
-tar -xzf takeoffd-v0.2.0-linux-amd64.tar.gz
+tar -xzf takeoffd-v0.2.1-linux-amd64.tar.gz
 ```
 
 A checksum detects corrupted downloads, not a compromised publisher.

@@ -98,7 +98,7 @@ impl Signing {
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(|_| ())?
             .as_secs();
-        let seconds = libc::time_t::try_from(seconds).map_err(|_| ())?;
+        let seconds = seconds.try_into().map_err(|_| ())?;
         let mut utc = std::mem::MaybeUninit::<libc::tm>::uninit();
         if unsafe { libc::gmtime_r(&seconds, utc.as_mut_ptr()) }.is_null() {
             return Err(());

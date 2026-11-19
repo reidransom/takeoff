@@ -289,7 +289,7 @@ dependencies = [
 
 [[package]]
 name = "deploy-client"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "clap",
  "deploy-core",
@@ -307,7 +307,7 @@ dependencies = [
 
 [[package]]
 name = "deploy-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -316,7 +316,7 @@ dependencies = [
 
 [[package]]
 name = "deploy-server"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "axum",
  "clap",
@@ -1906,7 +1906,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "clap",
  "deploy-core",

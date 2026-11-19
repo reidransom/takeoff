@@ -105,7 +105,7 @@ pub(crate) struct History {
 impl History {
     pub fn validate(&self, site: &str, branch: &str, operation: &str) -> Result<(), PushError> {
         if self.version != 2 || self.operation_id != operation || !canonical_uuid(operation)
-            || !canonical_uuid(&self.upload_id) || self.upload_id == operation || self.website_id == 0 || self.website_id > MAX_SAFE_INTEGER
+            || !canonical_uuid(&self.upload_id) || self.website_id == 0 || self.website_id > MAX_SAFE_INTEGER
             || self.branch != branch || validate_branch(branch).is_err() || !id(self.release_id)
             || !timestamp(&self.created_at) || !timestamp(&self.updated_at) || self.state.is_empty() { return Err(invalid()); }
         if let Some(evidence) = &self.original_evidence {
@@ -114,6 +114,7 @@ impl History {
                 deploy_core::publication::validate_original_manifest(manifest, evidence, site, branch, Some(&self.upload_id)).map_err(|_| invalid())?;
             }
         } else {
+            if self.upload_id == operation { return Err(invalid()); }
             let publication: deploy_core::publication::Publication = deploy_core::publication::Publication::deserialize(&self.outcome).map_err(|_| invalid())?;
             publication.validate_read(site, branch, operation).map_err(|_| invalid())?;
             if publication.original_evidence.is_some() || publication.deploy_id != self.upload_id
@@ -147,6 +148,17 @@ mod tests {
         }
         let mut mixed = value; mixed["target"] = json!("live");
         assert!(serde_json::from_value::<Rollback>(mixed).is_err());
+    }
+    #[test]
+    fn original_upload_history_preserves_equal_ids_without_weakening_scope() {
+        let value = json!({"version":2,"operation_id":OP,"upload_id":OP,"website_id":1,"branch":"main","state":"expired","release_id":2,"manifest":null,"outcome":null,"created_at":"2026-11-18T00:00:00Z","updated_at":"2026-11-18T00:00:00Z","original_evidence":{"protocol":"retained_upload","version":1,"destination":"live","manifest_id":null,"release_json_sha256":"a".repeat(64),"request_fingerprint":null}});
+        let response: History = serde_json::from_value(value.clone()).unwrap();
+        response.validate("site", "main", OP).unwrap();
+        assert!(response.validate("site", "preview", OP).is_err());
+        assert!(response.validate("site", "main", "00000000-0000-4000-8000-000000000003").is_err());
+        let mut unsealed = value;
+        unsealed["original_evidence"] = Value::Null;
+        assert!(serde_json::from_value::<History>(unsealed).unwrap().validate("site", "main", OP).is_err());
     }
     #[test]
     fn inspection_and_retained_releases_reject_old_or_mixed_envelopes() {
