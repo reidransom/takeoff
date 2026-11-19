@@ -24,6 +24,36 @@ recover that same operation if authorized. Historical reads preserve original
 manifests/outcomes and `original_evidence`; they are not new publication inputs
 or current edge-health assertions, and historical IDs cannot be recovered.
 
+For example, an existing external site `example` with its initial default `main`
+needs only an environment connection in a local Git `main` checkout:
+
+```toml
+[takeoff.dev]
+url = "https://dash.example.test"
+site = "example"
+```
+
+Run `takeoff push --target dev` after building `./_site`; no publication-branch
+override is needed. Create `preview` in Dash first, then use
+`takeoff push --target dev --branch preview`. Default publication serves the
+primary URL and configured custom domains; preview serves its distinct branch
+URL without changing the default release/generation. A non-main stored default
+is not inferred from the environment: configure its exact branch explicitly.
+
+HTTP 426 means incompatible protocol; 422 means malformed/mixed fields;
+409 `branch_unavailable` rejects obsolete `live`, missing or disabled branches.
+409 `historical_operation` makes a migrated original ID read-only. None is an
+instruction to downgrade, alias to main, create a branch, or allocate a new
+operation. Deliberate historical selection uses a fresh revision-2 rollback ID
+and unchanged retained release ID/current generation. The dashboard provides
+list/state/create/disable only; activation, rollback and recovery are API/CLI
+operations. Default disable/delete is forbidden.
+
+The 0.2.0 version identifies the minimum compatible implementation, not proof a
+download/image has been published. Confirm actual artifact revision and checksum
+against the matching Dash release before installation. Remote publication and
+deployment require separate authorization.
+
 
 Takeoff scans and hashes your built files, uploads missing content through
 takeoffd, and asks Dash to publish. It prints `published` and exits zero only
@@ -1277,40 +1307,53 @@ nonexposure, Dash-owned cleanup and real CLI publication outcome propagation.
 ## Reproduce local acceptance without cloud access
 
 Keep this checkout beside Dash at `../dash`. On Linux x86-64 install the locked
-local dependencies, Rust, Just, Goose, OpenSSL, native Caddy, PostgreSQL client
-tools and Docker. Local PostgreSQL needs the synthetic `dashu` / `password` role
-at `127.0.0.1:5432` with create-database permission. Docker must already cache
-`nginx:1.28-alpine`, `alpine/socat:latest` and `python:3.12-slim`.
+local dependencies, Rust, Just, Goose, native Caddy, curl, Git, tar, PostgreSQL
+client tools and agent-browser/Chromium. Local PostgreSQL needs the synthetic
+`dashu` / `password` role at `127.0.0.1:5432` with create-database permission.
+Prebuild compatible revision-2 0.2.0 native client/daemon/xtask and Dash dashboard
+assets. Native PostgreSQL dump/restore tools must match the local server major.
+Alternatively set `TAKEOFF_POSTGRES_TOOLS_IMAGE` to a matching already-cached image
+(for example `postgres:16-alpine`); this requires Docker, never pulls, records its
+identity and uses ephemeral tools mounting only the owned fixture. Do not ignore
+restore SQL errors caused by mismatched client/server versions.
 
 ```sh
 cd ../dash
-just takeoff-boundary-test
-# Optional: choose a new private evidence directory.
-just takeoff-boundary-test "$PWD/.scratch/takeoff-boundary-$(date +%s)"
+agent-browser skills get core
+# If required by an installed HOME-dependent launcher, export absolute
+# AGENT_BROWSER_BINARY and AGENT_BROWSER_EXECUTABLE_PATH first.
+just takeoff-boundary-test "$PWD/.scratch/external-site-branches/acceptance-$(date +%s)"
 ```
 
 The [Dash runbook](../dash/docs/external-releases.md#final-reproducible-local-acceptance)
-is the owning command reference. The recipe clears inherited configuration,
-creates/migrates only a unique `dashdb_test_takeoff_boundary_*` database under
-TestConfig, and builds the real native client/daemon/xtask and static daemon.
-It runs focused Python and four-package Rust tests, formatting, scoped Ruff and
-strict Clippy. Locked dependencies are offline; it does not pull images, invoke
-Dash build/CI, reset a checkout-derived/shared database or contact cloud services.
+owns the exact prerequisites and command. The runner clears inherited
+configuration, isolates HOME/XDG/sites/transfers, and migrates only uniquely
+owned TestConfig databases using **just migrate**, with identical TEST_DBSTRING
+and GOOSE_DBSTRING. It uses the existing compatible native binaries and runs
+narrow owning Rust protocol/client/daemon/xtask and Python regression selections,
+real Git-main/environment CLI pushes, primary/custom/preview internal-TLS bytes,
+strict incompatibility/isolation, persisted restart/lost-response replay and
+desktop/narrow SSR dashboard forms. No broad boundary suite, formatting,
+Clippy, shared database reset, dependency download or cloud access is included.
 
-The tests run cold A, repeat A, dry-run B, B, deletion/rename and retained-A
-rollback, then rerun warm without clearing storage. Actual missing/upload work
-and provider request categories are recorded separately from HTTP byte readback
-and diagnostics. Other cases cover private-file isolation, publication delays
-and failures reaching the real CLI, response loss, conflicting/duplicate
-publication requests, actual Dash/daemon process restarts, original-ID explicit recovery,
-revocation, safe drain and trusted/untrusted local TLS. A container-isolated
-daemon publishes successfully without PostgreSQL or Caddy administration.
+The matching-set restore case builds pinned historical Takeoff
+`30a9542673c3bb585902ec276d2dbc5d4d83c21b` offline, materializes matching historical
+Dash source without changing either checkout, and actually restores DB, complete
+sites/transfers, Caddy/CA/configuration/source and executable backup bytes.
+Copy-restored original inode bindings must fail closed. Only independently proven
+terminal sessions may be archived byte-for-byte outside new empty active roots;
+unresolved work may not be discarded or relabeled. The restored old Dash/daemon/
+Caddy and old CLI must successfully inspect original IDs and serve original
+primary/custom/preview bytes. Archived original sessions are evidence, never
+resumed or silently replaced.
 
-Private evidence stays in the new directory; fixture teardown removes only
-owned resources and the recipe drops only its new database. On an uncatchable
-kill, retain recorded identities and finish exact-owned cleanup. Never delete
-uncertain completed builds as a substitute for Dash recovery. The runbook includes
-interrupted publication, retirement/drain and stopped-writer cutover/restore steps.
+Private commands/JUnit, binary hashes, sanitized identities/HTTP/CLI exit codes,
+screenshots and architecture metrics remain in the new evidence directory.
+Teardown closes owned browser/process sessions and drops only owned databases.
+After an uncatchable kill use recorded identities for exact-owned cleanup.
+Never delete uncertain completed builds instead of recovering their original IDs.
+The runbook includes stopped-writer conflict resolution, migration interruption
+and complete matching-backup restore; a schema-only reversal is not rollback.
 
 The loopback provider validates bytes/checksum headers, not SigV4, cloud policy,
 real provider permissions or CDN compatibility. Local completion does not claim
