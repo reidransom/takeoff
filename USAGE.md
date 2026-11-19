@@ -1,5 +1,28 @@
 # Using the Takeoff client
 
+## Revision-2 compatibility
+
+Use Takeoff 0.2.0 or later with matching revision-2 core, client, daemon and Dash
+after the stopped-writer migration. Version 0.1.1 and revision-1 persisted state
+are incompatible: stop writers and preserve unresolved IDs/evidence; never clear
+state or allocate a replacement operation to conceal an unknown outcome.
+Every request declares `X-Website-Protocol-Version: 2`, including binary PUT and
+bodyless requests; JSON bodies also declare integer `version: 2`. Old/mixed
+responses fail closed without downgrade, aliases or replacement retries.
+
+`--target` still selects the project configuration environment. `--branch`
+overrides configured `branch`, then the current Git branch. Git `main` publishes
+to external `main` without an override; it does not select a storage environment.
+Branches must already exist and be enabled. Obsolete `live`, unknown and disabled
+branches are rejected rather than mapped to the site's default branch.
+Only Dash `committed` plus `succeeded`, with the original complete identity and
+generation `expected_generation + 1`, is publication success. Upload completion
+is not success. Inspect the original ID after transport loss, then explicitly
+recover that same operation if authorized. Historical reads preserve original
+manifests/outcomes and `original_evidence`; they are not new publication inputs
+or current edge-health assertions, and historical IDs cannot be recovered.
+
+
 Takeoff scans and hashes your built files, uploads missing content through
 takeoffd, and asks Dash to publish. It prints `published` and exits zero only
 after Dash returns a matching manifest and durable `committed` / `succeeded`
@@ -66,7 +89,7 @@ export DASH_API_TOKEN='your-api-token'
 docker run --rm --user "$(id -u):$(id -g)" \
   --mount "type=bind,src=$PWD,dst=/work,readonly" \
   --env DASH_API_TOKEN \
-  takeoff:local --site existing-site --branch live --dry-run
+  takeoff:local --site existing-site --branch main --dry-run
 ```
 
 Remove `--dry-run` to publish. The mount includes `project.toml` and `./_site`,
@@ -89,7 +112,7 @@ docker run --rm --user "$(id -u):$(id -g)" \
   --mount "type=bind,src=$PWD,dst=/work,readonly" \
   --mount "type=bind,src=$PWD/ca-bundle.pem,dst=/certs/ca-bundle.pem,readonly" \
   --env SSL_CERT_FILE=/certs/ca-bundle.pem --env DASH_API_TOKEN \
-  takeoff:local --url https://dash.example.test --site existing-site --branch live --dry-run
+  takeoff:local --url https://dash.example.test --site existing-site --branch main --dry-run
 ```
 
 Keep any public roots needed for CDN or provider HTTPS requests in that bundle.
@@ -238,7 +261,7 @@ Add `~/.local/bin` to `PATH`.
 To pin a release or choose another writable directory:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/reidransom/takeoff/main/install.sh | sh -s -- --version v0.1.1 --install-dir "$HOME/.local/bin"
+curl -fsSL https://raw.githubusercontent.com/reidransom/takeoff/main/install.sh | sh -s -- --version v0.2.0 --install-dir "$HOME/.local/bin"
 ```
 
 Public use requires `install.sh` on the repository's `main` branch and public
@@ -248,7 +271,7 @@ instead. No repository token is requested or stored by the installer.
 
 #### Manual installation
 
-Download `takeoff-v0.1.1-linux-amd64.tar.gz` and `SHA256SUMS` from
+Download `takeoff-v0.2.0-linux-amd64.tar.gz` and `SHA256SUMS` from
 [Releases](https://github.com/reidransom/takeoff/releases). Sign in if needed.
 The prebuilt client needs no Rust toolchain, Python, or curl.
 
@@ -256,7 +279,7 @@ In the download directory:
 
 ```sh
 sha256sum --check --ignore-missing SHA256SUMS
-tar -xzf takeoff-v0.1.1-linux-amd64.tar.gz
+tar -xzf takeoff-v0.2.0-linux-amd64.tar.gz
 install -Dm0755 takeoff "$HOME/.local/bin/takeoff"
 "$HOME/.local/bin/takeoff" --help
 ```
@@ -271,12 +294,12 @@ builder, not copies from host `target/`. Each archive contains one executable
 with mode `0755`, without certificates or service configuration. There are no
 macOS, Windows, ARM, or other platform packages.
 
-For the private daemon, download `takeoffd-v0.1.1-linux-amd64.tar.gz` from the
+For the private daemon, download `takeoffd-v0.2.0-linux-amd64.tar.gz` from the
 same release. Check its checksum before extracting it:
 
 ```sh
 sha256sum --check --ignore-missing SHA256SUMS
-tar -xzf takeoffd-v0.1.1-linux-amd64.tar.gz
+tar -xzf takeoffd-v0.2.0-linux-amd64.tar.gz
 ```
 
 A checksum detects corrupted downloads, not a compromised publisher.
@@ -428,7 +451,7 @@ takeoff --url "$TAKEOFF_ORIGIN"
 
 Defaults are environment `default`, `./_site`, the current directory's exact
 basename as the website, the current Git branch, CDN prefix `assets/`, and four
-transfer workers. The website and publication target must already exist in Dash.
+transfer workers. The website and publication branch must already exist in Dash.
 Site/config lookup does not search ancestor directories.
 Use `--site` for an invalid directory-name slug, `--no-cdn` for site-local
 assets, or repeated literal `--cdn-prefix` options to replace the prefix list.
@@ -479,7 +502,7 @@ Only `./project.toml` is read. All fields in each environment are optional:
 [takeoff.default]
 site = "existing-site"
 directory = "./dist"
-branch = "live"
+branch = "main"
 cdn_prefixes = ["assets/rev/", "media/"]
 
 [takeoff.dev]
@@ -494,7 +517,7 @@ inherit from `default` or each other: omitted fields use builtins. Missing
 `default` uses builtins, including with `--target default`; other unknown
 explicit environments fail.
 CLI options override the selected environment. `--branch` selects the existing
-Dash publication target; otherwise the configured `branch`, then the current
+Dash publication branch; otherwise the configured `branch`, then the current
 Git symbolic branch is used verbatim, including slashes. Outside a repository
 or in detached HEAD, supply `--branch` or configure `branch`.
 
@@ -525,7 +548,7 @@ without daemon source associations compare their public manifest only.
 A push allocates new upload/operation IDs, plans actual missing work, transfers,
 then waits for publication. Repeat sync reuses verified daemon payload until
 its original TTL and verified provider objects without forcing byte writes.
-The cache stays fully quota-charged and scoped to principal/site/target/policy;
+The cache stays fully quota-charged and scoped to principal/site/branch/policy;
 expiry/abort frees it only after safe cleanup. Zero uploads still involves
 hashing, authentication and HTTP verification.
 
@@ -669,7 +692,7 @@ includes the 16,777,217-byte file with CDN disabled. FIFOs must not hang.
 Afterward the test compares the pristine template and removes the copies.
 These real-binary cases are explicit commands, not default workspace tests.
 
-Dash-owned negative regressions cover authorization, disabled targets, unsafe or
+Dash-owned negative regressions cover authorization, disabled branches, unsafe or
 changed completed builds, provider integrity, rollback scope and stale generations,
 and publication racing rollback through Caddy. Run them through Dash's local
 acceptance recipe rather than an obsolete staging-only Takeoff command.
@@ -679,7 +702,7 @@ Don't try to reproduce those by editing files during an upload.
 The native scenario library generates its own source and inventories. Dash's
 owned local fixture supplies the real site, token, daemon origin and public edge
 for A, repeat A, dry-run B, B, rename and retained rollback. The attached runner
-below instead requires an explicitly owned running fixture; do not invent a live
+below instead requires an explicitly owned running fixture; do not invent a production
 target or reuse an expired test origin.
 
 For manual work in an authorized Dash environment, use its URL, site, and
@@ -1128,31 +1151,31 @@ All paths are website resources under `/api/v2/websites/<slug>`:
 
 | Request | Contract |
 | --- | --- |
-| `POST /authorize` | `{version:1,action,target,deploy_id}`; action is `inspect`, `upload`, `publish` or `recover`. Returns stable user/website identity, canonical website slug, target/generation, token expiry and non-secret provider policy. No transfer receipt or session is created. |
-| `GET /manifest?target=<name>` | Returns `{version,website_id,target,generation,manifest}`; nullable selected mixed manifest, observational and fail-closed on degraded selection. |
-| `POST /publications` | `{version:1,operation_id,deploy_id,target,expected_generation,manifest_id,manifest}`; publishes the completed build at its original location. |
+| `POST /authorize` | `{version:2,action,branch,deploy_id}`; action is `inspect`, `upload`, `publish` or `recover`. Returns stable user/website identity, canonical website slug, branch/generation, token expiry and non-secret provider policy. No transfer receipt or session is created. |
+| `GET /manifest?branch=<name>` | Returns `{version,website_id,branch,generation,manifest,original_evidence}`; nullable selected mixed manifest, observational and fail-closed on degraded selection. |
+| `POST /publications` | `{version:2,operation_id,deploy_id,branch,expected_generation,manifest_id,manifest}`; publishes the completed build at its original location. |
 | `GET /publications/<operation_id>` | Reads the original recorded outcome only. No repair, reauthorization grant or file-deletion acknowledgement. |
-| `POST /publications/<operation_id>/recover` | `{version:1,deploy_id,manifest_id}`; explicitly asks Dash to reconcile the original operation/generation. |
+| `POST /publications/<operation_id>/recover` | `{version:2,deploy_id,manifest_id}`; explicitly asks Dash to reconcile the original operation/generation. |
 
 Daemon calls use `Authorization: Bearer <current user token>` plus the separately
-configured `X-Dash-Service-ID` and `X-Dash-Service-Authorization: Bearer <secret>`.
+configured `X-Dash-Service-Authorization: Bearer <secret>`.
 The client cannot supply service headers to the daemon. Direct user status and
 recovery use current user authorization; the bound service alone can inspect only
 its existing operation, not publish or recover. Keep service-secret validation,
-token revocation/expiry and active website/target policy checks. Do not save user
+token revocation/expiry and active website/branch policy checks. Do not save user
 tokens for restart/retry or forward either credential to providers/redirects.
 Configured origins, provider mappings and verified CA roots remain administrator
 settings, not client fields. Only owned loopback fixtures use HTTP.
 
 Persist `deploy_id` (UUID v4, also the daemon transfer `upload_id`) and a separate
 UUID v4 `operation_id` before publication. Allocate no event UUIDs for Dash.
-The immutable binding includes service/user/website/target, deploy/operation IDs,
+The immutable binding includes service/user/website/branch, deploy/operation IDs,
 manifest digest and original expected generation. Never rebase it on resume.
 An identical original request returns its recorded outcome; changed identity or
 content conflicts, and cross-website/unknown operation IDs are indistinguishable.
 A replay of historical success cannot select that old build again.
 
-The generic manifest has exactly `{version:1,site,target,deploy_id,files,
+The generic manifest has exactly `{version:2,site,branch,deploy_id,files,
 private_files,assets}`. File entries are `{path,size,sha256}` sorted by UTF-8 path
 bytes; private/empty arrays remain present and assets are distinct sorted scoped
 URLs. `manifest_id` is lowercase SHA-256 of RFC 8785 canonical JSON of that manifest

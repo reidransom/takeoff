@@ -77,6 +77,9 @@ pub(crate) fn scan(directory: &Path, options: &PushOptions) -> Result<UploadRequ
         validate_relative_path(prefix.strip_suffix('/').unwrap_or(prefix))
             .map_err(|_| PushError::new(directory, "invalid literal CDN prefix"))?;
     }
+    if options.branch == "live" {
+        return Err(PushError::new("branch", "branch_unavailable: obsolete_branch; live is reserved; choose an existing enabled external branch"));
+    }
     if options.concurrency == 0 {
         return Err(PushError::new(directory, "concurrency must be positive"));
     }
@@ -90,8 +93,8 @@ pub(crate) fn scan(directory: &Path, options: &PushOptions) -> Result<UploadRequ
         ));
     }
     let mut request = UploadRequest {
-        version: 1,
-        target: options.target.clone(),
+        version: 2,
+        branch: options.branch.clone(),
         files: vec![],
         cdn_blobs: vec![],
     };
@@ -164,7 +167,7 @@ mod tests {
         std::fs::write(root.path().join("index.html"), "public").unwrap();
         let options = PushOptions {
             site: "site".into(),
-            target: "live".into(),
+            branch: "main".into(),
             cdn_prefixes: vec!["_emails/".into()],
             concurrency: 4,
             api_key_env: None,
@@ -184,7 +187,7 @@ mod tests {
             .unwrap();
         let mut o = PushOptions {
             site: "site".into(),
-            target: "live".into(),
+            branch: "main".into(),
             cdn_prefixes: vec![],
             concurrency: 1,
             api_key_env: None,
@@ -193,5 +196,14 @@ mod tests {
         o.cdn_prefixes.push("asset".into());
         let r = scan(root.path(), &o).unwrap();
         assert_eq!(r.cdn_blobs[0].parts_sha256.len(), 2);
+    }
+    #[test]
+    fn obsolete_live_is_rejected_without_aliasing_main() {
+        let root = tempfile::tempdir().unwrap();
+        let mut options = PushOptions { site: "site".into(), branch: "live".into(), cdn_prefixes: vec![], concurrency: 1, api_key_env: None };
+        let error = scan(root.path(), &options).unwrap_err().to_string();
+        assert!(error.contains("branch_unavailable") && error.contains("obsolete_branch"));
+        options.branch = "main".into();
+        assert_eq!(scan(root.path(), &options).unwrap().branch, "main");
     }
 }

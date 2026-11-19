@@ -268,7 +268,7 @@ pub fn check_publication(
     require(
         observed.sealed_manifest == inventory["manifest"]
             && observed.sealed_manifest["site"] == site
-            && observed.sealed_manifest["target"] == "live",
+            && observed.sealed_manifest["branch"] == "main",
         "sealed canonical manifest identity differs",
     )?;
     let wanted: BTreeSet<_> = expected_public
@@ -294,7 +294,7 @@ pub fn check_publication(
         }
         require(
             metadata["site"] == site
-                && metadata["target"] == "live"
+                && metadata["branch"] == "main"
                 && *metadata != json!({"kind":"ordinary-public-content","name":"Takeoff fixture"}),
             "internal metadata confused with public release.json",
         )?;

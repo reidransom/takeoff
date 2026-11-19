@@ -16,13 +16,14 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 
 fn unknown(record: &Record) -> Value {
-    json!({"version":1,"operation_id":record.operation_id,"deploy_id":record.upload_id,
-        "website_id":record.binding.website_id,"target":record.binding.target,
+    json!({"version":2,"operation_id":record.operation_id,"deploy_id":record.upload_id,
+        "website_id":record.binding.website_id,"branch":record.binding.branch,
         "manifest_id":record.manifest_id,"expected_generation":record.binding.expected_generation,
         "state":"prepared","result":"unknown","release_id":null,"generation":null,
         "manifest":record.inventory.manifest,
         "error":{"code":"publication_unavailable","stage":"build",
-        "message":"Publication outcome is not confirmed","details":{}},"attempt":1})
+        "message":"Publication outcome is not confirmed","details":{}},"attempt":1,
+        "original_evidence":null})
 }
 pub async fn observe(state: &Boundary, record: &Record, response: &mut Value) {
     if record.submission_started {
@@ -79,7 +80,7 @@ pub async fn finalize(
     headers: HeaderMap,
 ) -> Result<Json<Value>> {
     Dash::client_header(&headers)?;
-    let session = state.sessions.get(&website, &id).await?;
+    let session = state.session(&headers, &website, &id).await?;
     let completed = session.record.read().await.state == UploadState::Completed;
     state
         .authorize_bound(
@@ -111,7 +112,7 @@ pub async fn recover(
     headers: HeaderMap,
 ) -> Result<Json<Value>> {
     Dash::client_header(&headers)?;
-    let session = state.sessions.get(&website, &id).await?;
+    let session = state.session(&headers, &website, &id).await?;
     state
         .authorize_bound(&headers, &session, Action::Recover)
         .await?;

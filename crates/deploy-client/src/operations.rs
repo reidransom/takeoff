@@ -5,7 +5,7 @@ use crate::{
 };
 use deploy_core::{
     boundary::MAX_SAFE_INTEGER,
-    publication::{canonical_uuid, Publication, PublicationExpectation},
+    publication::{canonical_uuid, Publication},
     validate_digest, validate_site,
 };
 use reqwest::blocking::Client;
@@ -21,8 +21,9 @@ pub struct OperationResult {
 }
 #[derive(Serialize)]
 pub struct RollbackRequest<'a> {
+    pub version: u64,
     pub operation_id: &'a str,
-    pub target: &'a str,
+    pub branch: &'a str,
     pub release_id: u64,
     pub expected_generation: u64,
 }
@@ -35,18 +36,18 @@ fn identifier(id: &str) -> Result<(), PushError> {
     }
     Ok(())
 }
-fn selection(client: &Client, endpoint: &Endpoint<'_>, target: &str) -> Result<Value, PushError> {
-    validate_site(target).map_err(|e| PushError::new("Dash", e))?;
-    endpoint::json(
-        endpoint
-            .get(client, "sync/releases")
-            .query(&[("target", target)]),
-    )
+fn selection(client: &Client, endpoint: &Endpoint<'_>, branch: &str) -> Result<Value, PushError> {
+    validate_site(branch).map_err(|e| PushError::new("Dash", e))?;
+    let response: crate::responses::Releases = endpoint::json(
+        endpoint.get(client, "sync/releases").query(&[("branch", branch)]),
+    )?;
+    response.validate(endpoint.site, branch)?;
+    Ok(crate::responses::value(response))
 }
 pub fn releases(
     url: &str,
     site: &str,
-    target: &str,
+    branch: &str,
     api_key_env: Option<&str>,
 ) -> Result<Value, PushError> {
     let token =
@@ -54,7 +55,7 @@ pub fn releases(
     selection(
         &endpoint::client()?,
         &Endpoint::dash(url, site, &token)?,
-        target,
+        branch,
     )
 }
 fn result(
@@ -62,61 +63,42 @@ fn result(
     endpoint: &Endpoint<'_>,
     kind: &str,
     id: &str,
-    target: &str,
+    branch: &str,
     outcome: Value,
 ) -> OperationResult {
     OperationResult {
         kind: kind.into(),
         id: id.into(),
         historical_outcome: outcome,
-        current_selection: selection(client, endpoint, target).ok(),
+        current_selection: selection(client, endpoint, branch).ok(),
     }
 }
 fn validate_publication(
     publication: &Publication,
     site: &str,
-    target: &str,
+    branch: &str,
     operation_id: &str,
 ) -> Result<(), PushError> {
-    let manifest = &publication.manifest;
-    if publication.operation_id != operation_id
-        || publication.target != target
-        || manifest.site != site
-        || manifest.target != target
-        || manifest.deploy_id != publication.deploy_id
-        || manifest.version != 1
-    {
-        return Err(PushError::new("Dash", "publication binding mismatch"));
-    }
-    publication
-        .validate(&PublicationExpectation {
-            operation_id,
-            deploy_id: &publication.deploy_id,
-            website_id: publication.website_id,
-            target,
-            manifest_id: &publication.manifest_id,
-            expected_generation: publication.expected_generation,
-            manifest,
-        })
-        .map_err(|_| PushError::new("Dash", "invalid publication outcome"))
+    publication.validate_read(site, branch, operation_id)
+        .map_err(|_| PushError::new("Dash", "invalid publication identity or outcome"))
 }
 fn publication_status(
     client: &Client,
     endpoint: &Endpoint<'_>,
-    target: &str,
+    branch: &str,
     id: &str,
 ) -> Result<Publication, PushError> {
     let publication = endpoint::json(endpoint.get(client, &format!("publications/{id}")))?;
-    validate_publication(&publication, endpoint.site, target, id)?;
+    validate_publication(&publication, endpoint.site, branch, id)?;
     Ok(publication)
 }
-fn unknown(endpoint: &Endpoint<'_>, target: &str, id: &str) -> PushError {
-    PushError::new("Dash", format!("unknown publication outcome; operation_id: {id}; inspect: takeoff status --publication {id} {} --branch {}; explicit recover requires the original deploy and manifest IDs", endpoint.options, endpoint::shell_quote(target)))
+fn unknown(endpoint: &Endpoint<'_>, branch: &str, id: &str) -> PushError {
+    PushError::new("Dash", format!("unknown publication outcome; operation_id: {id}; inspect: takeoff status --publication {id} {} --branch {}; explicit recover requires the original deploy and manifest IDs", endpoint.options, endpoint::shell_quote(branch)))
 }
 pub fn status(
     url: &str,
     site: &str,
-    target: &str,
+    branch: &str,
     id: &str,
     rollback: bool,
     api_key_env: Option<&str>,
@@ -127,11 +109,12 @@ pub fn status(
     let endpoint = Endpoint::dash(url, site, &token)?;
     let client = endpoint::client()?;
     let outcome = if rollback {
-        endpoint::json(endpoint.get(&client, &format!("sync/rollbacks/{id}")))?
+        let response: crate::responses::Rollback = endpoint::json(endpoint.get(&client, &format!("sync/rollbacks/{id}")))?;
+        response.validate(branch, id)?;
+        crate::responses::value(response)
     } else {
         serde_json::to_value(
-            publication_status(&client, &endpoint, target, id)
-                .map_err(|_| unknown(&endpoint, target, id))?,
+            publication_status(&client, &endpoint, branch, id)?,
         )
         .expect("publication JSON")
     };
@@ -140,7 +123,7 @@ pub fn status(
         &endpoint,
         if rollback { "rollback" } else { "publication" },
         id,
-        target,
+        branch,
         outcome,
     ))
 }
@@ -148,7 +131,7 @@ pub fn status(
 pub fn recover(
     url: &str,
     site: &str,
-    target: &str,
+    branch: &str,
     id: &str,
     deploy_id: &str,
     manifest_id: &str,
@@ -162,28 +145,30 @@ pub fn recover(
     let endpoint = Endpoint::dash(url, site, &token)?;
     let client = endpoint::client()?;
     // Inspect first so a wrong supplied build/digest can never trigger recovery.
-    let original = publication_status(&client, &endpoint, target, id)?;
-    if original.deploy_id != deploy_id || original.manifest_id != manifest_id {
+    let original = publication_status(&client, &endpoint, branch, id)?;
+    if original.original_evidence.is_some() { return Err(PushError::new("Dash", "historical_operation: historical publications are observational only")); }
+    if original.deploy_id != deploy_id || original.manifest_id.as_deref() != Some(manifest_id) {
         return Err(PushError::new("Dash", "recovery identity mismatch"));
     }
     let reply = endpoint::json::<Publication>(
         endpoint
             .post(&client, &format!("publications/{id}/recover"))
-            .json(&json!({"version":1,"deploy_id":deploy_id,"manifest_id":manifest_id})),
+            .json(&json!({"version":2,"deploy_id":deploy_id,"manifest_id":manifest_id})),
     );
     let publication = match reply {
         Ok(publication) => publication,
-        Err(_) => publication_status(&client, &endpoint, target, id)
-            .map_err(|_| unknown(&endpoint, target, id))?,
+        Err(error) if !error.uncertain_transport() => return Err(error),
+        Err(_) => publication_status(&client, &endpoint, branch, id)
+            .map_err(|error| if error.uncertain_transport() { unknown(&endpoint, branch, id) } else { error })?,
     };
-    validate_publication(&publication, site, target, id)?;
+    validate_publication(&publication, site, branch, id)?;
     if publication.deploy_id != deploy_id
-        || publication.manifest_id != manifest_id
+        || publication.manifest_id.as_deref() != Some(manifest_id)
         || publication.expected_generation != original.expected_generation
         || publication.website_id != original.website_id
-        || publication.manifest != original.manifest
+        || serde_json::to_value(&publication.manifest).ok() != serde_json::to_value(&original.manifest).ok()
     {
-        return Err(unknown(&endpoint, target, id));
+        return Err(unknown(&endpoint, branch, id));
     }
     outcomes::require_success(&publication)?;
     Ok(result(
@@ -191,7 +176,7 @@ pub fn recover(
         &endpoint,
         "publication",
         id,
-        target,
+        branch,
         serde_json::to_value(publication).expect("publication JSON"),
     ))
 }
@@ -202,8 +187,8 @@ pub fn rollback(
     api_key_env: Option<&str>,
 ) -> Result<OperationResult, PushError> {
     identifier(request.operation_id)?;
-    validate_site(request.target).map_err(|e| PushError::new("Dash", e))?;
-    if request.release_id == 0
+    validate_site(request.branch).map_err(|e| PushError::new("Dash", e))?;
+    if request.version != 2 || request.release_id == 0
         || request.release_id > MAX_SAFE_INTEGER
         || request.expected_generation >= MAX_SAFE_INTEGER
     {
@@ -214,9 +199,10 @@ pub fn rollback(
     let endpoint = Endpoint::dash(url, site, &token)?;
     let client = endpoint::client()?;
     eprintln!("operation_id: {}; inspect: takeoff status --operation {} {}; retry: takeoff rollback {} --release {} --expected-generation {} --operation-id {}", request.operation_id, request.operation_id, endpoint.options, endpoint.options, request.release_id, request.expected_generation, request.operation_id);
-    let reply = endpoint::json::<Value>(endpoint.post(&client, "sync/rollbacks").json(request));
+    let reply = endpoint::json::<crate::responses::Rollback>(endpoint.post(&client, "sync/rollbacks").json(request));
     let outcome = match reply {
         Ok(value) => value,
+        Err(error) if !error.uncertain_transport() => return Err(error),
         Err(_) => endpoint::json(
             endpoint.get(&client, &format!("sync/rollbacks/{}", request.operation_id)),
         )
@@ -230,11 +216,15 @@ pub fn rollback(
             )
         })?,
     };
-    if outcome["state"] != "committed"
-        || outcome["operation_id"] != request.operation_id
-        || outcome["release_id"] != json!(request.release_id)
-        || outcome["target"] != request.target
-        || outcome["generation"] != json!(request.expected_generation + 1)
+    outcome.validate(request.branch, request.operation_id)?;
+
+    if outcome.state != "committed"
+        || outcome.operation_id != request.operation_id
+        || outcome.release_id != request.release_id
+        || outcome.branch != request.branch
+        || outcome.generation != Some(request.expected_generation + 1)
+        || outcome.expected_generation != request.expected_generation
+        || outcome.original_evidence.is_some()
     {
         return Err(PushError::new(
             "Dash",
@@ -249,21 +239,21 @@ pub fn rollback(
         &endpoint,
         "rollback",
         request.operation_id,
-        request.target,
-        outcome,
+        request.branch,
+        crate::responses::value(outcome),
     ))
 }
 
 fn bound_upload(
     client: &Client,
     endpoint: &Endpoint<'_>,
-    target: &str,
+    branch: &str,
     id: &str,
 ) -> Result<crate::upload::View, PushError> {
     let view: crate::upload::View = endpoint::json(endpoint.get(client, &format!("uploads/{id}")))?;
     view.validate(None, None)?;
     if view.upload_id != id
-        || view.target != target
+        || view.branch != branch
         || view.inventory.manifest.site != endpoint.site
     {
         return Err(PushError::new("takeoffd", "upload binding mismatch"));
@@ -274,7 +264,7 @@ fn bound_upload(
 pub fn upload_status(
     url: &str,
     site: &str,
-    target: &str,
+    branch: &str,
     id: &str,
     api_key_env: Option<&str>,
 ) -> Result<Value, PushError> {
@@ -283,7 +273,7 @@ pub fn upload_status(
         crate::credentials::token(api_key_env).map_err(|e| PushError::new("credentials", e))?;
     let endpoint = Endpoint::daemon(url, site, &token)?;
     let client = endpoint::client()?;
-    let view = bound_upload(&client, &endpoint, target, id)?;
+    let view = bound_upload(&client, &endpoint, branch, id)?;
     Ok(
         json!({"upload_id":view.upload_id,"operation_id":view.operation_id,"state":view.state,"publication":view.publication}),
     )
@@ -292,7 +282,7 @@ pub fn upload_status(
 pub fn recover_upload(
     url: &str,
     site: &str,
-    target: &str,
+    branch: &str,
     id: &str,
     api_key_env: Option<&str>,
 ) -> Result<Publication, PushError> {
@@ -301,6 +291,16 @@ pub fn recover_upload(
         crate::credentials::token(api_key_env).map_err(|e| PushError::new("credentials", e))?;
     let endpoint = Endpoint::daemon(url, site, &token)?;
     let client = endpoint::client()?;
-    let view = bound_upload(&client, &endpoint, target, id)?;
+    let view = bound_upload(&client, &endpoint, branch, id)?;
     outcomes::mutate(&client, &endpoint, &view, "/recover")
+}
+
+/// Observe immutable publication history without recovery, rehashing or replacement IDs.
+pub fn history(url: &str, site: &str, branch: &str, id: &str, api_key_env: Option<&str>) -> Result<Value, PushError> {
+    identifier(id)?;
+    let token = crate::credentials::token(api_key_env).map_err(|e| PushError::new("credentials", e))?;
+    let endpoint = Endpoint::dash(url, site, &token)?;
+    let response: crate::responses::History = endpoint::json(endpoint.get(&endpoint::client()?, &format!("publication-history/{id}")))?;
+    response.validate(site, branch, id)?;
+    Ok(crate::responses::value(response))
 }

@@ -176,7 +176,7 @@ fn publication_checks_real_envelopes_and_rejects_private_leaks_and_wrong_account
         fs::create_dir_all(destination.parent().unwrap()).unwrap();
         fs::write(destination, data).unwrap();
     }
-    let metadata = json!({"site":"fixture","target":"live","version":1});
+    let metadata = json!({"site":"fixture","branch":"main","version":2});
     fs::write(
         envelope.join("release.json"),
         serde_json::to_vec(&metadata).unwrap(),
@@ -196,7 +196,7 @@ fn publication_checks_real_envelopes_and_rejects_private_leaks_and_wrong_account
         })
         .collect();
     let urls: BTreeSet<_> = assets.iter().map(|a| a["url"].as_str().unwrap()).collect();
-    let manifest = json!({"site":"fixture","target":"live","assets":urls,"files":public(&expected).iter().map(|(p,v)|json!({"path":p,"size":v["size"],"sha256":v["sha256"]})).collect::<Vec<_>>()});
+    let manifest = json!({"site":"fixture","branch":"main","assets":urls,"files":public(&expected).iter().map(|(p,v)|json!({"path":p,"size":v["size"],"sha256":v["sha256"]})).collect::<Vec<_>>()});
     let known = Known::default();
     let (site, cdn) = known.missing(&expected);
     let unique: BTreeSet<_> = assets.iter().map(|a| a["key"].as_str().unwrap()).collect();

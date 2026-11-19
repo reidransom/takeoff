@@ -8,8 +8,8 @@ use reqwest::blocking::Client;
 use std::time::{Duration, Instant};
 
 pub(crate) fn hint(options: &str, view: &View) -> String {
-    let target = endpoint::shell_quote(&view.target);
-    format!("inspect: takeoff status {options} --branch {target} --upload {}; explicit recovery: takeoff recover {options} --branch {target} --upload {}", view.upload_id, view.upload_id)
+    let branch = endpoint::shell_quote(&view.branch);
+    format!("inspect: takeoff status {options} --branch {branch} --upload {}; explicit recovery: takeoff recover {options} --branch {branch} --upload {}", view.upload_id, view.upload_id)
 }
 pub(crate) fn unresolved(site: &str, view: &View, result: &str) -> PushError {
     PushError::new(
@@ -49,8 +49,9 @@ pub(crate) fn mutate(
     let first = endpoint::json_reply::<View>(endpoint.post(client, &original.route(suffix)));
     let first = match first {
         Ok(reply) => reply,
+        Err(error) if !error.uncertain_transport() => return Err(error),
         Err(_) => endpoint::json_reply(endpoint.get(client, &original.route("")))
-            .map_err(|_| unresolved(&endpoint.options, original, "unknown"))?,
+            .map_err(|error| if error.uncertain_transport() { unresolved(&endpoint.options, original, "unknown") } else { error })?,
     };
     follow(
         &endpoint.options,
@@ -109,7 +110,7 @@ fn follow(
         if remaining.is_zero() {
             return Err(unresolved(site, original, "pending"));
         }
-        reply = observe(remaining).map_err(|_| unresolved(site, original, "unknown"))?;
+        reply = observe(remaining).map_err(|error| if error.uncertain_transport() { unresolved(site, original, "unknown") } else { error })?;
     }
 }
 
@@ -126,9 +127,9 @@ mod tests {
         let operation = "00000000-0000-4000-8000-000000000002";
         let inventory = Inventory {
             manifest: BoundaryManifest {
-                version: 1,
+                version: 2,
                 site: "site".into(),
-                target: "live".into(),
+                branch: "main".into(),
                 deploy_id: upload.into(),
                 files: vec![],
                 private_files: vec![],
@@ -138,10 +139,10 @@ mod tests {
         };
         let digest = inventory_digest(&inventory);
         serde_json::from_value(json!({
-            "version":1,"upload_id":upload,"operation_id":operation,"inventory_id":digest,"manifest_id":deploy_core::transfer::manifest_digest(&inventory.manifest),"website_id":1,"target":"live","expected_generation":0,"state":"completed","expires_at":"2099-01-01T00:00:00Z","reserved_bytes":0,"received":[],"missing_files":[],"inventory":inventory,"provider":[],
-            "publication":{"version":1,"operation_id":operation,"deploy_id":upload,"website_id":1,"target":"live","manifest_id":deploy_core::transfer::manifest_digest(&inventory.manifest),"expected_generation":0,"state":if result=="succeeded" {"committed"} else {"prepared"},"result":result,
+            "version":2,"upload_id":upload,"operation_id":operation,"inventory_id":digest,"manifest_id":deploy_core::transfer::manifest_digest(&inventory.manifest),"website_id":1,"branch":"main","expected_generation":0,"state":"completed","expires_at":"2099-01-01T00:00:00Z","reserved_bytes":0,"received":[],"missing_files":[],"inventory":inventory,"provider":[],
+            "publication":{"version":2,"operation_id":operation,"deploy_id":upload,"website_id":1,"branch":"main","manifest_id":deploy_core::transfer::manifest_digest(&inventory.manifest),"expected_generation":0,"state":if result=="succeeded" {"committed"} else {"prepared"},"result":result,
             "release_id":if result=="succeeded" {json!(1)}else{json!(null)},"generation":if result=="succeeded" {json!(1)}else{json!(null)},
-            "manifest":inventory.manifest,"error":null,"attempt":1}
+            "manifest":inventory.manifest,"error":null,"attempt":1,"original_evidence":null}
         })).unwrap()
     }
     #[test]
@@ -224,5 +225,36 @@ mod tests {
         let mut changed = view("succeeded");
         changed.manifest_id = "f".repeat(64);
         assert!(changed.validate(Some(&original), None).is_err());
+    }
+    #[test]
+    fn old_mixed_and_missing_evidence_responses_fail_closed() {
+        let original = view("succeeded");
+        let value = serde_json::json!({"version":1,"target":"live"});
+        assert!(deploy_core::boundary::strict_json::<View>(&serde_json::to_vec(&value).unwrap()).is_err());
+        let mut mixed = serde_json::to_value(original.publication.as_ref().unwrap()).unwrap();
+        mixed["target"] = json!("live");
+        assert!(serde_json::from_value::<Publication>(mixed).is_err());
+        let mut missing = serde_json::to_value(original.publication.as_ref().unwrap()).unwrap();
+        missing.as_object_mut().unwrap().remove("original_evidence");
+        assert!(serde_json::from_value::<Publication>(missing).is_err());
+        let mut legacy = serde_json::to_value(original.publication.as_ref().unwrap()).unwrap();
+        legacy["version"] = json!(1);
+        let legacy: Publication = serde_json::from_value(legacy).unwrap();
+        assert!(original.validate_publication(&legacy).is_err());
+    }
+    #[test]
+    fn historical_manifest_is_preserved_without_current_rehash_or_success() {
+        let current = view("succeeded");
+        let mut value = serde_json::to_value(current.publication.as_ref().unwrap()).unwrap();
+        let manifest = value["manifest"].as_object_mut().unwrap();
+        manifest.remove("branch");
+        manifest.insert("target".into(), json!("live"));
+        manifest.insert("version".into(), json!(1));
+        value["manifest_id"] = json!("a".repeat(64));
+        value["original_evidence"] = json!({"protocol":"completed_build","version":1,"destination":"live","manifest_id":"a".repeat(64),"request_fingerprint":null,"release_json_sha256":null});
+        let historical: Publication = serde_json::from_value(value.clone()).unwrap();
+        historical.validate_read("site", "main", &current.operation_id).unwrap();
+        assert_eq!(serde_json::to_value(&historical).unwrap(), value);
+        assert!(current.validate_publication(&historical).is_err());
     }
 }

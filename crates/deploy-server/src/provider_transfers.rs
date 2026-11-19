@@ -109,7 +109,7 @@ async fn bound(
     id: &str,
 ) -> Result<Arc<Session>> {
     crate::dash_authorization::Dash::client_header(headers)?;
-    let session = state.sessions.get(website, id).await?;
+    let session = state.session(headers, website, id).await?;
     state
         .authorize_bound(headers, &session, Action::Upload)
         .await?;

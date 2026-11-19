@@ -2,6 +2,7 @@ pub mod credentials;
 mod endpoint;
 pub mod operations;
 mod outcomes;
+mod responses;
 mod source;
 mod transfer;
 mod upload;
@@ -18,6 +19,9 @@ pub struct PushError {
     source: Box<dyn Error + Send + Sync>,
 }
 impl PushError {
+    pub(crate) fn uncertain_transport(&self) -> bool {
+        self.path == Path::new("HTTP") && matches!(self.source.to_string().as_str(), "transport unavailable or timed out" | "response interrupted")
+    }
     fn new(path: impl AsRef<Path>, source: impl Into<Box<dyn Error + Send + Sync>>) -> Self {
         Self {
             path: path.as_ref().to_owned(),
@@ -47,7 +51,7 @@ pub struct PushSummary {
 #[derive(Debug)]
 pub struct PushOptions {
     pub site: String,
-    pub target: String,
+    pub branch: String,
     pub cdn_prefixes: Vec<String>,
     pub concurrency: usize,
     pub api_key_env: Option<String>,
@@ -73,7 +77,8 @@ pub fn dry_run_directory(
     let endpoint = endpoint::Endpoint::daemon(base_url, &options.site, &token)?;
     let summary: DryRunSummary =
         endpoint::json(endpoint.post(&endpoint::client()?, "plan").json(&request))?;
-    if summary.version != 1 {
+    if summary.version != 2 || summary.missing_bytes > deploy_core::boundary::MAX_SAFE_INTEGER
+        || summary.added.iter().chain(&summary.changed).chain(&summary.removed).any(|p| deploy_core::validate_relative_path(p).is_err()) {
         return Err(PushError::new("takeoffd", "unsupported comparison version"));
     }
     Ok(summary)

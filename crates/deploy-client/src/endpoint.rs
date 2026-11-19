@@ -64,10 +64,10 @@ impl<'a> Endpoint<'a> {
         format!("{}/{suffix}", self.root)
     }
     pub fn get(&self, client: &Client, suffix: &str) -> RequestBuilder {
-        client.get(self.route(suffix)).bearer_auth(self.token)
+        client.get(self.route(suffix)).bearer_auth(self.token).header("X-Website-Protocol-Version", "2")
     }
     pub fn post(&self, client: &Client, suffix: &str) -> RequestBuilder {
-        client.post(self.route(suffix)).bearer_auth(self.token)
+        client.post(self.route(suffix)).bearer_auth(self.token).header("X-Website-Protocol-Version", "2")
     }
 }
 pub(crate) fn shell_quote(value: &str) -> String {
@@ -109,22 +109,7 @@ pub(crate) fn json_reply<T: DeserializeOwned>(
         return Err(PushError::new("HTTP", "response exceeds byte limit"));
     }
     if !status.is_success() {
-        // Never echo arbitrary server bodies or transport URLs.
-        let value: serde_json::Value = strict_json(&bytes).unwrap_or_default();
-        if let Ok(error) =
-            serde_json::from_value::<deploy_core::boundary::BoundaryError>(value["error"].clone())
-        {
-            if deploy_core::publication::validate_safe_error(&error).is_ok() {
-                return Err(PushError::new(
-                    "HTTP",
-                    serde_json::to_string(&error).expect("safe JSON"),
-                ));
-            }
-        }
-        return Err(PushError::new(
-            "HTTP",
-            format!("request rejected: HTTP {}", status.as_u16()),
-        ));
+        return Err(rejection(&bytes, status));
     }
     strict_json(&bytes)
         .map(|value| (value, retry_after))
@@ -135,10 +120,7 @@ pub(crate) fn empty(request: RequestBuilder) -> Result<(), PushError> {
         .send()
         .map_err(|_| PushError::new("HTTP", "transport unavailable or timed out"))?;
     if response.status() != reqwest::StatusCode::NO_CONTENT {
-        return Err(PushError::new(
-            "HTTP",
-            format!("request rejected: HTTP {}", response.status().as_u16()),
-        ));
+        return Err(response_error(response));
     }
     Ok(())
 }
@@ -171,4 +153,44 @@ mod tests {
             "https://example.test/api/v2/websites/site/manifest"
         );
     }
+    #[test]
+    fn every_json_and_bodyless_request_declares_revision_two() {
+        let client = client().unwrap();
+        for endpoint in [Endpoint::dash("https://example.test", "site", "token").unwrap(), Endpoint::daemon("https://example.test", "site", "token").unwrap()] {
+            for request in [endpoint.get(&client, "uploads/id"), endpoint.post(&client, "uploads/id/recover")] {
+                let request = request.build().unwrap();
+                assert_eq!(request.headers()["x-website-protocol-version"], "2");
+                assert_eq!(request.headers()["authorization"], "Bearer token");
+            }
+        }
+    }
+    #[test]
+    fn safe_error_details_require_an_exact_revision_two_envelope() {
+        let value = serde_json::json!({"version":2,"error":{"code":"branch_unavailable","stage":"authorization","message":"Branch unavailable","details":{"reason":"obsolete_branch"}}});
+        let error = rejection(&serde_json::to_vec(&value).unwrap(), reqwest::StatusCode::CONFLICT);
+        assert!(error.to_string().contains("obsolete_branch"));
+        let mut old = value.clone(); old["version"] = serde_json::json!(1);
+        assert!(!rejection(&serde_json::to_vec(&old).unwrap(), reqwest::StatusCode::CONFLICT).to_string().contains("obsolete_branch"));
+        let mut mixed = value; mixed["target"] = serde_json::json!("live");
+        assert!(!rejection(&serde_json::to_vec(&mixed).unwrap(), reqwest::StatusCode::CONFLICT).to_string().contains("obsolete_branch"));
+    }
+}
+fn rejection(bytes: &[u8], status: reqwest::StatusCode) -> PushError {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ErrorEnvelope { version: u64, error: deploy_core::boundary::BoundaryError }
+    if let Ok(envelope) = strict_json::<ErrorEnvelope>(bytes) {
+        if envelope.version == 2 && deploy_core::publication::validate_safe_error(&envelope.error).is_ok() {
+            return PushError::new("HTTP", serde_json::to_string(&envelope.error).expect("safe JSON"));
+        }
+    }
+    PushError::new("HTTP", format!("request rejected: HTTP {}", status.as_u16()))
+}
+pub(crate) fn response_error(response: reqwest::blocking::Response) -> PushError {
+    let status = response.status();
+    let mut bytes = Vec::new();
+    if response.take(MAX_RESPONSE + 1).read_to_end(&mut bytes).is_err() || bytes.len() as u64 > MAX_RESPONSE {
+        return rejection(&[], status);
+    }
+    rejection(&bytes, status)
 }

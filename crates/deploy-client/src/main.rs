@@ -141,7 +141,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             print_json(&operations::releases(
                 &c.url,
                 &c.site,
-                &c.target,
+                &c.branch,
                 c.api_key_env.as_deref(),
             )?)?;
         }
@@ -151,7 +151,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 print_json(&operations::upload_status(
                     &c.url,
                     &c.site,
-                    &c.target,
+                    &c.branch,
                     &upload.to_string(),
                     c.api_key_env.as_deref(),
                 )?)?;
@@ -165,7 +165,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 print_json(&operations::status(
                     &c.url,
                     &c.site,
-                    &c.target,
+                    &c.branch,
                     &id.to_string(),
                     rollback,
                     c.api_key_env.as_deref(),
@@ -178,7 +178,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 print_json(&operations::recover(
                     &c.url,
                     &c.site,
-                    &c.target,
+                    &c.branch,
                     &publication.to_string(),
                     &args.deploy.expect("required deploy").to_string(),
                     args.manifest.as_deref().expect("required manifest"),
@@ -188,7 +188,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 print_json(&operations::recover_upload(
                     &c.url,
                     &c.site,
-                    &c.target,
+                    &c.branch,
                     &args.upload.expect("required upload").to_string(),
                     c.api_key_env.as_deref(),
                 )?)?;
@@ -204,8 +204,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 &c.url,
                 &c.site,
                 &operations::RollbackRequest {
+                    version: 2,
                     operation_id: &id,
-                    target: &c.target,
+                    branch: &c.branch,
                     release_id: args.release,
                     expected_generation: args.expected_generation,
                 },
@@ -244,7 +245,7 @@ mod tests {
         let Command::Push(args) = parse(&[
             "--site=example",
             "--target=dev",
-            "--branch=live",
+            "--branch=main",
             "--directory=output",
             "--url=https://dash.dev.example",
             "--cdn-prefix=media/",
@@ -256,7 +257,7 @@ mod tests {
         };
         assert_eq!(args.site.as_deref(), Some("example"));
         assert_eq!(args.target.as_deref(), Some("dev"));
-        assert_eq!(args.branch.as_deref(), Some("live"));
+        assert_eq!(args.branch.as_deref(), Some("main"));
         assert_eq!(
             args.directory.as_deref(),
             Some(std::path::Path::new("output"))
@@ -352,7 +353,7 @@ mod tests {
         for values in [
             vec!["--site", "example", "releases"],
             vec!["--target", "dev", "push"],
-            vec!["--branch", "live", "push"],
+            vec!["--branch", "main", "push"],
             vec!["--url", "https://dash.dev.example", "releases"],
             vec!["--directory", "output", "releases"],
             vec!["output", "releases"],
@@ -415,7 +416,7 @@ mod tests {
             let resolved = args.resolve(cwd.path()).unwrap();
             assert_eq!(resolved.url, "https://configured.example");
             assert_eq!(resolved.options.site, "configured");
-            assert_eq!(resolved.options.target, "preview");
+            assert_eq!(resolved.options.branch, "preview");
             assert_eq!(resolved.directory, cwd.path().join("output"));
             assert_eq!(resolved.options.cdn_prefixes, ["media/"]);
 
@@ -426,7 +427,7 @@ mod tests {
                 "--site",
                 "explicit",
                 "--branch",
-                "live",
+                "main",
                 "--directory",
                 "explicit-output",
                 "--no-cdn",
@@ -437,7 +438,7 @@ mod tests {
             let resolved = args.resolve(cwd.path()).unwrap();
             assert_eq!(resolved.url, "https://explicit.example");
             assert_eq!(resolved.options.site, "explicit");
-            assert_eq!(resolved.options.target, "live");
+            assert_eq!(resolved.options.branch, "main");
             assert_eq!(resolved.directory, cwd.path().join("explicit-output"));
             assert!(resolved.options.cdn_prefixes.is_empty());
         }
@@ -456,11 +457,11 @@ mod tests {
                     "--site",
                     "explicit",
                     "--branch",
-                    "live",
+                    "main",
                 ],
                 "https://explicit.example",
                 "explicit",
-                "live",
+                "main",
             ),
         ] {
             let Command::Releases(args) = parse(&values).unwrap().into_command() else {
@@ -469,7 +470,7 @@ mod tests {
             let connection = args.resolve(cwd.path()).unwrap();
             assert_eq!(connection.url, url);
             assert_eq!(connection.site, site);
-            assert_eq!(connection.target, target);
+            assert_eq!(connection.branch, target);
         }
     }
 }

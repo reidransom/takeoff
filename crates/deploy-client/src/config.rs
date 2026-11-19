@@ -126,7 +126,7 @@ pub(super) struct ConnectionArgs {
 pub(super) struct Connection {
     pub url: String,
     pub site: String,
-    pub target: String,
+    pub branch: String,
     pub api_key_env: Option<String>,
 }
 impl ConnectionArgs {
@@ -152,7 +152,7 @@ impl ConnectionArgs {
                 None => deploy_client::credentials::default_url().map_err(str::to_owned)?,
             },
             site,
-            target: match self.branch.or(config.branch) {
+            branch: match self.branch.or(config.branch) {
                 Some(branch) => branch,
                 None => git_branch(cwd)?,
             },
@@ -243,7 +243,7 @@ impl PushArgs {
             url: connection.url,
             options: PushOptions {
                 site: connection.site,
-                target: connection.target,
+                branch: connection.branch,
                 cdn_prefixes,
                 concurrency: self.concurrency as usize,
                 api_key_env: connection.api_key_env,
@@ -342,7 +342,7 @@ unknown = { nested = true }
 [takeoff.default]
 url = "https://production.example"
 site = "production"
-branch = "live"
+branch = "main"
 directory = "production-output"
 cdn_prefixes = ["production/"]
 [takeoff.dev]
@@ -358,7 +358,7 @@ cdn_prefixes = ["media/", "scripts/"]
                 vec![],
                 "https://production.example",
                 "production",
-                "live",
+                "main",
                 "production-output",
                 vec!["production/"],
             ),
@@ -366,7 +366,7 @@ cdn_prefixes = ["media/", "scripts/"]
                 vec!["--target", "default"],
                 "https://production.example",
                 "production",
-                "live",
+                "main",
                 "production-output",
                 vec!["production/"],
             ),
@@ -382,13 +382,13 @@ cdn_prefixes = ["media/", "scripts/"]
             let resolved = args(&flags).resolve(&cwd).unwrap();
             assert_eq!(resolved.url, url);
             assert_eq!(resolved.options.site, site);
-            assert_eq!(resolved.options.target, branch);
+            assert_eq!(resolved.options.branch, branch);
             assert_eq!(resolved.directory, cwd.join(directory));
             assert_eq!(resolved.options.cdn_prefixes, prefixes);
             let connection = connection_args(&flags).resolve(&cwd).unwrap();
             assert_eq!(connection.url, url);
             assert_eq!(connection.site, site);
-            assert_eq!(connection.target, branch);
+            assert_eq!(connection.branch, branch);
         }
         let flags = [
             "--target",
@@ -403,13 +403,13 @@ cdn_prefixes = ["media/", "scripts/"]
         let connection = connection_args(&flags).resolve(&cwd).unwrap();
         assert_eq!(connection.url, "http://localhost/v0");
         assert_eq!(connection.site, "explicit");
-        assert_eq!(connection.target, "release");
+        assert_eq!(connection.branch, "release");
         let mut push_flags = flags.to_vec();
         push_flags.extend(["output", "--cdn-prefix", "one/", "--cdn-prefix", "two/"]);
         let resolved = args(&push_flags).resolve(&cwd).unwrap();
         assert_eq!(resolved.url, connection.url);
         assert_eq!(resolved.options.site, connection.site);
-        assert_eq!(resolved.options.target, connection.target);
+        assert_eq!(resolved.options.branch, connection.branch);
         assert_eq!(resolved.directory, cwd.join("output"));
         assert_eq!(resolved.options.cdn_prefixes, ["one/", "two/"]);
     }
@@ -423,7 +423,7 @@ cdn_prefixes = ["media/", "scripts/"]
 [takeoff.default]
 url = "https://production.example"
 site = "production"
-branch = "live"
+branch = "main"
 directory = "production-output"
 cdn_prefixes = ["production/"]
 [takeoff.dev]
@@ -435,13 +435,13 @@ cdn_prefixes = ["production/"]
             deploy_client::credentials::default_url().unwrap()
         );
         assert_eq!(resolved.options.site, "project-name");
-        assert_eq!(resolved.options.target, "feature/initial");
+        assert_eq!(resolved.options.branch, "feature/initial");
         assert_eq!(resolved.directory, cwd.join("./_site"));
         assert_eq!(resolved.options.cdn_prefixes, ["assets/"]);
         let connection = connection_args(&["--target", "dev"]).resolve(&cwd).unwrap();
         assert_eq!(connection.url, resolved.url);
         assert_eq!(connection.site, resolved.options.site);
-        assert_eq!(connection.target, resolved.options.target);
+        assert_eq!(connection.branch, resolved.options.branch);
     }
 
     #[test]
@@ -458,21 +458,21 @@ cdn_prefixes = ["production/"]
             assert_eq!(explicit.url, implicit.url);
             assert_eq!(explicit.directory, implicit.directory);
             assert_eq!(explicit.options.site, implicit.options.site);
-            assert_eq!(explicit.options.target, "feature/initial");
+            assert_eq!(explicit.options.branch, "feature/initial");
             assert_eq!(explicit.options.cdn_prefixes, implicit.options.cdn_prefixes);
             let connection = connection_args(&["--target", "default"])
                 .resolve(&cwd)
                 .unwrap();
             assert_eq!(connection.url, implicit.url);
             assert_eq!(connection.site, implicit.options.site);
-            assert_eq!(connection.target, implicit.options.target);
+            assert_eq!(connection.branch, implicit.options.branch);
         }
     }
 
     #[test]
     fn unknown_environment_errors_even_with_all_cli_overrides() {
         let (_root, cwd) = project();
-        config(&cwd, "[takeoff.default]\nbranch = 'live'\n");
+        config(&cwd, "[takeoff.default]\nbranch = 'main'\n");
         let flags = [
             "--target",
             "missing",
@@ -494,13 +494,13 @@ cdn_prefixes = ["production/"]
         let (_root, cwd) = repository();
         // Matching tags must not turn the branch into heads/feature/initial.
         git(&cwd, &["tag", "feature/initial"]);
-        for branch in ["feature/initial", "release-candidate"] {
-            if branch == "release-candidate" {
+        for branch in ["feature/initial", "main", "release-candidate"] {
+            if branch != "feature/initial" {
                 git(&cwd, &["switch", "-c", branch]);
             }
-            assert_eq!(args(&[]).resolve(&cwd).unwrap().options.target, branch);
+            assert_eq!(args(&[]).resolve(&cwd).unwrap().options.branch, branch);
             assert_eq!(
-                ConnectionArgs::default().resolve(&cwd).unwrap().target,
+                ConnectionArgs::default().resolve(&cwd).unwrap().branch,
                 branch
             );
         }
@@ -527,23 +527,23 @@ cdn_prefixes = ["production/"]
                     .resolve(&cwd)
                     .unwrap()
                     .options
-                    .target,
+                    .branch,
                 "explicit"
             );
             assert_eq!(
                 connection_args(&["--branch", "explicit"])
                     .resolve(&cwd)
                     .unwrap()
-                    .target,
+                    .branch,
                 "explicit"
             );
             config(&cwd, "[takeoff.default]\nbranch = 'configured'\n");
             assert_eq!(
-                args(&[]).resolve(&cwd).unwrap().options.target,
+                args(&[]).resolve(&cwd).unwrap().options.branch,
                 "configured"
             );
             assert_eq!(
-                ConnectionArgs::default().resolve(&cwd).unwrap().target,
+                ConnectionArgs::default().resolve(&cwd).unwrap().branch,
                 "configured"
             );
             assert_eq!(
@@ -551,14 +551,14 @@ cdn_prefixes = ["production/"]
                     .resolve(&cwd)
                     .unwrap()
                     .options
-                    .target,
+                    .branch,
                 "override"
             );
             assert_eq!(
                 connection_args(&["--branch", "override"])
                     .resolve(&cwd)
                     .unwrap()
-                    .target,
+                    .branch,
                 "override"
             );
         }
@@ -569,18 +569,18 @@ cdn_prefixes = ["production/"]
         let (_root, repository) = repository();
         config(
             &repository,
-            "[takeoff.default]\nsite = 'parent'\nbranch = 'live'\ndirectory = 'parent-output'\ncdn_prefixes = []\n",
+            "[takeoff.default]\nsite = 'parent'\nbranch = 'main'\ndirectory = 'parent-output'\ncdn_prefixes = []\n",
         );
         let cwd = repository.join("nested-site");
         std::fs::create_dir(&cwd).unwrap();
         let resolved = args(&[]).resolve(&cwd).unwrap();
         assert_eq!(resolved.options.site, "nested-site");
-        assert_eq!(resolved.options.target, "feature/initial");
+        assert_eq!(resolved.options.branch, "feature/initial");
         assert_eq!(resolved.directory, cwd.join("./_site"));
         assert_eq!(resolved.options.cdn_prefixes, ["assets/"]);
         let connection = ConnectionArgs::default().resolve(&cwd).unwrap();
         assert_eq!(connection.site, "nested-site");
-        assert_eq!(connection.target, "feature/initial");
+        assert_eq!(connection.branch, "feature/initial");
     }
 
     #[test]
@@ -590,7 +590,7 @@ cdn_prefixes = ["production/"]
         std::fs::create_dir(&output).unwrap();
         config(
             &output,
-            "[takeoff.default]\nsite = 'output'\nbranch = 'live'\n",
+            "[takeoff.default]\nsite = 'output'\nbranch = 'main'\n",
         );
         for values in [
             vec!["different-site"],
@@ -599,7 +599,7 @@ cdn_prefixes = ["production/"]
             let resolved = args(&values).resolve(&cwd).unwrap();
             assert_eq!(resolved.directory, output);
             assert_eq!(resolved.options.site, "project-name");
-            assert_eq!(resolved.options.target, "feature/initial");
+            assert_eq!(resolved.options.branch, "feature/initial");
         }
     }
 
@@ -628,7 +628,7 @@ cdn_prefixes = ["production/"]
         for prefixes in ["[]", "['configured/']"] {
             config(
                 &cwd,
-                &format!("[takeoff.default]\nbranch = 'live'\ncdn_prefixes = {prefixes}\n"),
+                &format!("[takeoff.default]\nbranch = 'main'\ncdn_prefixes = {prefixes}\n"),
             );
             let configured = args(&[]).resolve(&cwd).unwrap();
             assert_eq!(configured.options.cdn_prefixes.is_empty(), prefixes == "[]");
@@ -656,7 +656,7 @@ cdn_prefixes = ["production/"]
         for basename in ["Uppercase", "has space", "-leading", "trailing."] {
             let cwd = root.path().join(basename);
             std::fs::create_dir(&cwd).unwrap();
-            config(&cwd, "[takeoff.default]\nbranch = 'live'\n");
+            config(&cwd, "[takeoff.default]\nbranch = 'main'\n");
             assert!(args(&[]).resolve(&cwd).err().unwrap().contains("--site"));
             assert!(ConnectionArgs::default().resolve(&cwd).is_err());
             assert_eq!(
@@ -680,7 +680,7 @@ cdn_prefixes = ["production/"]
             .path()
             .join(std::ffi::OsString::from_vec(vec![b'a', 0xff]));
         std::fs::create_dir(&cwd).unwrap();
-        config(&cwd, "[takeoff.default]\nbranch = 'live'\n");
+        config(&cwd, "[takeoff.default]\nbranch = 'main'\n");
         assert!(args(&[]).resolve(&cwd).is_err());
         assert!(ConnectionArgs::default().resolve(&cwd).is_err());
         assert_eq!(
@@ -699,7 +699,7 @@ cdn_prefixes = ["production/"]
         for field in ["site", "directory"] {
             config(
                 &cwd,
-                &format!("[takeoff.default]\nbranch = 'live'\n{field} = ''\n"),
+                &format!("[takeoff.default]\nbranch = 'main'\n{field} = ''\n"),
             );
             assert!(args(&[]).resolve(&cwd).is_err());
             assert!(args(&["--site", "valid", "--directory", "output"])
@@ -708,7 +708,7 @@ cdn_prefixes = ["production/"]
         }
         config(
             &cwd,
-            "[takeoff.default]\nbranch = 'live'\nsite = 'configured'\n",
+            "[takeoff.default]\nbranch = 'main'\nsite = 'configured'\n",
         );
         assert!(connection_args(&["--site", ""]).resolve(&cwd).is_err());
         assert!(args(&["--site", ""]).resolve(&cwd).is_err());
@@ -729,7 +729,7 @@ cdn_prefixes = ["production/"]
         use std::error::Error;
 
         let (_root, cwd) = project();
-        config(&cwd, "[takeoff.default]\nbranch = 'live'\n");
+        config(&cwd, "[takeoff.default]\nbranch = 'main'\n");
         let resolved = args(&[]).resolve(&cwd).unwrap();
         let error =
             deploy_client::dry_run_directory(&resolved.directory, &resolved.url, &resolved.options)
@@ -752,7 +752,7 @@ cdn_prefixes = ["production/"]
             "[tool.takeoff]\n",
             "[tool.takeoff]\nbranch = 'secret-value'\n",
             "[tool]\ntakeoff = []\n",
-            "[tool.takeoff]\ntarget = 'old'\n[takeoff.default]\nbranch = 'live'\n",
+            "[tool.takeoff]\ntarget = 'old'\n[takeoff.default]\nbranch = 'main'\n",
         ] {
             config(&cwd, text);
             let error = args(&["--branch", "explicit"]).resolve(&cwd).err().unwrap();
@@ -777,7 +777,7 @@ cdn_prefixes = ["production/"]
             std::fs::write(cwd.join("deploy.toml"), legacy).unwrap();
             let resolved = args(&[]).resolve(&cwd).unwrap();
             assert_eq!(resolved.options.site, "project-name");
-            assert_eq!(resolved.options.target, "feature/initial");
+            assert_eq!(resolved.options.branch, "feature/initial");
             assert_eq!(
                 ConnectionArgs::default().resolve(&cwd).unwrap().site,
                 "project-name"

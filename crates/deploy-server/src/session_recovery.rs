@@ -43,8 +43,6 @@ fn load(root: &File, id: &str, limits: &Limits) -> io::Result<Option<(File, Reco
                     "unbound session contains payload evidence",
                 ));
             }
-            storage::remove_tree(root, id)?;
-            root.sync_all()?;
             return Ok(None);
         }
         Err(e) => return Err(e),
@@ -58,7 +56,9 @@ fn load(root: &File, id: &str, limits: &Limits) -> io::Result<Option<(File, Reco
     if bytes.len() > maximum {
         return Err(io::Error::other("oversized session record"));
     }
-    let mut record: Record = strict_json(&bytes).map_err(io::Error::other)?;
+    let mut record: Record = strict_json(&bytes).map_err(|_| io::Error::other(
+        "incompatible session record: inspect offline and archive byte-for-byte outside the active transfer root",
+    ))?;
     validate_record(id, &mut record).map_err(io::Error::other)?;
     Ok(Some((directory, record)))
 }
@@ -96,9 +96,24 @@ fn account(directory: &File, sites: &File, record: &mut Record) -> io::Result<()
 impl Sessions {
     pub fn open(root: &File, sites: &File, limits: Limits) -> io::Result<Self> {
         let root = storage::subdirectory(root, "sessions")?;
+        // Validate every persisted binding before any accounting, rewriting or
+        // orphan cleanup. A later incompatible record must leave earlier ones intact.
+        let loaded = storage::directories(&root)?.into_iter()
+            .map(|id| load(&root, &id, &limits).map(|record| (id, record)))
+            .collect::<io::Result<Vec<_>>>()?;
+        let mut operations = std::collections::BTreeSet::new();
+        for (_, loaded) in &loaded {
+            if let Some((_, record)) = loaded {
+                if !operations.insert(&record.operation_id) {
+                    return Err(io::Error::other("duplicate stored publication identity"));
+                }
+            }
+        }
         let mut entries = BTreeMap::new();
-        for id in storage::directories(&root)? {
-            let Some((directory, mut record)) = load(&root, &id, &limits)? else {
+        for (id, loaded) in loaded {
+            let Some((directory, mut record)) = loaded else {
+                storage::remove_tree(&root, &id)?;
+                root.sync_all()?;
                 continue;
             };
             account(&directory, sites, &mut record)?;
@@ -131,18 +146,30 @@ impl Sessions {
 }
 fn validate_record(id: &str, record: &mut Record) -> std::result::Result<(), &'static str> {
     let b = &record.binding;
-    if record.version != 1
-        || record.upload_id != id
+    if record.version != 2 {
+        return Err("unsupported session revision: inspect offline and archive outside the active transfer root");
+    }
+    if record.upload_id != id
         || !valid_uuid(&record.operation_id)
         || record.operation_id == id
         || record.submission_started && record.state != UploadState::Completed
         || b.user_id == 0
         || b.website_id == 0
-        || b.target != record.request.target
+        || b.user_id > MAX_SAFE_INTEGER
+        || b.website_id > MAX_SAFE_INTEGER
+        || b.expected_generation > MAX_SAFE_INTEGER
+        || record.expires_at > 253402300799
+        || record.metadata_bytes > MAX_SAFE_INTEGER
+        || record.cleanup_complete && record.reserved_bytes != 0
+        || !record.request.files.windows(2).all(|w| w[0].path < w[1].path)
+        || !record.request.cdn_blobs.windows(2).all(|w| w[0].path < w[1].path)
+        || b.branch != record.request.branch
         || record.reserved_bytes > MAX_SAFE_INTEGER
     {
         return Err("invalid stored session binding");
     }
+    crate::dash_authorization::validate_policy(&b.website, &b.storage_policy)
+        .map_err(|_| "invalid stored storage policy")?;
     let bytes =
         validate_upload(&b.website, &mut record.request).map_err(|_| "invalid stored inventory")?;
     let inventory = prepare_inventory(&b.website, id, &mut record.request, &b.storage_policy)

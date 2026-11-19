@@ -18,6 +18,21 @@ pub fn validate_site(site: &str) -> Result<(), PathError> {
     Ok(())
 }
 
+/// External publication identity, deliberately distinct from a site slug.
+pub fn validate_branch(branch: &str) -> Result<(), PathError> {
+    let bytes = branch.as_bytes();
+    if branch == "live"
+        || bytes.is_empty()
+        || bytes.len() > 32
+        || !bytes[0].is_ascii_lowercase()
+        || !bytes[bytes.len() - 1].is_ascii_alphanumeric()
+        || !bytes.iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+    {
+        return Err(PathError("invalid publication branch"));
+    }
+    Ok(())
+}
+
 pub fn validate_digest(digest: &str) -> Result<(), PathError> {
     if digest.len() != 64
         || !digest

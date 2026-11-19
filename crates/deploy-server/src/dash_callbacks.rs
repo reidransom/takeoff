@@ -21,7 +21,7 @@ struct Publish<'a> {
     version: u64,
     operation_id: &'a str,
     deploy_id: &'a str,
-    target: &'a str,
+    branch: &'a str,
     expected_generation: u64,
     manifest_id: &'a str,
     manifest: &'a BoundaryManifest,
@@ -55,7 +55,7 @@ fn expectation(record: &Record) -> PublicationExpectation<'_> {
         operation_id: &record.operation_id,
         deploy_id: &record.upload_id,
         website_id: record.binding.website_id,
-        target: &record.binding.target,
+        branch: &record.binding.branch,
         manifest_id: &record.manifest_id,
         expected_generation: record.binding.expected_generation,
         manifest: &record.inventory.manifest,
@@ -145,6 +145,7 @@ impl Dash {
         let mut request = self
             .client
             .request(method, url)
+            .header("x-website-protocol-version", "2")
             .header(
                 "x-dash-service-authorization",
                 self.service_authorization.clone(),
@@ -163,10 +164,10 @@ impl Dash {
                 Some(headers),
             )?
             .json(&Publish {
-                version: 1,
+                version: 2,
                 operation_id: &record.operation_id,
                 deploy_id: &record.upload_id,
-                target: &record.binding.target,
+                branch: &record.binding.branch,
                 expected_generation: record.binding.expected_generation,
                 manifest_id: &record.manifest_id,
                 manifest: &record.inventory.manifest,
@@ -196,7 +197,7 @@ impl Dash {
         let request = self
             .publication_request(Method::POST, url, Some(headers))?
             .json(&Recovery {
-                version: 1,
+                version: 2,
                 deploy_id: &record.upload_id,
                 manifest_id: &record.manifest_id,
             });
@@ -219,9 +220,9 @@ mod tests {
 
     fn manifest() -> BoundaryManifest {
         BoundaryManifest {
-            version: 1,
+            version: 2,
             site: "example".into(),
-            target: "live".into(),
+            branch: "main".into(),
             deploy_id: DEPLOY.into(),
             files: vec![],
             private_files: vec![],
@@ -234,7 +235,7 @@ mod tests {
             operation_id: OPERATION,
             deploy_id: DEPLOY,
             website_id: 42,
-            target: "live",
+            branch: "main",
             manifest_id: digest,
             expected_generation: 3,
             manifest,
@@ -243,10 +244,10 @@ mod tests {
 
     fn outcome() -> Value {
         let manifest = manifest();
-        json!({"version":1,"operation_id":OPERATION,"deploy_id":DEPLOY,"website_id":42,
-            "target":"live","manifest_id":manifest_digest(&manifest),"expected_generation":3,
+        json!({"version":2,"operation_id":OPERATION,"deploy_id":DEPLOY,"website_id":42,
+            "branch":"main","manifest_id":manifest_digest(&manifest),"expected_generation":3,
             "state":"committed","result":"succeeded","release_id":101,"generation":4,
-            "manifest":manifest,"error":null,"attempt":1})
+            "manifest":manifest,"error":null,"attempt":1,"original_evidence":null})
     }
 
     #[test]
@@ -254,10 +255,10 @@ mod tests {
         let manifest = manifest();
         let digest = manifest_digest(&manifest);
         let publish = serde_json::to_value(Publish {
-            version: 1,
+            version: 2,
             operation_id: OPERATION,
             deploy_id: DEPLOY,
-            target: "live",
+            branch: "main",
             expected_generation: 3,
             manifest_id: &digest,
             manifest: &manifest,
@@ -265,17 +266,17 @@ mod tests {
         .unwrap();
         assert_eq!(
             publish,
-            json!({"version":1,"operation_id":OPERATION,"deploy_id":DEPLOY,
-            "target":"live","expected_generation":3,"manifest_id":digest,"manifest":manifest})
+            json!({"version":2,"operation_id":OPERATION,"deploy_id":DEPLOY,
+            "branch":"main","expected_generation":3,"manifest_id":digest,"manifest":manifest})
         );
         assert_eq!(
             serde_json::to_value(Recovery {
-                version: 1,
+                version: 2,
                 deploy_id: DEPLOY,
                 manifest_id: &digest,
             })
             .unwrap(),
-            json!({"version":1,"deploy_id":DEPLOY,"manifest_id":digest})
+            json!({"version":2,"deploy_id":DEPLOY,"manifest_id":digest})
         );
     }
 
@@ -356,7 +357,7 @@ mod tests {
             )
             .is_err());
         }
-        let denial = br#"{"version":1,"error":{"code":"identity_conflict","stage":"build","message":"Publication identity conflicts","details":{"reason":"request_changed"}}}"#;
+        let denial = br#"{"version":2,"error":{"code":"identity_conflict","stage":"build","message":"Publication identity conflicts","details":{"reason":"request_changed"}}}"#;
         let error =
             publication_response(StatusCode::CONFLICT, denial, &expected, false).unwrap_err();
         assert_eq!(error.body.message, "Publication identity conflicts");
@@ -451,20 +452,21 @@ mod tests {
             bounded_response(
                 dash.publication_request(Method::POST, url, user.then_some(&headers))
                     .unwrap()
-                    .json(&json!({"version":1})),
+                    .json(&json!({"version":2})),
             )
             .await
             .unwrap();
             let request = String::from_utf8(request.await.unwrap()).unwrap();
             let head = request.to_ascii_lowercase();
             assert!(!head.contains("x-dash-service-id:"));
+            assert!(head.contains("x-website-protocol-version: 2\r\n"));
             assert!(head.contains("x-dash-service-authorization: bearer synthetic-service-secret-at-least-32-bytes\r\n"));
             assert!(!head.contains("x-takeoff-"));
             assert_eq!(
                 head.contains("\r\nauthorization: bearer current-client-token\r\n"),
                 user
             );
-            assert_eq!(request.split("\r\n\r\n").nth(1).unwrap(), "{\"version\":1}");
+            assert_eq!(request.split("\r\n\r\n").nth(1).unwrap(), "{\"version\":2}");
             task.await.unwrap();
         }
         let (url, request, task) = fixture(b"HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:1/stolen\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()).await;
@@ -516,5 +518,49 @@ mod tests {
         );
         request.await.unwrap();
         task.await.unwrap();
+    }
+    #[test]
+    fn callbacks_reject_incomplete_mixed_or_historical_current_operation_envelopes() {
+        let manifest = manifest();
+        let digest = manifest_digest(&manifest);
+        let expected = expected(&manifest, &digest);
+        let mut invalid = Vec::new();
+        for field in ["original_evidence", "manifest", "manifest_id", "generation", "release_id", "error"] {
+            let mut value = outcome();
+            value.as_object_mut().unwrap().remove(field);
+            invalid.push(value);
+        }
+        for (pointer, replacement) in [
+            ("/version", json!(1)), ("/version", json!(true)),
+            ("/branch", json!("preview")), ("/manifest/version", json!(1)),
+            ("/manifest/branch", json!("preview")), ("/manifest_id", Value::Null),
+            ("/manifest", Value::Null), ("/manifest/files", Value::Null),
+            ("/manifest/private_files", Value::Null), ("/attempt", json!(0)),
+            ("/generation", json!(true)), ("/website_id", json!(9007199254740992u64)),
+            ("/original_evidence", json!({"protocol":"completed_build","version":1,"destination":"live",
+                "manifest_id":digest,"request_fingerprint":null,"release_json_sha256":null})),
+        ] {
+            let mut value = outcome();
+            *value.pointer_mut(pointer).unwrap() = replacement;
+            invalid.push(value);
+        }
+        let mut mixed = outcome();
+        mixed["target"] = json!("live");
+        invalid.push(mixed);
+        let mut historical = outcome();
+        historical["manifest"]["target"] = json!("live");
+        historical["manifest"]["version"] = json!(1);
+        historical["manifest"].as_object_mut().unwrap().remove("branch");
+        invalid.push(historical);
+        for value in invalid {
+            for inspecting in [true, false] {
+                assert_eq!(publication_response(StatusCode::OK,
+                    &serde_json::to_vec(&value).unwrap(), &expected, inspecting)
+                    .unwrap_err().body.code, "publication_unavailable", "{value}");
+            }
+        }
+        let bytes = serde_json::to_string(&outcome()).unwrap()
+            .replacen("\"version\":2", "\"version\":2,\"version\":2", 1);
+        assert!(publication_response(StatusCode::OK, bytes.as_bytes(), &expected, true).is_err());
     }
 }

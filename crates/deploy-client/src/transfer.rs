@@ -88,6 +88,7 @@ fn once(
     let response = client
         .put(endpoint.route(&slice.route))
         .bearer_auth(endpoint.token)
+        .header("X-Website-Protocol-Version", "2")
         .header("content-type", "application/octet-stream")
         .body(Body::sized(
             Reader {
@@ -99,7 +100,8 @@ fn once(
         .send()
         .map_err(|e| PushError::new(slice.path, e.without_url()))?;
     if response.status() != StatusCode::NO_CONTENT {
-        return Err(PushError::new(slice.path, HttpFailure(response.status())));
+        let status = response.status();
+        return Err(PushError::new(slice.path, HttpFailure(status, crate::endpoint::response_error(response))));
     }
     if count.load(Ordering::Relaxed) != slice.length {
         return Err(PushError::new(slice.path, "short source slice"));
@@ -107,10 +109,10 @@ fn once(
     Ok(())
 }
 #[derive(Debug)]
-struct HttpFailure(StatusCode);
+struct HttpFailure(StatusCode, PushError);
 impl std::fmt::Display for HttpFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "HTTP {}", self.0)
+        write!(f, "{}", self.1)
     }
 }
 impl std::error::Error for HttpFailure {}

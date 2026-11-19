@@ -1,4 +1,6 @@
-//! Transfer state only. Dash publication state and bearer credentials never live here.
+//! Revision-2 transfer state only. Startup rejects incompatible records globally;
+//! inspect and archive old records byte-for-byte outside the active transfer root
+//! with writers stopped. Never reinterpret old inventories or store bearer tokens.
 use crate::{
     boundary_error::{Error, Result},
     limits::Limits,
@@ -43,7 +45,7 @@ pub struct Binding {
     pub user_id: u64,
     pub website_id: u64,
     pub website: String,
-    pub target: String,
+    pub branch: String,
     pub expected_generation: u64,
     pub storage_policy: StoragePolicy,
 }
@@ -52,7 +54,8 @@ impl Binding {
         if self.user_id != a.user_id
             || self.website_id != a.website_id
             || self.website != a.website
-            || self.target != a.target
+            || self.branch != a.branch
+            || a.action != action
         {
             return Err(Error::missing());
         }
@@ -62,9 +65,9 @@ impl Binding {
             if self.expected_generation != a.expected_generation {
                 return Err(Error::conflict("generation_conflict"));
             }
-            if self.storage_policy != a.storage_policy {
-                return Err(Error::conflict("policy_changed"));
-            }
+        }
+        if action != Action::Inspect && self.storage_policy != a.storage_policy {
+            return Err(Error::conflict("policy_changed"));
         }
         Ok(())
     }
@@ -148,7 +151,7 @@ impl Sessions {
             .map(|_| crate::provider_transfers::Operation::default())
             .collect();
         let record = Record {
-            version: 1,
+            version: 2,
             upload_id: upload_id.clone(),
             operation_id: uuid(),
             submission_started: false,
@@ -159,7 +162,7 @@ impl Sessions {
                 user_id: authorization.user_id,
                 website_id: authorization.website_id,
                 website: website.into(),
-                target: request.target.clone(),
+                branch: request.branch.clone(),
                 expected_generation: authorization.expected_generation,
                 storage_policy: authorization.storage_policy,
             },
@@ -247,7 +250,7 @@ impl Session {
                 Ok(file) => {
                     if hash_reader(file).map_err(Error::storage)? != (f.size, f.sha256.clone()) {
                         return Err(Error::new(
-                            axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+                            axum::http::StatusCode::CONFLICT,
                             "integrity_failed",
                             "transfer",
                             "Stored upload failed integrity verification",

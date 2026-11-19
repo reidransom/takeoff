@@ -79,13 +79,13 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     match (cli.listen, cli.socket) {
         (Some(address), None) => {
             let listener = tokio::net::TcpListener::bind(address).await?;
-            let dash = dash_authorization::Dash::from_configuration(cli.authorization)?;
-            dash.preflight().await?;
             let sessions = upload_sessions::Sessions::open(
                 &root,
                 &sites,
                 cli.limits.clone(),
             )?;
+            let dash = dash_authorization::Dash::from_configuration(cli.authorization)?;
+            dash.preflight().await?;
             let boundary = Arc::new(authenticated_uploads::Boundary {
                 dash,
                 sessions,
@@ -100,10 +100,10 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         (None, Some(path)) => {
-            let dash = dash_authorization::Dash::from_configuration(cli.authorization)?;
-            dash.preflight().await?;
             let sessions =
                 upload_sessions::Sessions::open(&root, &sites, cli.limits)?;
+            let dash = dash_authorization::Dash::from_configuration(cli.authorization)?;
+            dash.preflight().await?;
             let boundary = Arc::new(authenticated_uploads::Boundary {
                 dash,
                 sessions,

@@ -33,7 +33,7 @@ pub struct UploadFile {
 #[serde(deny_unknown_fields)]
 pub struct UploadRequest {
     pub version: u64,
-    pub target: String,
+    pub branch: String,
     pub files: Vec<UploadFile>,
     #[serde(default)]
     pub cdn_blobs: Vec<AssetUpload>,
@@ -50,7 +50,7 @@ pub struct StoragePolicy {
 pub struct AuthorizationRequest {
     pub version: u64,
     pub action: Action,
-    pub target: String,
+    pub branch: String,
     pub deploy_id: String,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -60,7 +60,7 @@ pub struct Authorization {
     pub user_id: u64,
     pub website_id: u64,
     pub website: String,
-    pub target: String,
+    pub branch: String,
     pub action: Action,
     pub deploy_id: String,
     pub expected_generation: u64,
@@ -76,7 +76,7 @@ fn required_nullable<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<St
 pub struct BoundaryManifest {
     pub version: u64,
     pub site: String,
-    pub target: String,
+    pub branch: String,
     pub deploy_id: String,
     pub files: Vec<BoundaryFile>,
     pub private_files: Vec<BoundaryFile>,
@@ -101,8 +101,8 @@ impl From<&UploadFile> for BoundaryFile {
 
 pub fn validate_upload(site: &str, request: &mut UploadRequest) -> Result<u64, PathError> {
     validate_site(site)?;
-    validate_site(&request.target)?;
-    if request.version != 1 {
+    crate::validate_branch(&request.branch)?;
+    if request.version != 2 {
         return Err(PathError("unsupported version"));
     }
     validate_assets(&request.cdn_blobs)?;
@@ -161,9 +161,9 @@ pub fn validate_upload(site: &str, request: &mut UploadRequest) -> Result<u64, P
 }
 pub fn upload_manifest(site: &str, deploy_id: &str, request: &UploadRequest) -> BoundaryManifest {
     BoundaryManifest {
-        version: 1,
+        version: 2,
         site: site.into(),
-        target: request.target.clone(),
+        branch: request.branch.clone(),
         deploy_id: deploy_id.into(),
         files: request
             .files

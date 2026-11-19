@@ -29,7 +29,7 @@ fn observation() -> (Value, Inventory, Value, Value) {
         .collect();
     let deploy = "00000000-0000-4000-8000-000000000001";
     let operation = "00000000-0000-4000-8000-000000000002";
-    let manifest = json!({"version":1,"site":"owned","target":"live","deploy_id":deploy,
+    let manifest = json!({"version":2,"site":"owned","branch":"main","deploy_id":deploy,
         "files":files,"private_files":[],"assets":urls});
     let mut snapshot: BTreeMap<_, _> = public
         .iter()
@@ -79,14 +79,14 @@ fn fixture(args: &Args) -> Value {
     json!({"schema":"dash.takeoff-e2e.fixture","schema_version":2,
         "identity":{"config_class":"app.config.DevConfig","storage_environment":"dev","dash_root":args.dash_root,"dash_origin":args.dash_origin,"instance":"owned","database":{"name":"dashdb_owned"}},
         "dash_origin":args.dash_origin,"daemon_origin":"http://127.0.0.1:9417","ca_file":null,
-        "site_origin":"https://owned.invalid","storage_environment":"dev","target":"live","site":"owned",
-        "site_id":1,"owner_id":2,"target_id":3,"token_file":args.dash_root.join("token"),
+        "site_origin":"https://owned.invalid","storage_environment":"dev","branch":"main","site":"owned",
+        "site_id":1,"owner_id":2,"branch_id":3,"token_file":args.dash_root.join("token"),
         "provider":{"prefix":"owned/dev/assets-rev/","cdn_origin":"https://cdn.r2ware.dev","bucket":"r2ware-public-html"},
         "inspector":{"argv":[args.dash_root.join(".venv/bin/python"),args.dash_root.join("scripts/setup_takeoff_e2e.py"),"inspect","--instance","owned","--database","dashdb_owned","--descriptor",args.descriptor]}})
 }
 fn inspection(descriptor: &Value) -> Value {
     json!({"schema":"dash.takeoff-e2e.inspection","schema_version":2,"read_only":true,"identity":descriptor["identity"],
-        "site":"owned","site_id":1,"target":"live","target_id":3,"storage_environment":"dev","provider_prefix":"owned/dev/assets-rev/",
+        "site":"owned","site_id":1,"branch":"main","branch_id":3,"storage_environment":"dev","provider_prefix":"owned/dev/assets-rev/",
         "selection":{"release_id":null,"generation":0,"operation_id":null,"public_root":null},"publications":[],"releases":[]})
 }
 fn authenticated_daemon_origin() -> &'static str {
@@ -280,7 +280,7 @@ fn dry_run_deltas_and_real_cli_summary_require_version_and_correlated_ids() {
     let a = expected("A");
     let b = expected("B");
     let mut comparison = delta(&a, &b);
-    comparison["version"] = json!(1);
+    comparison["version"] = json!(2);
     comparison["missing_bytes"] = json!(0);
     assert_dry(&comparison, &a, &b).unwrap();
     comparison["extra"] = json!(false);
@@ -316,7 +316,7 @@ fn explicit_attachment_rejects_foreign_checkout_origin_environment_and_inspector
         "/dash_origin",
         "/daemon_origin",
         "/storage_environment",
-        "/target",
+        "/branch",
         "/provider/prefix",
         "/provider/cdn_origin",
         "/inspector/argv/0",
@@ -357,7 +357,7 @@ fn inspector_checks_schema_identity_generation_and_selection_runtime_observation
         "/read_only",
         "/identity/database/name",
         "/site_id",
-        "/target_id",
+        "/branch_id",
         "/storage_environment",
         "/provider_prefix",
     ] {

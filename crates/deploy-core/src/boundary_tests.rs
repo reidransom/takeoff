@@ -12,8 +12,8 @@ fn file(role: FileRole, path: &str) -> UploadFile {
 #[test]
 fn validates_mixed_inputs_without_losing_private_role() {
     let mut request = UploadRequest {
-        version: 1,
-        target: "live".into(),
+        version: 2,
+        branch: "main".into(),
         files: vec![
             file(FileRole::Private, "_emails/receipt.html"),
             file(FileRole::Public, "index.html"),
@@ -33,25 +33,27 @@ fn matches_agreed_canonical_empty_manifest_digest() {
         "example",
         "7ce8d243-dbad-4e16-85ba-4c0ff94527f9",
         &UploadRequest {
-            version: 1,
-            target: "live".into(),
+            version: 2,
+            branch: "main".into(),
             files: vec![],
             cdn_blobs: vec![],
         },
     );
     assert_eq!(
         manifest_digest(&manifest),
-        "522923944c7bbb794324ddc20a0c64e58547eb415e6ce90be7c12e71174816d0"
+        "a73dcc022c5896a29325e4424d8802063505434e086e2cc5d482c019c1f16e14"
     );
 }
 #[test]
 fn rejects_ambiguous_json_and_inventory() {
     for bytes in [
-        r#"{"version":1,"version":1,"target":"live","files":[]}"#,
-        r#"{"version":true,"target":"live","files":[]}"#,
-        r#"{"version":1.0,"target":"live","files":[]}"#,
-        r#"{"version":9007199254740992,"target":"live","files":[]}"#,
-        r#"{"version":1,"target":"live","files":[],"callback":"https://evil.invalid"}"#,
+        r#"{"version":2,"version":2,"branch":"main","files":[]}"#,
+        r#"{"version":true,"branch":"main","files":[]}"#,
+        r#"{"version":2.0,"branch":"main","files":[]}"#,
+        r#"{"version":9007199254740992,"branch":"main","files":[]}"#,
+        r#"{"version":2,"branch":"main","files":[],"callback":"https://evil.invalid"}"#,
+        r#"{"version":2,"branch":"main","target":"live","files":[]}"#,
+        r#"{"version":1,"target":"live","files":[]}"#,
     ] {
         assert!(strict_json::<UploadRequest>(bytes.as_bytes()).is_err());
     }
@@ -64,8 +66,8 @@ fn rejects_ambiguous_json_and_inventory() {
         assert!(validate_upload(
             "example",
             &mut UploadRequest {
-                version: 1,
-                target: "live".into(),
+                version: 2,
+                branch: "main".into(),
                 files,
                 cdn_blobs: vec![],
             }
@@ -84,8 +86,8 @@ fn reserves_build_layout_names_only_at_private_tree_root() {
         "public/index.html",
     ] {
         let mut request = UploadRequest {
-            version: 1,
-            target: "live".into(),
+            version: 2,
+            branch: "main".into(),
             files: vec![file(FileRole::Private, path)],
             cdn_blobs: vec![],
         };
@@ -99,11 +101,38 @@ fn reserves_build_layout_names_only_at_private_tree_root() {
         (FileRole::Private, "_emails/receipt.html"),
     ] {
         let mut request = UploadRequest {
-            version: 1,
-            target: "live".into(),
+            version: 2,
+            branch: "main".into(),
             files: vec![file(role, path)],
             cdn_blobs: vec![],
         };
         assert!(validate_upload("example", &mut request).is_ok(), "{path}");
     }
+}
+
+#[test]
+fn branch_identity_and_revision_are_digest_inputs_not_aliases() {
+    let mut request = UploadRequest {
+        version: 2, branch: "main".into(), files: vec![], cdn_blobs: vec![],
+    };
+    let main = upload_manifest("example", "7ce8d243-dbad-4e16-85ba-4c0ff94527f9", &request);
+    request.branch = "preview".into();
+    let preview = upload_manifest("example", &main.deploy_id, &request);
+    assert_ne!(manifest_digest(&main), manifest_digest(&preview));
+    for branch in ["live", "", "Main", "1main", "-main", "main-", "a/b"] {
+        request.branch = branch.into();
+        assert!(validate_upload("example", &mut request).is_err(), "{branch}");
+    }
+    request.branch = "main".into();
+    for version in [0, 1, 3, MAX_SAFE_INTEGER] {
+        request.version = version;
+        assert!(validate_upload("example", &mut request).is_err(), "{version}");
+    }
+    let renamed_old = BoundaryManifest { version: 1, ..main };
+    assert_eq!(manifest_digest(&renamed_old),
+        "ef24c5ed0163406a731105f124049ac8dd8fb98a1b4eec41a07dc964199b7e4c");
+    let original = br#"{"assets":[],"deploy_id":"7ce8d243-dbad-4e16-85ba-4c0ff94527f9","files":[],"private_files":[],"site":"example","target":"live","version":1}"#;
+    assert_eq!(format!("{:x}", Sha256::digest(original)),
+        "522923944c7bbb794324ddc20a0c64e58547eb415e6ce90be7c12e71174816d0");
+    assert!(strict_json::<BoundaryManifest>(original).is_err());
 }

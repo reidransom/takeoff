@@ -14,6 +14,20 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::{collections::BTreeSet, path::Path};
 
+
+fn valid_provider(p: &Value) -> bool {
+    let Some(object) = p.as_object() else { return false; };
+    let expected: &[&str] = match p["state"].as_str() {
+        Some("pending" | "verified" | "aborted") => &["state"],
+        Some("initiating" | "single") => &["state", "operation_id"],
+        Some("multipart" | "completing") => &["state", "operation_id", "upload_id", "etags"],
+        _ => return false,
+    };
+    object.len() == expected.len() && expected.iter().all(|k| object.contains_key(*k))
+        && (!object.contains_key("operation_id") || p["operation_id"].as_str().is_some_and(canonical_uuid))
+        && (!object.contains_key("upload_id") || p["upload_id"].as_str().is_some_and(|s| !s.is_empty() && s.len() <= 8192))
+        && (!object.contains_key("etags") || p["etags"].as_array().is_some_and(|tags| tags.len() <= 10000 && tags.iter().all(|v| v.as_str().is_some_and(|s| s.len() <= 8192))))
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct View {
@@ -23,7 +37,7 @@ pub(crate) struct View {
     pub inventory_id: String,
     pub manifest_id: String,
     pub website_id: u64,
-    pub target: String,
+    pub branch: String,
     pub expected_generation: u64,
     pub state: String,
     pub expires_at: String,
@@ -32,6 +46,7 @@ pub(crate) struct View {
     pub missing_files: Vec<UploadFile>,
     pub inventory: Inventory,
     pub provider: Vec<Value>,
+    #[serde(deserialize_with = "crate::responses::nullable")]
     pub publication: Option<Publication>,
 }
 impl View {
@@ -50,7 +65,7 @@ impl View {
             if self.upload_id != old.upload_id
                 || self.operation_id != old.operation_id
                 || self.website_id != old.website_id
-                || self.target != old.target
+                || self.branch != old.branch
                 || self.expected_generation != old.expected_generation
                 || self.inventory != old.inventory
                 || self.inventory_id != old.inventory_id
@@ -99,13 +114,14 @@ impl View {
         Ok(())
     }
     fn validate_identity(&self) -> Result<(), PushError> {
-        if self.version != 1
+        if self.version != 2
             || !canonical_uuid(&self.upload_id)
             || !canonical_uuid(&self.operation_id)
             || self.upload_id == self.operation_id
             || self.website_id == 0
             || self.website_id > MAX_SAFE_INTEGER
             || self.expected_generation > MAX_SAFE_INTEGER
+            || deploy_core::validate_branch(&self.branch).is_err()
             || self.reserved_bytes > MAX_SAFE_INTEGER
         {
             return Err(PushError::new("takeoffd", "invalid upload identity"));
@@ -113,7 +129,7 @@ impl View {
         Ok(())
     }
     fn validate_inventory(&self) -> Result<(), PushError> {
-        if self.expires_at.is_empty()
+        if !crate::responses::timestamp(&self.expires_at)
             || !matches!(
                 self.state.as_str(),
                 "uploading" | "cancelled" | "expired" | "finalizing" | "completed"
@@ -121,8 +137,12 @@ impl View {
             || inventory_digest(&self.inventory) != self.inventory_id
             || manifest_digest(&self.inventory.manifest) != self.manifest_id
             || self.inventory.manifest.deploy_id != self.upload_id
-            || self.inventory.manifest.target != self.target
+            || self.inventory.manifest.version != 2
+            || deploy_core::validate_site(&self.inventory.manifest.site).is_err()
+            || self.received.iter().chain(&self.missing_files).any(|f| f.size > MAX_SAFE_INTEGER || deploy_core::validate_digest(&f.sha256).is_err() || deploy_core::validate_relative_path(&f.path).is_err())
+            || self.inventory.manifest.branch != self.branch
             || self.provider.len() != self.inventory.cdn_blobs.len()
+            || self.provider.iter().any(|p| !valid_provider(p))
         {
             return Err(PushError::new("takeoffd", "invalid upload inventory"));
         }
@@ -136,7 +156,7 @@ impl View {
             operation_id: &self.operation_id,
             deploy_id: &self.upload_id,
             website_id: self.website_id,
-            target: &self.target,
+            branch: &self.branch,
             manifest_id: &self.manifest_id,
             expected_generation: self.expected_generation,
             manifest: &self.inventory.manifest,

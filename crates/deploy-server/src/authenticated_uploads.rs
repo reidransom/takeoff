@@ -33,9 +33,66 @@ impl Boundary {
         let b = &session.binding;
         let decision = self
             .dash
-            .authorize(headers, &b.website, &b.target, &session.upload_id, action)
+            .authorize(headers, &b.website, &b.branch, &session.upload_id, action)
             .await?;
         b.check(&decision, action)
+    }
+    pub async fn session(&self, headers: &HeaderMap, website: &str, id: &str) -> Result<Arc<Session>> {
+        Dash::client_header(headers)?;
+        match self.sessions.get(website, id).await {
+            Ok(session) => Ok(session),
+            Err(error) => {
+                self.dash.authenticate(headers).await?;
+                Dash::protocol(headers)?;
+                Err(error)
+            }
+        }
+    }
+    pub async fn upload_request(
+        &self,
+        headers: &HeaderMap,
+        website: &str,
+        bytes: std::result::Result<Bytes, axum::extract::rejection::BytesRejection>,
+        action: Action,
+    ) -> Result<(UploadRequest, Authorization, u64, String)> {
+        Dash::client_header(headers)?;
+        let parsed = bytes.as_ref().map_err(|error| {
+            if error.status() == StatusCode::PAYLOAD_TOO_LARGE { Error::limit() } else { Error::invalid() }
+        })
+            .and_then(|bytes| strict_json::<UploadRequest>(bytes).map_err(|_| Error::invalid()));
+        let content_type = headers.get("content-type").is_some_and(|v| v == "application/json");
+        if !content_type || !parsed.as_ref().is_ok_and(|request| {
+            request.version == 2 && deploy_core::validate_branch(&request.branch).is_ok()
+        }) {
+            self.dash.authenticate(headers).await?;
+            Dash::protocol(headers)?;
+            if !content_type {
+                return Err(Error::invalid());
+            }
+            // Version declarations precede typed field admission, including an
+            // otherwise obsolete destination shape. Duplicate/malformed JSON
+            // still fails the shared strict decoder rather than declaring a revision.
+            if bytes.as_ref().ok()
+                .and_then(|bytes| strict_json::<serde_json::Value>(bytes).ok())
+                .and_then(|value| value.get("version").and_then(serde_json::Value::as_u64))
+                .is_some_and(|version| version != 2)
+            {
+                return Err(Error::protocol());
+            }
+            let request = parsed?;
+            if request.version > MAX_SAFE_INTEGER {
+                return Err(Error::invalid());
+            }
+            if request.version != 2 {
+                return Err(Error::protocol());
+            }
+            return Err(if request.branch == "live" { Error::obsolete_branch() } else { Error::invalid() });
+        }
+        let mut request = parsed?;
+        let id = upload_sessions::uuid();
+        let authorization = self.dash.authorize(headers, website, &request.branch, &id, action).await?;
+        let size = validate_upload(website, &mut request).map_err(|_| Error::invalid())?;
+        Ok((request, authorization, size, id))
     }
 }
 pub fn router(state: Arc<Boundary>, max_manifest_bytes: usize) -> Router {
@@ -77,10 +134,32 @@ pub fn router(state: Arc<Boundary>, max_manifest_bytes: usize) -> Router {
             "/v1/websites/{website}/uploads/{id}/assets/{asset}/complete",
             post(crate::provider_transfers::complete),
         )
+        .route_layer(middleware::from_fn_with_state(state.clone(), request_gate))
         .fallback(|| async { Error::missing() })
         .layer(axum::extract::DefaultBodyLimit::max(max_manifest_bytes))
         .layer(middleware::from_fn(no_store))
         .with_state(state)
+}
+async fn request_gate(
+    State(state): State<Arc<Boundary>>,
+    request: axum::extract::Request,
+    next: middleware::Next,
+) -> Response {
+    use axum::body::HttpBody;
+    let path = request.uri().path();
+    let bodyless = request.method() != axum::http::Method::PUT
+        && !(request.method() == axum::http::Method::POST && path.split('/').count() == 5);
+    let invalid_shape = request.uri().query().is_some()
+        || bodyless && request.body().size_hint().upper() != Some(0);
+    if Dash::protocol(request.headers()).is_err() || invalid_shape {
+        let result = state.dash.authenticate(request.headers()).await
+            .and_then(|_| Dash::protocol(request.headers()));
+        return match result {
+            Err(error) => error.into_response(),
+            Ok(()) => Error::invalid().into_response(),
+        };
+    }
+    next.run(request).await
 }
 async fn no_store(request: axum::extract::Request, next: middleware::Next) -> Response {
     let mut response = next.run(request).await;
@@ -107,21 +186,10 @@ async fn create(
     State(state): State<Arc<Boundary>>,
     Path(website): Path<String>,
     headers: HeaderMap,
-    bytes: Bytes,
+    bytes: std::result::Result<Bytes, axum::extract::rejection::BytesRejection>,
 ) -> Result<impl IntoResponse> {
-    Dash::client_header(&headers)?;
-    if !headers
-        .get("content-type")
-        .is_some_and(|v| v == "application/json")
-    {
-        return Err(Error::invalid());
-    }
-    let mut request: UploadRequest = strict_json(&bytes).map_err(|_| Error::invalid())?;
-    let size = validate_upload(&website, &mut request).map_err(|_| Error::invalid())?;
-    let id = upload_sessions::uuid();
-    let authorization = state
-        .dash
-        .authorize(&headers, &website, &request.target, &id, Action::Upload)
+    let (request, authorization, size, id) = state
+        .upload_request(&headers, &website, bytes, Action::Upload)
         .await?;
     let session = state
         .sessions
@@ -136,7 +204,7 @@ async fn status(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>> {
     Dash::client_header(&headers)?;
-    let session = state.sessions.get(&website, &id).await?;
+    let session = state.session(&headers, &website, &id).await?;
     state
         .authorize_bound(&headers, &session, Action::Inspect)
         .await?;
@@ -151,7 +219,7 @@ async fn abort(
     headers: HeaderMap,
 ) -> Result<StatusCode> {
     Dash::client_header(&headers)?;
-    let session = state.sessions.get(&website, &id).await?;
+    let session = state.session(&headers, &website, &id).await?;
     state
         .authorize_bound(&headers, &session, Action::Upload)
         .await?;
@@ -175,7 +243,7 @@ async fn write(
     body: Body,
 ) -> Result<StatusCode> {
     Dash::client_header(&headers)?;
-    let session = state.sessions.get(&website, &id).await?;
+    let session = state.session(&headers, &website, &id).await?;
     state
         .authorize_bound(&headers, &session, Action::Upload)
         .await?;
@@ -228,8 +296,8 @@ pub(crate) fn view(session: &Session, record: &Record) -> Result<serde_json::Val
             record.state.clone()
         };
     Ok(
-        serde_json::json!({"version":1,"upload_id":record.upload_id,"operation_id":record.operation_id,"inventory_id":record.inventory_id,"manifest_id":record.manifest_id,
-        "website_id":record.binding.website_id,"target":record.binding.target,"expected_generation":record.binding.expected_generation,
+        serde_json::json!({"version":2,"upload_id":record.upload_id,"operation_id":record.operation_id,"inventory_id":record.inventory_id,"manifest_id":record.manifest_id,
+        "website_id":record.binding.website_id,"branch":record.binding.branch,"expected_generation":record.binding.expected_generation,
         "state":state,"expires_at":timestamp(record.expires_at),"reserved_bytes":record.reserved_bytes,
         "received":received,
         "missing_files":missing,

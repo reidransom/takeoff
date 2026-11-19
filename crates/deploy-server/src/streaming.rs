@@ -56,7 +56,7 @@ async fn receive(
 }
 fn integrity() -> Error {
     Error::new(
-        axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+        axum::http::StatusCode::CONFLICT,
         "integrity_failed",
         "transfer",
         "Upload size or checksum did not match",

@@ -1,3 +1,4 @@
+mod inspection;
 pub mod boundary;
 #[cfg(test)]
 mod boundary_tests;

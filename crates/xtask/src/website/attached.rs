@@ -286,7 +286,7 @@ fn validate_descriptor(args: &Args, descriptor: &Value) -> Result<Vec<String>> {
             && descriptor["dash_origin"] == args.dash_origin
             && descriptor["identity"]["dash_origin"] == args.dash_origin
             && descriptor["storage_environment"] == environment
-            && descriptor["target"] == "live"
+            && descriptor["branch"] == "main"
             && descriptor["provider"]["prefix"]
                 == format!("{}/{environment}/assets-rev/", text(descriptor, "site")?),
         "explicit attachment differs from owned configuration descriptor",
@@ -308,7 +308,7 @@ fn validate_descriptor(args: &Args, descriptor: &Value) -> Result<Vec<String>> {
             "invalid descriptor CA file",
         )?;
     }
-    for field in ["site_id", "owner_id", "target_id"] {
+    for field in ["site_id", "owner_id", "branch_id"] {
         require(
             number(descriptor, field)? > 0,
             "invalid owned fixture resource identity",
@@ -340,8 +340,8 @@ fn validate_inspection(
             && [
                 "site",
                 "site_id",
-                "target",
-                "target_id",
+                "branch",
+                "branch_id",
                 "storage_environment",
             ]
             .iter()
@@ -408,7 +408,7 @@ fn assert_dry(comparison: &Value, previous: &Inventory, expected: &Inventory) ->
         .collect();
     require(
         keys == BTreeSet::from(["version", "added", "removed", "changed", "missing_bytes"])
-            && comparison["version"] == 1
+            && comparison["version"] == 2
             && ["added", "removed", "changed"]
                 .iter()
                 .all(|k| comparison[*k] == wanted[*k]),
@@ -784,7 +784,7 @@ impl AttachedRun {
             "--site".into(),
             text(&self.descriptor, "site")?.to_owned(),
             "--branch".into(),
-            "live".into(),
+            "main".into(),
         ]);
         let cwd = self.args.run_dir.clone();
         self.command(&argv, &cwd, true)
@@ -865,8 +865,8 @@ impl AttachedRun {
             "site",
             "site_id",
             "owner_id",
-            "target_id",
-            "target",
+            "branch_id",
+            "branch",
             "storage_environment",
             "dash_origin",
             "daemon_origin",

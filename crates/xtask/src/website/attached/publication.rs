@@ -95,9 +95,9 @@ pub(super) fn assert_publication<'a>(
     assert_committed_outcome(publication, selection, before)?;
     let manifest = &publication["manifest"];
     require(
-        manifest["version"] == 1
+        manifest["version"] == 2
             && manifest["site"] == descriptor["site"]
-            && manifest["target"] == "live"
+            && manifest["branch"] == "main"
             && manifest["deploy_id"] == publication["deploy_id"]
             && manifest["private_files"] == json!([])
             && text(publication, "manifest_id")? == digest(&serde_json::to_vec(manifest)?),

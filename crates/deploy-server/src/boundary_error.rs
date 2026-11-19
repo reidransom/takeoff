@@ -23,6 +23,24 @@ impl Error {
             },
         }
     }
+    pub fn protocol() -> Self {
+        Self::new(
+            StatusCode::UPGRADE_REQUIRED,
+            "protocol_version_unsupported",
+            "authorization",
+            "Website protocol revision 2 is required",
+        )
+    }
+    pub fn obsolete_branch() -> Self {
+        let mut error = Self::new(
+            StatusCode::CONFLICT,
+            "branch_unavailable",
+            "authorization",
+            "Publication branch is unavailable",
+        );
+        error.body.details.insert("reason".into(), "obsolete_branch".into());
+        error
+    }
     pub fn invalid() -> Self {
         Self::new(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -85,7 +103,7 @@ impl IntoResponse for Error {
         (
             self.status,
             [(CACHE_CONTROL, "no-store")],
-            Json(serde_json::json!({"version":1,"error":self.body})),
+            Json(serde_json::json!({"version":2,"error":self.body})),
         )
             .into_response()
     }

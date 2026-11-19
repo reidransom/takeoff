@@ -27,7 +27,7 @@ pub async fn plan(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>> {
     Dash::client_header(&headers)?;
-    let session = state.sessions.get(&website, &id).await?;
+    let session = state.session(&headers, &website, &id).await?;
     state
         .authorize_bound(&headers, &session, Action::Upload)
         .await?;
@@ -128,7 +128,7 @@ pub(crate) async fn sources(
     for other in sessions {
         if other.binding.user_id != binding.user_id
             || other.binding.website_id != binding.website_id
-            || other.binding.target != binding.target
+            || other.binding.branch != binding.branch
             || other.binding.storage_policy != binding.storage_policy
         {
             continue;

@@ -45,6 +45,15 @@ fn safe_url(value: &str) -> std::result::Result<Url, &'static str> {
     }
     Ok(url)
 }
+pub(crate) fn validate_policy(website: &str, policy: &StoragePolicy) -> Result<()> {
+    if !name(&policy.environment)
+        || policy.asset_prefix != format!("{website}/{}/assets-rev/", policy.environment)
+        || safe_url(&policy.cdn_base_url).is_err()
+    {
+        return Err(Error::unavailable());
+    }
+    Ok(())
+}
 impl Dash {
     pub fn from_configuration(
         config: Configuration,
@@ -108,6 +117,27 @@ impl Dash {
         }
         Ok(())
     }
+    /// Error-only token check: it must not infer or resolve a publication branch.
+    pub async fn authenticate(&self, headers: &HeaderMap) -> Result<()> {
+        let credential = Self::client_header(headers)?;
+        let response = self.client
+            .get(self.origin.join("api/v2/auth/me").map_err(|_| Error::unavailable())?)
+            .header("authorization", credential)
+            .send().await.map_err(|_| Error::unavailable())?;
+        match response.status() {
+            StatusCode::OK => Ok(()),
+            StatusCode::UNAUTHORIZED => Err(invalid_token()),
+            _ => Err(Error::unavailable()),
+        }
+    }
+    pub fn protocol(headers: &HeaderMap) -> Result<()> {
+        let mut values = headers.get_all("x-website-protocol-version").iter();
+        if values.next().is_some_and(|v| v == "2") && values.next().is_none() {
+            Ok(())
+        } else {
+            Err(Error::protocol())
+        }
+    }
     pub fn client_header(headers: &HeaderMap) -> Result<HeaderValue> {
         if headers
             .keys()
@@ -140,21 +170,19 @@ impl Dash {
         &self,
         headers: &HeaderMap,
         website: &str,
-        target: &str,
+        branch: &str,
         deploy_id: &str,
         action: Action,
     ) -> Result<Authorization> {
         let credential = Self::client_header(headers)?;
-        validate_site(website)
-            .and_then(|_| validate_site(target))
-            .map_err(|_| Error::invalid())?;
+        validate_site(website).map_err(|_| Error::invalid())?;
         if !deploy_core::publication::canonical_uuid(deploy_id) {
             return Err(Error::invalid());
         }
         let request = AuthorizationRequest {
-            version: 1,
+            version: 2,
             action,
-            target: target.into(),
+            branch: branch.into(),
             deploy_id: deploy_id.into(),
         };
         let mut response = self
@@ -165,6 +193,7 @@ impl Dash {
                     .map_err(|_| Error::unavailable())?,
             )
             .header("authorization", credential)
+            .header("x-website-protocol-version", "2")
             .header(
                 "x-dash-service-authorization",
                 self.service_authorization.clone(),
@@ -185,10 +214,19 @@ impl Dash {
             bytes.extend_from_slice(&chunk);
         }
         if status != StatusCode::OK {
-            return Err(denial(status, &bytes));
+            let error = denial(status, &bytes);
+            if !matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+                Self::protocol(headers)?;
+            }
+            return Err(error);
         }
         let decision: Authorization = strict_json(&bytes).map_err(|_| Error::unavailable())?;
         self.validate(&decision, &request, website)?;
+        Self::protocol(headers)?;
+        if branch == "live" {
+            return Err(Error::obsolete_branch());
+        }
+        deploy_core::validate_branch(branch).map_err(|_| Error::invalid())?;
         Ok(decision)
     }
     fn validate(
@@ -198,7 +236,7 @@ impl Dash {
         website: &str,
     ) -> Result<()> {
         let p = &a.storage_policy;
-        if a.version != 1
+        if a.version != 2
             || a.user_id == 0
             || a.website_id == 0
             || a.user_id > MAX_SAFE_INTEGER
@@ -207,10 +245,8 @@ impl Dash {
             || a.action != request.action
             || a.deploy_id != request.deploy_id
             || a.website != website
-            || a.target != request.target
-            || !name(&p.environment)
-            || p.asset_prefix != format!("{website}/{}/assets-rev/", p.environment)
-            || safe_url(&p.cdn_base_url).is_err()
+            || a.branch != request.branch
+            || validate_policy(website, p).is_err()
             || a.token_expires_at
                 .as_ref()
                 .is_some_and(|s| !valid_timestamp(s))
@@ -286,7 +322,7 @@ pub(crate) fn safe_denial(status: StatusCode, bytes: &[u8]) -> Option<Error> {
         error: BoundaryError,
     }
     let body = strict_json::<Denial>(bytes).ok()?;
-    if body.version != 1
+    if body.version != 2
         || deploy_core::publication::error_http_status(&body.error.code) != Some(status.as_u16())
         || deploy_core::publication::validate_safe_error(&body.error).is_err()
     {
@@ -356,14 +392,14 @@ mod tests {
     #[test]
     fn authorization_binds_the_deploy_and_generic_storage_policy() {
         let request = AuthorizationRequest {
-            version: 1,
+            version: 2,
             action: Action::Upload,
-            target: "live".into(),
+            branch: "main".into(),
             deploy_id: "7ce8d243-dbad-4e16-85ba-4c0ff94527f9".into(),
         };
         let value = serde_json::json!({
-            "version":1,"user_id":17,"website_id":42,"website":"example",
-            "target":"live","action":"upload","deploy_id":request.deploy_id,
+            "version":2,"user_id":17,"website_id":42,"website":"example",
+            "branch":"main","action":"upload","deploy_id":request.deploy_id,
             "expected_generation":3,"token_expires_at":null,
             "storage_policy":{"environment":"prod",
                 "asset_prefix":"example/prod/assets-rev/","cdn_base_url":"https://cdn.example.invalid"}
@@ -374,7 +410,7 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&request).unwrap(),
             serde_json::json!({
-                "version":1,"action":"upload","target":"live","deploy_id":request.deploy_id,
+                "version":2,"action":"upload","branch":"main","deploy_id":request.deploy_id,
             })
         );
         for (pointer, replacement) in [
@@ -384,7 +420,7 @@ mod tests {
             ),
             ("/action", serde_json::json!("publish")),
             ("/website", serde_json::json!("other")),
-            ("/target", serde_json::json!("preview")),
+            ("/branch", serde_json::json!("preview")),
             ("/user_id", serde_json::json!(0)),
             (
                 "/storage_policy/asset_prefix",
@@ -438,7 +474,7 @@ mod tests {
 
     #[test]
     fn generic_denials_preserve_safe_details_without_pinning_message_text() {
-        let body = br#"{"version":1,"error":{"code":"invalid_build","stage":"build","message":"Completed build changed during validation","details":{"reason":"identity_changed"}}}"#;
+        let body = br#"{"version":2,"error":{"code":"invalid_build","stage":"build","message":"Completed build changed during validation","details":{"reason":"identity_changed"}}}"#;
         let error = safe_denial(StatusCode::UNPROCESSABLE_ENTITY, body).unwrap();
         assert_eq!(
             error.body.message,

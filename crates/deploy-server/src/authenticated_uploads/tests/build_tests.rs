@@ -1,7 +1,7 @@
 use super::*;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
-async fn complete(f: &Fixture, id: &str) -> Value {
+pub(super) async fn complete(f: &Fixture, id: &str) -> Value {
     for (path, bytes) in [
         ("public/index.html", "abc"),
         ("private/_emails/receipt.html", "def"),

@@ -4,7 +4,7 @@ use crate::{
     boundary_error::{Error, Result},
     dash_authorization::Dash,
     transfer_planning::sources,
-    upload_sessions::{self, Binding},
+    upload_sessions::Binding,
 };
 use axum::{
     body::Bytes,
@@ -13,25 +13,16 @@ use axum::{
     Json,
 };
 use deploy_core::{
-    boundary::{strict_json, validate_upload, Action, BoundaryManifest, UploadRequest},
+    boundary::{strict_json, Action, BoundaryManifest},
+    publication::{PublicationManifest, SelectedManifest},
     transfer::{prepare_inventory, Inventory},
 };
-use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Selection {
-    version: u64,
-    website_id: u64,
-    target: String,
-    generation: u64,
-    manifest: Option<BoundaryManifest>,
-}
 fn entries(manifest: &BoundaryManifest) -> BTreeMap<String, Value> {
     manifest
         .files
@@ -57,21 +48,11 @@ pub async fn inspect(
     State(state): State<Arc<Boundary>>,
     Path(website): Path<String>,
     headers: HeaderMap,
-    bytes: Bytes,
+    bytes: std::result::Result<Bytes, axum::extract::rejection::BytesRejection>,
 ) -> Result<Json<Value>> {
     let credential = Dash::client_header(&headers)?;
-    if !headers
-        .get("content-type")
-        .is_some_and(|v| v == "application/json")
-    {
-        return Err(Error::invalid());
-    }
-    let mut request: UploadRequest = strict_json(&bytes).map_err(|_| Error::invalid())?;
-    validate_upload(&website, &mut request).map_err(|_| Error::invalid())?;
-    let id = upload_sessions::uuid();
-    let a = state
-        .dash
-        .authorize(&headers, &website, &request.target, &id, Action::Inspect)
+    let (mut request, a, _, id) = state
+        .upload_request(&headers, &website, bytes, Action::Inspect)
         .await?;
     let inventory = prepare_inventory(&website, &id, &mut request, &a.storage_policy)
         .map_err(|_| Error::invalid())?;
@@ -86,24 +67,25 @@ pub async fn inspect(
                 .map_err(|_| Error::unavailable())?,
         )
         .header("authorization", credential)
+        .header("x-website-protocol-version", "2")
         .header(
             "x-dash-service-authorization",
             &state.dash.service_authorization,
         )
-        .query(&[("target", &request.target)])
+        .query(&[("branch", &request.branch)])
         .send()
         .await
         .map_err(|_| Error::unavailable())?;
-    if response.status() != reqwest::StatusCode::OK {
-        return Err(Error::unavailable());
+    let status = response.status();
+    let bytes = crate::dash_callbacks::bounded_response_bytes(response).await?;
+    if status != reqwest::StatusCode::OK {
+        return Err(crate::dash_authorization::safe_denial(status, &bytes)
+            .unwrap_or_else(Error::unavailable));
     }
-    let selection: Selection = crate::dash_callbacks::bounded_response_bytes(response)
-        .await
-        .and_then(|b| strict_json(&b).map_err(|_| Error::unavailable()))?;
-    if selection.version != 1
-        || selection.website_id != a.website_id
-        || selection.target != a.target
-        || selection.generation != a.expected_generation
+    let selection: SelectedManifest = strict_json(&bytes).map_err(|_| Error::unavailable())?;
+    selection.validate(&website, &a.branch, a.website_id).map_err(|_| Error::unavailable())?;
+    selection.validate_asset_policy(&a.storage_policy).map_err(|_| Error::unavailable())?;
+    if selection.generation != a.expected_generation
     {
         return Err(Error::unavailable());
     }
@@ -111,7 +93,7 @@ pub async fn inspect(
         user_id: a.user_id,
         website_id: a.website_id,
         website,
-        target: a.target,
+        branch: a.branch,
         expected_generation: a.expected_generation,
         storage_policy: a.storage_policy,
     };
@@ -137,16 +119,31 @@ pub async fn inspect(
         }
     }
     Ok(Json(
-        json!({"version":1,"added":current.keys().filter(|p| !prior.contains_key(*p)).collect::<Vec<_>>(),"changed":current.keys().filter(|p| prior.get(*p).is_some_and(|old| old != &current[*p])).collect::<Vec<_>>(),"removed":prior.keys().filter(|p| !current.contains_key(*p)).collect::<Vec<_>>(),"missing_bytes":missing_bytes}),
+        json!({"version":2,"added":current.keys().filter(|p| !prior.contains_key(*p)).collect::<Vec<_>>(),"changed":current.keys().filter(|p| prior.get(*p).is_some_and(|old| old != &current[*p])).collect::<Vec<_>>(),"removed":prior.keys().filter(|p| !current.contains_key(*p)).collect::<Vec<_>>(),"missing_bytes":missing_bytes}),
     ))
 }
 async fn previous(
     state: &Boundary,
     binding: &Binding,
-    manifest: Option<&BoundaryManifest>,
+    manifest: Option<&PublicationManifest>,
 ) -> BTreeMap<String, Value> {
-    let Some(manifest) = manifest else {
-        return BTreeMap::new();
+    let manifest = match manifest {
+        None => return BTreeMap::new(),
+        Some(PublicationManifest::Current(manifest)) => manifest,
+        Some(PublicationManifest::Historical(value)) => {
+            // Project known inventory only. Never manufacture a revision-2
+            // manifest, fill missing private inventory, or recompute old hashes.
+            let mut known = BTreeMap::new();
+            for (key, role) in [("files", "public"), ("private_files", "private")] {
+                if let Some(files) = value[key].as_array() {
+                    for file in files {
+                        known.insert(file["path"].as_str().expect("validated historical path").into(),
+                            json!([role, file["size"], file["sha256"]]));
+                    }
+                }
+            }
+            return known;
+        }
     };
     let mut previous = entries(manifest);
     let sessions = state
@@ -161,7 +158,7 @@ async fn previous(
         if session.upload_id != manifest.deploy_id
             || session.binding.user_id != binding.user_id
             || session.binding.website_id != binding.website_id
-            || session.binding.target != binding.target
+            || session.binding.branch != binding.branch
             || session.binding.storage_policy != binding.storage_policy
         {
             continue;
