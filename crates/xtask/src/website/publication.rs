@@ -102,7 +102,7 @@ impl Known {
     }
     pub fn comparison(&self, previous: &Inventory, expected: &Inventory) -> Value {
         let (site, cdn) = self.missing(expected);
-        json!({"version":2,"added":expected.keys().filter(|p| !previous.contains_key(*p)).collect::<Vec<_>>(),
+        json!({"version":1,"added":expected.keys().filter(|p| !previous.contains_key(*p)).collect::<Vec<_>>(),
             "removed":previous.keys().filter(|p| !expected.contains_key(*p)).collect::<Vec<_>>(),
             "changed":expected.iter().filter(|(p,v)|previous.get(*p).is_some_and(|old|old != *v)).map(|(p,_)|p).collect::<Vec<_>>(),
             "missing_bytes":site.values().chain(cdn.values()).sum::<u64>()})
@@ -600,7 +600,7 @@ pub fn scenarios(
     let before = runtime.state()?;
     require(before == current, "fixture changed before rollback")?;
     let operation = uuid::Uuid::new_v4().to_string();
-    let intent = json!({"version":2,"operation_id":operation,"branch":descriptor["branch"],
+    let intent = json!({"version":1,"operation_id":operation,"branch":descriptor["branch"],
         "release_id":selection["release_id"],"expected_generation":before.generation()?});
     super::attached::atomic_evidence(&outside(&work.join("rollback-intent.json"), source)?, &intent)?;
     let rolled: Value = serde_json::from_str(&cli(
@@ -637,12 +637,12 @@ pub fn scenarios(
 fn exact(value: &Value, fields: &[&str]) -> Result<()> {
     let object = value.as_object().ok_or("response must be an object")?;
     require(object.len() == fields.len() && fields.iter().all(|key| object.contains_key(*key)),
-        "incomplete or mixed revision-2 response")
+        "incomplete or mixed revision-1 response")
 }
 
 pub(super) fn check_listing(listing: &Value, site: &str, branch: &str, selection: &Value) -> Result<()> {
     exact(listing, &["version", "site", "branch", "release_id", "generation", "inspection", "releases"])?;
-    require(listing["version"] == 2 && listing["site"] == site && listing["branch"] == branch
+    require(listing["version"] == 1 && listing["site"] == site && listing["branch"] == branch
         && listing["release_id"] == selection["release_id"]
         && listing["generation"] == selection["generation"],
         "authenticated release identity/selection mismatch")?;
@@ -675,12 +675,12 @@ pub(super) fn check_rollback_outcome(value: &Value, branch: &str, operation: &st
     release: u64, expected: u64) -> Result<()> {
     exact(value, &["version", "operation_id", "branch", "release_id", "expected_generation",
         "generation", "state", "original_evidence"])?;
-    require(value["version"] == 2 && value["operation_id"] == operation
+    require(value["version"] == 1 && value["operation_id"] == operation
         && deploy_core::publication::canonical_uuid(operation) && value["branch"] == branch
         && value["release_id"] == release && value["expected_generation"] == expected
         && value["generation"].as_u64() == expected.checked_add(1)
         && value["state"] == "committed" && value["original_evidence"].is_null(),
-        "rollback did not return bound committed revision-2 outcome")
+        "rollback did not return bound committed revision-1 outcome")
 }
 
 pub fn check_rollback(before: &State, after: &State, release: u64) -> Result<()> {

@@ -28,7 +28,7 @@ impl Error {
             StatusCode::UPGRADE_REQUIRED,
             "protocol_version_unsupported",
             "authorization",
-            "Website protocol revision 2 is required",
+            "Website protocol revision 1 is required",
         )
     }
     pub fn obsolete_branch() -> Self {
@@ -103,7 +103,7 @@ impl IntoResponse for Error {
         (
             self.status,
             [(CACHE_CONTROL, "no-store")],
-            Json(serde_json::json!({"version":2,"error":self.body})),
+            Json(serde_json::json!({"version":1,"error":self.body})),
         )
             .into_response()
     }

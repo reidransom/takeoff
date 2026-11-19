@@ -28,7 +28,7 @@ fn dry_comparison_counts_content_identity_and_basename_not_paths() {
     known.retain(&a);
     assert_eq!(
         known.comparison(&a, &a),
-        json!({"version":2,"added":[],"removed":[],"changed":[],"missing_bytes":0})
+        json!({"version":1,"added":[],"removed":[],"changed":[],"missing_bytes":0})
     );
     let comparison = known.comparison(&a, &b);
     assert_eq!(comparison["missing_bytes"], 16_784_104u64);
@@ -192,7 +192,7 @@ fn publication_checks_real_envelopes_and_rejects_private_leaks_and_wrong_account
     let descriptor = json!({"site":"fixture","site_id":1,"branch":"preview","default_branch":"release"});
     let deploy = "00000000-0000-4000-8000-000000000001";
     let operation = "00000000-0000-4000-8000-000000000002";
-    let manifest = json!({"version":2,"site":"fixture","branch":descriptor["branch"],"deploy_id":deploy,
+    let manifest = json!({"version":1,"site":"fixture","branch":descriptor["branch"],"deploy_id":deploy,
         "private_files":[],"assets":urls,"files":public(&expected).iter().map(|(p,v)|json!({"path":p,"size":v["size"],"sha256":v["sha256"]})).collect::<Vec<_>>()});
     let metadata = manifest.clone();
     fs::write(envelope.join("release.json"), serde_json::to_vec(&metadata).unwrap()).unwrap();
@@ -226,7 +226,7 @@ fn publication_checks_real_envelopes_and_rejects_private_leaks_and_wrong_account
     };
     let mut publication = Publication {
         plan: json!({"assets":assets,"missing_blobs":site.iter().map(|(sha,size)|json!({"sha256":sha,"size":size})).collect::<Vec<_>>(),"cdn_uploads":uploads}),
-        deployment: json!({"version":2,"operation_id":operation,"deploy_id":deploy,"website_id":1,
+        deployment: json!({"version":1,"operation_id":operation,"deploy_id":deploy,"website_id":1,
             "branch":descriptor["branch"],"manifest_id":digest(&serde_json::to_vec(&manifest).unwrap()),
             "expected_generation":0,"state":"committed","result":"succeeded","release_id":1,"generation":1,
             "manifest":manifest,"error":null,"attempt":1,"original_evidence":null}),

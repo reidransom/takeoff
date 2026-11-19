@@ -127,7 +127,7 @@ mod tests {
         let operation = "00000000-0000-4000-8000-000000000002";
         let inventory = Inventory {
             manifest: BoundaryManifest {
-                version: 2,
+                version: 1,
                 site: "site".into(),
                 branch: "main".into(),
                 deploy_id: upload.into(),
@@ -139,8 +139,8 @@ mod tests {
         };
         let digest = inventory_digest(&inventory);
         serde_json::from_value(json!({
-            "version":2,"upload_id":upload,"operation_id":operation,"inventory_id":digest,"manifest_id":deploy_core::transfer::manifest_digest(&inventory.manifest),"website_id":1,"branch":"main","expected_generation":0,"state":"completed","expires_at":"2099-01-01T00:00:00Z","reserved_bytes":0,"received":[],"missing_files":[],"inventory":inventory,"provider":[],
-            "publication":{"version":2,"operation_id":operation,"deploy_id":upload,"website_id":1,"branch":"main","manifest_id":deploy_core::transfer::manifest_digest(&inventory.manifest),"expected_generation":0,"state":if result=="succeeded" {"committed"} else {"prepared"},"result":result,
+            "version":1,"upload_id":upload,"operation_id":operation,"inventory_id":digest,"manifest_id":deploy_core::transfer::manifest_digest(&inventory.manifest),"website_id":1,"branch":"main","expected_generation":0,"state":"completed","expires_at":"2099-01-01T00:00:00Z","reserved_bytes":0,"received":[],"missing_files":[],"inventory":inventory,"provider":[],
+            "publication":{"version":1,"operation_id":operation,"deploy_id":upload,"website_id":1,"branch":"main","manifest_id":deploy_core::transfer::manifest_digest(&inventory.manifest),"expected_generation":0,"state":if result=="succeeded" {"committed"} else {"prepared"},"result":result,
             "release_id":if result=="succeeded" {json!(1)}else{json!(null)},"generation":if result=="succeeded" {json!(1)}else{json!(null)},
             "manifest":inventory.manifest,"error":null,"attempt":1,"original_evidence":null}
         })).unwrap()
@@ -238,7 +238,7 @@ mod tests {
         missing.as_object_mut().unwrap().remove("original_evidence");
         assert!(serde_json::from_value::<Publication>(missing).is_err());
         let mut legacy = serde_json::to_value(original.publication.as_ref().unwrap()).unwrap();
-        legacy["version"] = json!(1);
+        legacy["version"] = json!(2);
         let legacy: Publication = serde_json::from_value(legacy).unwrap();
         assert!(original.validate_publication(&legacy).is_err());
     }

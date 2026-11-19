@@ -28,7 +28,7 @@ fn asset(path: &str, size: u64) -> AssetUpload {
 }
 fn request(assets: Vec<AssetUpload>) -> UploadRequest {
     UploadRequest {
-        version: 2,
+        version: 1,
         branch: "main".into(),
         files: vec![],
         cdn_blobs: assets,
@@ -70,7 +70,7 @@ fn derives_exact_policy_keys_escaped_urls_and_canonical_hash() {
     assert_eq!(inventory.manifest.assets, vec![blob.url.clone()]);
     assert_eq!(
         inventory_digest(&inventory),
-        "7915b028fca836658bf33b7110d66c586a81791367a6af86482f61dec198975e"
+        "cbad449121413acb9d466ade5ecc411ed98faada60b0efdfc93a90e14b4a94b6"
     );
     let encoded = serde_json::to_vec(&inventory).unwrap();
     assert_eq!(strict_json::<Inventory>(&encoded).unwrap(), inventory);
@@ -305,7 +305,7 @@ fn rejects_overlong_utf8_keys_without_truncation() {
 
 #[test]
 fn strict_request_defaults_assets_but_never_accepts_client_provider_identity() {
-    let input: UploadRequest = strict_json(br#"{"version":2,"branch":"main","files":[]}"#).unwrap();
+    let input: UploadRequest = strict_json(br#"{"version":1,"branch":"main","files":[]}"#).unwrap();
     assert!(input.cdn_blobs.is_empty());
     for value in [
         serde_json::json!(true),

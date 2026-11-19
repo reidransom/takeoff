@@ -153,7 +153,7 @@ pub fn recover(
     let reply = endpoint::json::<Publication>(
         endpoint
             .post(&client, &format!("publications/{id}/recover"))
-            .json(&json!({"version":2,"deploy_id":deploy_id,"manifest_id":manifest_id})),
+            .json(&json!({"version":1,"deploy_id":deploy_id,"manifest_id":manifest_id})),
     );
     let publication = match reply {
         Ok(publication) => publication,
@@ -188,7 +188,7 @@ pub fn rollback(
 ) -> Result<OperationResult, PushError> {
     identifier(request.operation_id)?;
     validate_site(request.branch).map_err(|e| PushError::new("Dash", e))?;
-    if request.version != 2 || request.release_id == 0
+    if request.version != 1 || request.release_id == 0
         || request.release_id > MAX_SAFE_INTEGER
         || request.expected_generation >= MAX_SAFE_INTEGER
     {

@@ -1,4 +1,4 @@
-//! Revision-2 transfer state only. Startup rejects incompatible records globally;
+//! Revision-1 transfer state only. Startup rejects incompatible records globally;
 //! inspect and archive old records byte-for-byte outside the active transfer root
 //! with writers stopped. Never reinterpret old inventories or store bearer tokens.
 use crate::{
@@ -151,7 +151,7 @@ impl Sessions {
             .map(|_| crate::provider_transfers::Operation::default())
             .collect();
         let record = Record {
-            version: 2,
+            version: 1,
             upload_id: upload_id.clone(),
             operation_id: uuid(),
             submission_started: false,

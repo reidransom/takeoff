@@ -97,7 +97,7 @@ pub(super) fn assert_publication<'a>(
     assert_committed_outcome(publication, selection, before)?;
     let manifest = &publication["manifest"];
     require(
-        manifest["version"] == 2
+        manifest["version"] == 1
             && manifest["site"] == descriptor["site"]
             && manifest["branch"] == descriptor["branch"]
             && manifest["deploy_id"] == publication["deploy_id"]
@@ -157,7 +157,7 @@ pub(super) fn validate_observed_publication(descriptor: &Value, row: &Value) -> 
         "original_evidence"] {
         envelope.insert(key.into(), row.get(key).ok_or("incomplete inspected publication")?.clone());
     }
-    envelope.insert("version".into(), json!(2));
+    envelope.insert("version".into(), json!(1));
     envelope.insert("website_id".into(), descriptor["site_id"].clone());
     envelope.insert("branch".into(), descriptor["branch"].clone());
     let publication = deploy_core::publication::Publication::parse(&serde_json::to_vec(&envelope)?)?;

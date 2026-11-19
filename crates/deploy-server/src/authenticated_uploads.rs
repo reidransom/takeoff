@@ -62,7 +62,7 @@ impl Boundary {
             .and_then(|bytes| strict_json::<UploadRequest>(bytes).map_err(|_| Error::invalid()));
         let content_type = headers.get("content-type").is_some_and(|v| v == "application/json");
         if !content_type || !parsed.as_ref().is_ok_and(|request| {
-            request.version == 2 && deploy_core::validate_branch(&request.branch).is_ok()
+            request.version == 1 && deploy_core::validate_branch(&request.branch).is_ok()
         }) {
             self.dash.authenticate(headers).await?;
             Dash::protocol(headers)?;
@@ -75,7 +75,7 @@ impl Boundary {
             if bytes.as_ref().ok()
                 .and_then(|bytes| strict_json::<serde_json::Value>(bytes).ok())
                 .and_then(|value| value.get("version").and_then(serde_json::Value::as_u64))
-                .is_some_and(|version| version != 2)
+                .is_some_and(|version| version != 1)
             {
                 return Err(Error::protocol());
             }
@@ -83,7 +83,7 @@ impl Boundary {
             if request.version > MAX_SAFE_INTEGER {
                 return Err(Error::invalid());
             }
-            if request.version != 2 {
+            if request.version != 1 {
                 return Err(Error::protocol());
             }
             return Err(if request.branch == "live" { Error::obsolete_branch() } else { Error::invalid() });
@@ -296,7 +296,7 @@ pub(crate) fn view(session: &Session, record: &Record) -> Result<serde_json::Val
             record.state.clone()
         };
     Ok(
-        serde_json::json!({"version":2,"upload_id":record.upload_id,"operation_id":record.operation_id,"inventory_id":record.inventory_id,"manifest_id":record.manifest_id,
+        serde_json::json!({"version":1,"upload_id":record.upload_id,"operation_id":record.operation_id,"inventory_id":record.inventory_id,"manifest_id":record.manifest_id,
         "website_id":record.binding.website_id,"branch":record.binding.branch,"expected_generation":record.binding.expected_generation,
         "state":state,"expires_at":timestamp(record.expires_at),"reserved_bytes":record.reserved_bytes,
         "received":received,

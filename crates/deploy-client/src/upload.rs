@@ -114,7 +114,7 @@ impl View {
         Ok(())
     }
     fn validate_identity(&self) -> Result<(), PushError> {
-        if self.version != 2
+        if self.version != 1
             || !canonical_uuid(&self.upload_id)
             || !canonical_uuid(&self.operation_id)
             || self.upload_id == self.operation_id
@@ -137,7 +137,7 @@ impl View {
             || inventory_digest(&self.inventory) != self.inventory_id
             || manifest_digest(&self.inventory.manifest) != self.manifest_id
             || self.inventory.manifest.deploy_id != self.upload_id
-            || self.inventory.manifest.version != 2
+            || self.inventory.manifest.version != 1
             || deploy_core::validate_site(&self.inventory.manifest.site).is_err()
             || self.received.iter().chain(&self.missing_files).any(|f| f.size > MAX_SAFE_INTEGER || deploy_core::validate_digest(&f.sha256).is_err() || deploy_core::validate_relative_path(&f.path).is_err())
             || self.inventory.manifest.branch != self.branch

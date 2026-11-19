@@ -53,7 +53,7 @@ struct Release {
 }
 impl Releases {
     pub fn validate(&self, site: &str, branch: &str) -> Result<(), PushError> {
-        if self.version != 2 || self.site != site || self.branch != branch || validate_branch(branch).is_err()
+        if self.version != 1 || self.site != site || self.branch != branch || validate_branch(branch).is_err()
             || !id(self.release_id) || self.generation > MAX_SAFE_INTEGER || !self.inspection.validate()
             || self.releases.iter().any(|r| !id(Some(r.release_id)) || !timestamp(&r.created_at) || r.original_evidence.as_ref().is_some_and(|e| e.validate(branch).is_err())) { return Err(invalid()); }
         Ok(())
@@ -81,7 +81,7 @@ pub(crate) struct Rollback {
 }
 impl Rollback {
     pub fn validate(&self, branch: &str, operation: &str) -> Result<(), PushError> {
-        if self.version != 2 || self.branch != branch || validate_branch(branch).is_err() || self.operation_id != operation || !canonical_uuid(operation)
+        if self.version != 1 || self.branch != branch || validate_branch(branch).is_err() || self.operation_id != operation || !canonical_uuid(operation)
             || !id(Some(self.release_id)) || self.expected_generation >= MAX_SAFE_INTEGER
             || !matches!(self.state.as_str(), "prepared" | "activating" | "committed" | "conflicted")
             || (if self.state == "committed" { self.generation != Some(self.expected_generation + 1) } else { self.generation.is_some() })
@@ -104,7 +104,7 @@ pub(crate) struct History {
 }
 impl History {
     pub fn validate(&self, site: &str, branch: &str, operation: &str) -> Result<(), PushError> {
-        if self.version != 2 || self.operation_id != operation || !canonical_uuid(operation)
+        if self.version != 1 || self.operation_id != operation || !canonical_uuid(operation)
             || !canonical_uuid(&self.upload_id) || self.website_id == 0 || self.website_id > MAX_SAFE_INTEGER
             || self.branch != branch || validate_branch(branch).is_err() || !id(self.release_id)
             || !timestamp(&self.created_at) || !timestamp(&self.updated_at) || self.state.is_empty() { return Err(invalid()); }
@@ -135,14 +135,14 @@ mod tests {
     const OP: &str = "00000000-0000-4000-8000-000000000002";
     #[test]
     fn rollback_requires_exact_revision_identity_generation_and_evidence_field() {
-        let value = json!({"version":2,"operation_id":OP,"branch":"main","release_id":3,"expected_generation":4,"generation":5,"state":"committed","original_evidence":null});
+        let value = json!({"version":1,"operation_id":OP,"branch":"main","release_id":3,"expected_generation":4,"generation":5,"state":"committed","original_evidence":null});
         let response: Rollback = serde_json::from_value(value.clone()).unwrap();
         response.validate("main", OP).unwrap();
         for field in ["version", "branch", "expected_generation", "original_evidence"] {
             let mut missing = value.clone(); missing.as_object_mut().unwrap().remove(field);
             assert!(serde_json::from_value::<Rollback>(missing).is_err(), "{field}");
         }
-        for (field, bad) in [("version", json!(1)), ("generation", json!(6)), ("branch", json!("live")), ("expected_generation", json!(true))] {
+        for (field, bad) in [("version", json!(2)), ("generation", json!(6)), ("branch", json!("live")), ("expected_generation", json!(true))] {
             let mut changed = value.clone(); changed[field] = bad;
             assert!(serde_json::from_value::<Rollback>(changed).map_or(true, |r| r.validate("main", OP).is_err()));
         }
@@ -151,7 +151,7 @@ mod tests {
     }
     #[test]
     fn original_upload_history_preserves_equal_ids_without_weakening_scope() {
-        let value = json!({"version":2,"operation_id":OP,"upload_id":OP,"website_id":1,"branch":"main","state":"expired","release_id":2,"manifest":null,"outcome":null,"created_at":"2026-11-18T00:00:00Z","updated_at":"2026-11-18T00:00:00Z","original_evidence":{"protocol":"retained_upload","version":1,"destination":"live","manifest_id":null,"release_json_sha256":"a".repeat(64),"request_fingerprint":null}});
+        let value = json!({"version":1,"operation_id":OP,"upload_id":OP,"website_id":1,"branch":"main","state":"expired","release_id":2,"manifest":null,"outcome":null,"created_at":"2026-11-18T00:00:00Z","updated_at":"2026-11-18T00:00:00Z","original_evidence":{"protocol":"retained_upload","version":1,"destination":"live","manifest_id":null,"release_json_sha256":"a".repeat(64),"request_fingerprint":null}});
         let response: History = serde_json::from_value(value.clone()).unwrap();
         response.validate("site", "main", OP).unwrap();
         assert!(response.validate("site", "preview", OP).is_err());
@@ -161,10 +161,10 @@ mod tests {
         assert!(serde_json::from_value::<History>(unsealed).unwrap().validate("site", "main", OP).is_err());
     }
     #[test]
-    fn inspection_and_retained_releases_reject_old_or_mixed_envelopes() {
-        let value = json!({"version":2,"site":"site","branch":"main","release_id":null,"generation":0,"inspection":{"state":"ready","edge_state":"unverified","edge_release_id":null,"pointer_release_id":null,"recorded_release_id":null,"generation":0,"unresolved_activations":[]},"releases":[{"release_id":1,"created_at":"2026-11-18T00:00:00Z","selected":null,"available":true,"original_evidence":null}]});
+    fn inspection_and_retained_releases_reject_unsupported_or_mixed_envelopes() {
+        let value = json!({"version":1,"site":"site","branch":"main","release_id":null,"generation":0,"inspection":{"state":"ready","edge_state":"unverified","edge_release_id":null,"pointer_release_id":null,"recorded_release_id":null,"generation":0,"unresolved_activations":[]},"releases":[{"release_id":1,"created_at":"2026-11-18T00:00:00Z","selected":null,"available":true,"original_evidence":null}]});
         serde_json::from_value::<Releases>(value.clone()).unwrap().validate("site", "main").unwrap();
-        let mut old = value.clone(); old["version"] = json!(1);
+        let mut old = value.clone(); old["version"] = json!(2);
         assert!(serde_json::from_value::<Releases>(old).unwrap().validate("site", "main").is_err());
         let mut mixed = value.clone(); mixed["inspection"]["target"] = json!("live");
         assert!(serde_json::from_value::<Releases>(mixed).is_err());

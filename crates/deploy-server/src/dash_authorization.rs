@@ -132,7 +132,7 @@ impl Dash {
     }
     pub fn protocol(headers: &HeaderMap) -> Result<()> {
         let mut values = headers.get_all("x-website-protocol-version").iter();
-        if values.next().is_some_and(|v| v == "2") && values.next().is_none() {
+        if values.next().is_some_and(|v| v == "1") && values.next().is_none() {
             Ok(())
         } else {
             Err(Error::protocol())
@@ -180,7 +180,7 @@ impl Dash {
             return Err(Error::invalid());
         }
         let request = AuthorizationRequest {
-            version: 2,
+            version: 1,
             action,
             branch: branch.into(),
             deploy_id: deploy_id.into(),
@@ -193,7 +193,7 @@ impl Dash {
                     .map_err(|_| Error::unavailable())?,
             )
             .header("authorization", credential)
-            .header("x-website-protocol-version", "2")
+            .header("x-website-protocol-version", "1")
             .header(
                 "x-dash-service-authorization",
                 self.service_authorization.clone(),
@@ -236,7 +236,7 @@ impl Dash {
         website: &str,
     ) -> Result<()> {
         let p = &a.storage_policy;
-        if a.version != 2
+        if a.version != 1
             || a.user_id == 0
             || a.website_id == 0
             || a.user_id > MAX_SAFE_INTEGER
@@ -322,7 +322,7 @@ pub(crate) fn safe_denial(status: StatusCode, bytes: &[u8]) -> Option<Error> {
         error: BoundaryError,
     }
     let body = strict_json::<Denial>(bytes).ok()?;
-    if body.version != 2
+    if body.version != 1
         || deploy_core::publication::error_http_status(&body.error.code) != Some(status.as_u16())
         || deploy_core::publication::validate_safe_error(&body.error).is_err()
     {
@@ -392,13 +392,13 @@ mod tests {
     #[test]
     fn authorization_binds_the_deploy_and_generic_storage_policy() {
         let request = AuthorizationRequest {
-            version: 2,
+            version: 1,
             action: Action::Upload,
             branch: "main".into(),
             deploy_id: "7ce8d243-dbad-4e16-85ba-4c0ff94527f9".into(),
         };
         let value = serde_json::json!({
-            "version":2,"user_id":17,"website_id":42,"website":"example",
+            "version":1,"user_id":17,"website_id":42,"website":"example",
             "branch":"main","action":"upload","deploy_id":request.deploy_id,
             "expected_generation":3,"token_expires_at":null,
             "storage_policy":{"environment":"prod",
@@ -410,7 +410,7 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&request).unwrap(),
             serde_json::json!({
-                "version":2,"action":"upload","branch":"main","deploy_id":request.deploy_id,
+                "version":1,"action":"upload","branch":"main","deploy_id":request.deploy_id,
             })
         );
         for (pointer, replacement) in [
@@ -474,7 +474,7 @@ mod tests {
 
     #[test]
     fn generic_denials_preserve_safe_details_without_pinning_message_text() {
-        let body = br#"{"version":2,"error":{"code":"invalid_build","stage":"build","message":"Completed build changed during validation","details":{"reason":"identity_changed"}}}"#;
+        let body = br#"{"version":1,"error":{"code":"invalid_build","stage":"build","message":"Completed build changed during validation","details":{"reason":"identity_changed"}}}"#;
         let error = safe_denial(StatusCode::UNPROCESSABLE_ENTITY, body).unwrap();
         assert_eq!(
             error.body.message,

@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 
 fn unknown(record: &Record) -> Value {
-    json!({"version":2,"operation_id":record.operation_id,"deploy_id":record.upload_id,
+    json!({"version":1,"operation_id":record.operation_id,"deploy_id":record.upload_id,
         "website_id":record.binding.website_id,"branch":record.binding.branch,
         "manifest_id":record.manifest_id,"expected_generation":record.binding.expected_generation,
         "state":"prepared","result":"unknown","release_id":null,"generation":null,

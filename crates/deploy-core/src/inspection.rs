@@ -80,14 +80,14 @@ pub struct SelectedManifest {
 
 impl SelectedManifest {
     pub fn validate(&self, site: &str, branch: &str, website_id: u64) -> Result<(), PathError> {
-        if self.version != 2 || self.website_id != website_id || website_id == 0
+        if self.version != 1 || self.website_id != website_id || website_id == 0
             || website_id > MAX_SAFE_INTEGER || self.branch != branch
             || crate::validate_branch(branch).is_err() || self.generation > MAX_SAFE_INTEGER
         { return Err(PathError("selected manifest binding mismatch")); }
         match (&self.manifest, &self.original_evidence) {
             (None, None) if self.generation == 0 => Ok(()),
             (Some(PublicationManifest::Current(manifest)), None)
-                if manifest.version == 2 && manifest.site == site && manifest.branch == branch
+                if manifest.version == 1 && manifest.site == site && manifest.branch == branch
                     && canonical_uuid(&manifest.deploy_id) => validate_manifest_inventory(manifest),
             (Some(PublicationManifest::Historical(value)), Some(evidence)) =>
                 validate_original_manifest(value, evidence, site, branch, None),

@@ -52,7 +52,8 @@ pub struct PublicationExpectation<'a> {
     pub manifest: &'a BoundaryManifest,
 }
 
-/// Only a nonnull sealed migration discriminator permits an original read payload.
+/// Strict branch/target shapes distinguish current and historical manifests even
+/// when both use revision 1; only sealed evidence permits a historical read.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum PublicationManifest {
@@ -118,7 +119,7 @@ impl Publication {
     pub fn validate(&self, expected: &PublicationExpectation<'_>) -> Result<(), PathError> {
         let manifest = self.manifest.as_ref().and_then(PublicationManifest::current)
             .ok_or(PathError("current publication manifest missing"))?;
-        if self.version != 2
+        if self.version != 1
             || self.original_evidence.is_some()
             || !canonical_uuid(&self.deploy_id)
             || !canonical_uuid(&self.operation_id)
@@ -141,7 +142,7 @@ impl Publication {
                 .is_some_and(|id| id == 0 || id > MAX_SAFE_INTEGER)
             || self.generation.is_some_and(|n| n > MAX_SAFE_INTEGER)
             || manifest != expected.manifest
-            || manifest.version != 2
+            || manifest.version != 1
             || validate_site(&manifest.site).is_err()
             || manifest.deploy_id != self.deploy_id
             || manifest.branch != self.branch
@@ -157,7 +158,7 @@ impl Publication {
     pub fn validate_read(&self, site: &str, branch: &str, operation_id: &str) -> Result<(), PathError> {
         if let Some(evidence) = &self.original_evidence {
             evidence.validate(branch)?;
-            if self.version != 2 || self.branch != branch || self.operation_id != operation_id
+            if self.version != 1 || self.branch != branch || self.operation_id != operation_id
                 || !canonical_uuid(&self.operation_id) || !canonical_uuid(&self.deploy_id)
                 || self.operation_id == self.deploy_id || self.website_id == 0
                 || self.website_id > MAX_SAFE_INTEGER || self.attempt == 0

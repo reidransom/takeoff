@@ -77,7 +77,7 @@ pub fn dry_run_directory(
     let endpoint = endpoint::Endpoint::daemon(base_url, &options.site, &token)?;
     let summary: DryRunSummary =
         endpoint::json(endpoint.post(&endpoint::client()?, "plan").json(&request))?;
-    if summary.version != 2 || summary.missing_bytes > deploy_core::boundary::MAX_SAFE_INTEGER
+    if summary.version != 1 || summary.missing_bytes > deploy_core::boundary::MAX_SAFE_INTEGER
         || summary.added.iter().chain(&summary.changed).chain(&summary.removed).any(|p| deploy_core::validate_relative_path(p).is_err()) {
         return Err(PushError::new("takeoffd", "unsupported comparison version"));
     }

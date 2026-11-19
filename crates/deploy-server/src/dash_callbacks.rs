@@ -145,7 +145,7 @@ impl Dash {
         let mut request = self
             .client
             .request(method, url)
-            .header("x-website-protocol-version", "2")
+            .header("x-website-protocol-version", "1")
             .header(
                 "x-dash-service-authorization",
                 self.service_authorization.clone(),
@@ -164,7 +164,7 @@ impl Dash {
                 Some(headers),
             )?
             .json(&Publish {
-                version: 2,
+                version: 1,
                 operation_id: &record.operation_id,
                 deploy_id: &record.upload_id,
                 branch: &record.binding.branch,
@@ -197,7 +197,7 @@ impl Dash {
         let request = self
             .publication_request(Method::POST, url, Some(headers))?
             .json(&Recovery {
-                version: 2,
+                version: 1,
                 deploy_id: &record.upload_id,
                 manifest_id: &record.manifest_id,
             });
@@ -220,7 +220,7 @@ mod tests {
 
     fn manifest() -> BoundaryManifest {
         BoundaryManifest {
-            version: 2,
+            version: 1,
             site: "example".into(),
             branch: "main".into(),
             deploy_id: DEPLOY.into(),
@@ -244,7 +244,7 @@ mod tests {
 
     fn outcome() -> Value {
         let manifest = manifest();
-        json!({"version":2,"operation_id":OPERATION,"deploy_id":DEPLOY,"website_id":42,
+        json!({"version":1,"operation_id":OPERATION,"deploy_id":DEPLOY,"website_id":42,
             "branch":"main","manifest_id":manifest_digest(&manifest),"expected_generation":3,
             "state":"committed","result":"succeeded","release_id":101,"generation":4,
             "manifest":manifest,"error":null,"attempt":1,"original_evidence":null})
@@ -255,7 +255,7 @@ mod tests {
         let manifest = manifest();
         let digest = manifest_digest(&manifest);
         let publish = serde_json::to_value(Publish {
-            version: 2,
+            version: 1,
             operation_id: OPERATION,
             deploy_id: DEPLOY,
             branch: "main",
@@ -266,17 +266,17 @@ mod tests {
         .unwrap();
         assert_eq!(
             publish,
-            json!({"version":2,"operation_id":OPERATION,"deploy_id":DEPLOY,
+            json!({"version":1,"operation_id":OPERATION,"deploy_id":DEPLOY,
             "branch":"main","expected_generation":3,"manifest_id":digest,"manifest":manifest})
         );
         assert_eq!(
             serde_json::to_value(Recovery {
-                version: 2,
+                version: 1,
                 deploy_id: DEPLOY,
                 manifest_id: &digest,
             })
             .unwrap(),
-            json!({"version":2,"deploy_id":DEPLOY,"manifest_id":digest})
+            json!({"version":1,"deploy_id":DEPLOY,"manifest_id":digest})
         );
     }
 
@@ -357,7 +357,7 @@ mod tests {
             )
             .is_err());
         }
-        let denial = br#"{"version":2,"error":{"code":"identity_conflict","stage":"build","message":"Publication identity conflicts","details":{"reason":"request_changed"}}}"#;
+        let denial = br#"{"version":1,"error":{"code":"identity_conflict","stage":"build","message":"Publication identity conflicts","details":{"reason":"request_changed"}}}"#;
         let error =
             publication_response(StatusCode::CONFLICT, denial, &expected, false).unwrap_err();
         assert_eq!(error.body.message, "Publication identity conflicts");
@@ -452,21 +452,21 @@ mod tests {
             bounded_response(
                 dash.publication_request(Method::POST, url, user.then_some(&headers))
                     .unwrap()
-                    .json(&json!({"version":2})),
+                    .json(&json!({"version":1})),
             )
             .await
             .unwrap();
             let request = String::from_utf8(request.await.unwrap()).unwrap();
             let head = request.to_ascii_lowercase();
             assert!(!head.contains("x-dash-service-id:"));
-            assert!(head.contains("x-website-protocol-version: 2\r\n"));
+            assert!(head.contains("x-website-protocol-version: 1\r\n"));
             assert!(head.contains("x-dash-service-authorization: bearer synthetic-service-secret-at-least-32-bytes\r\n"));
             assert!(!head.contains("x-takeoff-"));
             assert_eq!(
                 head.contains("\r\nauthorization: bearer current-client-token\r\n"),
                 user
             );
-            assert_eq!(request.split("\r\n\r\n").nth(1).unwrap(), "{\"version\":2}");
+            assert_eq!(request.split("\r\n\r\n").nth(1).unwrap(), "{\"version\":1}");
             task.await.unwrap();
         }
         let (url, request, task) = fixture(b"HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:1/stolen\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()).await;
@@ -531,8 +531,8 @@ mod tests {
             invalid.push(value);
         }
         for (pointer, replacement) in [
-            ("/version", json!(1)), ("/version", json!(true)),
-            ("/branch", json!("preview")), ("/manifest/version", json!(1)),
+            ("/version", json!(2)), ("/version", json!(true)),
+            ("/branch", json!("preview")), ("/manifest/version", json!(2)),
             ("/manifest/branch", json!("preview")), ("/manifest_id", Value::Null),
             ("/manifest", Value::Null), ("/manifest/files", Value::Null),
             ("/manifest/private_files", Value::Null), ("/attempt", json!(0)),
@@ -560,7 +560,7 @@ mod tests {
             }
         }
         let bytes = serde_json::to_string(&outcome()).unwrap()
-            .replacen("\"version\":2", "\"version\":2,\"version\":2", 1);
+            .replacen("\"version\":1", "\"version\":1,\"version\":1", 1);
         assert!(publication_response(StatusCode::OK, bytes.as_bytes(), &expected, true).is_err());
     }
 }

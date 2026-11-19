@@ -146,7 +146,7 @@ impl Sessions {
 }
 fn validate_record(id: &str, record: &mut Record) -> std::result::Result<(), &'static str> {
     let b = &record.binding;
-    if record.version != 2 {
+    if record.version != 1 {
         return Err("unsupported session revision: inspect offline and archive outside the active transfer root");
     }
     if record.upload_id != id

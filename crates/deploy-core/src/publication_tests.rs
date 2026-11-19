@@ -10,7 +10,7 @@ const OPERATION: &str = "a6dc92c0-23f7-4a03-8a58-ad3b7f463045";
 
 fn manifest() -> BoundaryManifest {
     BoundaryManifest {
-        version: 2,
+        version: 1,
         site: "example".into(),
         branch: "main".into(),
         deploy_id: DEPLOY.into(),
@@ -42,7 +42,7 @@ fn expectation<'a>(manifest: &'a BoundaryManifest, digest: &'a str) -> Publicati
 
 fn committed() -> Value {
     let manifest = manifest();
-    json!({"version":2,"operation_id":OPERATION,"deploy_id":DEPLOY,"website_id":42,
+    json!({"version":1,"operation_id":OPERATION,"deploy_id":DEPLOY,"website_id":42,
         "branch":"main","manifest_id":manifest_digest(&manifest),"expected_generation":3,
         "state":"committed","result":"succeeded","release_id":101,"generation":4,
         "manifest":manifest,"error":null,"attempt":1,"original_evidence":null})
@@ -88,7 +88,7 @@ fn committed_is_the_only_success_and_round_trips_all_metadata() {
 #[test]
 fn every_original_publication_identity_component_is_checked() {
     for (field, replacement) in [
-        ("version", json!(1)),
+        ("version", json!(2)),
         ("operation_id", json!(DEPLOY)),
         ("deploy_id", json!(OPERATION)),
         ("website_id", json!(43)),
@@ -124,7 +124,7 @@ fn canonical_full_manifest_and_its_own_digest_must_match() {
     ] {
         let mut value = committed();
         value["manifest"][field] = match field {
-            "version" => json!(1),
+            "version" => json!(2),
             "files" | "private_files" | "assets" => json!([]),
             _ => json!("wrong"),
         };
@@ -241,15 +241,15 @@ fn admission_and_terminal_states_require_consistent_evidence() {
 fn parsing_rejects_obsolete_unknown_duplicate_missing_and_non_contract_fields() {
     let original = serde_json::to_string(&committed()).unwrap();
     for fragment in [
-        "\"version\":2,\"version\":2",
+        "\"version\":1,\"version\":1",
         "\"version\":true",
-        "\"version\":2.0",
+        "\"version\":1.0",
         "\"version\":-1",
         "\"version\":9007199254740992",
         "\"version\":NaN",
     ] {
         assert!(
-            Publication::parse(original.replace("\"version\":2", fragment).as_bytes()).is_err()
+            Publication::parse(original.replace("\"version\":1", fragment).as_bytes()).is_err()
         );
     }
     for pointer in ["", "/manifest", "/manifest/files/0"] {
@@ -348,7 +348,7 @@ fn safe_errors_accept_new_public_prose_but_reject_native_diagnostics() {
 }
 
 fn historical_selected() -> Value {
-    json!({"version":2,"website_id":42,"branch":"main","generation":7,
+    json!({"version":1,"website_id":42,"branch":"main","generation":7,
         "manifest":{"version":1,"site":"example","target":"live","upload_id":DEPLOY,
             "files":[],"assets":[]},
         "original_evidence":{"protocol":"retained_upload","version":1,"destination":"live",
@@ -372,6 +372,16 @@ fn historical_reads_require_exact_sealed_discriminator_without_inventing_private
         let parsed = crate::boundary::strict_json::<SelectedManifest>(&serde_json::to_vec(&value).unwrap());
         assert!(parsed.is_err() || parsed.unwrap().validate("example", "main", 42).is_err(), "{pointer}");
     }
+    let mut unsupported = original.clone();
+    unsupported["version"] = json!(2);
+    let parsed: SelectedManifest = crate::boundary::strict_json(
+        &serde_json::to_vec(&unsupported).unwrap()).unwrap();
+    assert!(parsed.validate("example", "main", 42).is_err());
+    let mut current_shape = original.clone();
+    current_shape["manifest"] = serde_json::to_value(manifest()).unwrap();
+    let parsed: SelectedManifest = crate::boundary::strict_json(
+        &serde_json::to_vec(&current_shape).unwrap()).unwrap();
+    assert!(parsed.validate("example", "main", 42).is_err());
     let mut mixed = original;
     mixed["manifest"]["branch"] = json!("main");
     let parsed: SelectedManifest = crate::boundary::strict_json(&serde_json::to_vec(&mixed).unwrap()).unwrap();
@@ -384,6 +394,8 @@ fn historical_publication_is_observational_not_a_current_success_binding() {
     value["original_evidence"] = json!({"protocol":"completed_build","version":1,
         "destination":"live","manifest_id":value["manifest_id"],"request_fingerprint":null,
         "release_json_sha256":null});
+    let current_with_evidence = Publication::parse(&serde_json::to_vec(&value).unwrap()).unwrap();
+    assert!(current_with_evidence.validate_read("example", "main", OPERATION).is_err());
     let original_manifest = value["manifest"].as_object_mut().unwrap();
     original_manifest.remove("branch");
     original_manifest.insert("target".into(), json!("live"));
@@ -393,6 +405,8 @@ fn historical_publication_is_observational_not_a_current_success_binding() {
     assert_eq!(serde_json::to_value(&publication).unwrap(), value);
     let current = manifest();
     assert!(publication.validate(&expectation(&current, &manifest_digest(&current))).is_err());
+    value["original_evidence"] = Value::Null;
+    assert!(Publication::parse(&serde_json::to_vec(&value).unwrap()).is_err());
 }
 
 #[test]
@@ -405,11 +419,22 @@ fn selected_inventory_and_asset_policy_reject_cross_role_and_namespace_forgery()
     current.assets = vec![format!("{}/{}{}-caf%C3%A9.bin",
         policy.cdn_base_url, policy.asset_prefix, "a".repeat(64))];
     let mut selected = SelectedManifest {
-        version: 2, website_id: 42, branch: "main".into(), generation: 1,
+        version: 1, website_id: 42, branch: "main".into(), generation: 1,
         manifest: Some(PublicationManifest::Current(current.clone())), original_evidence: None,
     };
     selected.validate("example", "main", 42).unwrap();
     selected.validate_asset_policy(&policy).unwrap();
+    for field in ["version", "manifest"] {
+        let mut unsupported = serde_json::to_value(&selected).unwrap();
+        if field == "manifest" {
+            unsupported["manifest"]["version"] = json!(2);
+        } else {
+            unsupported["version"] = json!(2);
+        }
+        let parsed: SelectedManifest = crate::boundary::strict_json(
+            &serde_json::to_vec(&unsupported).unwrap()).unwrap();
+        assert!(parsed.validate("example", "main", 42).is_err());
+    }
     for bad in [
         format!("{}/example/preview/assets-rev/{}-file.bin", policy.cdn_base_url, "a".repeat(64)),
         format!("{}/{}{}-file%2Fname.bin", policy.cdn_base_url, policy.asset_prefix, "a".repeat(64)),

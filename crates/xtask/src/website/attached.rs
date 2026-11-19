@@ -255,8 +255,8 @@ fn validate_descriptor(args: &Args, descriptor: &Value) -> Result<Vec<String>> {
     require(
         descriptor["schema"] == "dash.takeoff-e2e.fixture"
             && descriptor["schema_version"] == 3
-            && descriptor["protocol_version"] == 2,
-        "incompatible descriptor; recreate explicitly with schema 3 / protocol 2 tooling",
+            && descriptor["protocol_version"] == 1,
+        "incompatible descriptor; recreate explicitly with schema 3 / protocol 1 tooling",
     )?;
     for field in ["branch", "default_branch"] {
         deploy_core::validate_branch(text(descriptor, field)?)?;
@@ -269,7 +269,7 @@ fn validate_descriptor(args: &Args, descriptor: &Value) -> Result<Vec<String>> {
         private_text(&args.descriptor.parent().ok_or("descriptor parent missing")?.join("ownership.json"))?.as_bytes(),
     )?;
     require(
-        record["schema_version"] == 3 && record["protocol_version"] == 2
+        record["schema_version"] == 3 && record["protocol_version"] == 1
             && record.get("target").is_none() && record.get("live").is_none()
             && ["identity", "ownership_id", "site", "site_id", "owner_id", "branch",
                 "branch_id", "default_branch", "storage_environment"]
@@ -373,7 +373,7 @@ fn validate_inspection(
     require(
         value["schema"] == "dash.takeoff-e2e.inspection"
             && value["schema_version"] == 3
-            && value["protocol_version"] == 2
+            && value["protocol_version"] == 1
             && value.get("target").is_none() && value.get("live").is_none()
             && value["read_only"] == true
             && value["identity"] == descriptor["identity"]
@@ -426,7 +426,7 @@ fn validate_inspection(
                 text(descriptor, "site")?, text(descriptor, "branch")?, Some(text(row, "deploy_id")?))?;
         } else {
             let manifest: deploy_core::boundary::BoundaryManifest = serde_json::from_value(row["manifest"].clone())?;
-            require(manifest.version == 2 && manifest.site == text(descriptor, "site")?
+            require(manifest.version == 1 && manifest.site == text(descriptor, "site")?
                 && manifest.branch == text(descriptor, "branch")? && manifest.deploy_id == text(row, "deploy_id")?,
                 "release manifest identity mismatch")?;
         }
@@ -463,7 +463,7 @@ fn assert_dry(comparison: &Value, previous: &Inventory, expected: &Inventory) ->
         .collect();
     require(
         keys == BTreeSet::from(["version", "added", "removed", "changed", "missing_bytes"])
-            && comparison["version"] == 2
+            && comparison["version"] == 1
             && ["added", "removed", "changed"]
                 .iter()
                 .all(|k| comparison[*k] == wanted[*k]),
@@ -621,7 +621,7 @@ impl AttachedRun {
             inspector: None,
             pending_before: None,
             overmind: PathBuf::from("overmind"),
-            evidence: json!({"schema":"takeoff.attached-dev-evidence","schema_version":3,"protocol_version":2,"status":"running","phase":"inputs","commands":[],"scenarios":[],
+            evidence: json!({"schema":"takeoff.attached-dev-evidence","schema_version":3,"protocol_version":1,"status":"running","phase":"inputs","commands":[],"scenarios":[],
                 "accounting":"observed Dash manifests/outcomes and actual CLI completed counts; not daemon plans or packet capture", "publication_attempted":false,
                 "external_evidence":{"runtime_readiness":{"status":"deferred","verified":false},"provider_readiness":{"status":"deferred","verified":false},"provider_failure_diagnostics":{"status":"deferred","verified":false}},"limitations":DEFERRED}),
             http: Client::builder()

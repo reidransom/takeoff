@@ -67,7 +67,7 @@ pub async fn inspect(
                 .map_err(|_| Error::unavailable())?,
         )
         .header("authorization", credential)
-        .header("x-website-protocol-version", "2")
+        .header("x-website-protocol-version", "1")
         .header(
             "x-dash-service-authorization",
             &state.dash.service_authorization,
@@ -119,7 +119,7 @@ pub async fn inspect(
         }
     }
     Ok(Json(
-        json!({"version":2,"added":current.keys().filter(|p| !prior.contains_key(*p)).collect::<Vec<_>>(),"changed":current.keys().filter(|p| prior.get(*p).is_some_and(|old| old != &current[*p])).collect::<Vec<_>>(),"removed":prior.keys().filter(|p| !current.contains_key(*p)).collect::<Vec<_>>(),"missing_bytes":missing_bytes}),
+        json!({"version":1,"added":current.keys().filter(|p| !prior.contains_key(*p)).collect::<Vec<_>>(),"changed":current.keys().filter(|p| prior.get(*p).is_some_and(|old| old != &current[*p])).collect::<Vec<_>>(),"removed":prior.keys().filter(|p| !current.contains_key(*p)).collect::<Vec<_>>(),"missing_bytes":missing_bytes}),
     ))
 }
 async fn previous(
@@ -131,7 +131,7 @@ async fn previous(
         None => return BTreeMap::new(),
         Some(PublicationManifest::Current(manifest)) => manifest,
         Some(PublicationManifest::Historical(value)) => {
-            // Project known inventory only. Never manufacture a revision-2
+            // Project known inventory only. Never manufacture a revision-1
             // manifest, fill missing private inventory, or recompute old hashes.
             let mut known = BTreeMap::new();
             for (key, role) in [("files", "public"), ("private_files", "private")] {

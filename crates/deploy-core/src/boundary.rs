@@ -102,7 +102,7 @@ impl From<&UploadFile> for BoundaryFile {
 pub fn validate_upload(site: &str, request: &mut UploadRequest) -> Result<u64, PathError> {
     validate_site(site)?;
     crate::validate_branch(&request.branch)?;
-    if request.version != 2 {
+    if request.version != 1 {
         return Err(PathError("unsupported version"));
     }
     validate_assets(&request.cdn_blobs)?;
@@ -161,7 +161,7 @@ pub fn validate_upload(site: &str, request: &mut UploadRequest) -> Result<u64, P
 }
 pub fn upload_manifest(site: &str, deploy_id: &str, request: &UploadRequest) -> BoundaryManifest {
     BoundaryManifest {
-        version: 2,
+        version: 1,
         site: site.into(),
         branch: request.branch.clone(),
         deploy_id: deploy_id.into(),

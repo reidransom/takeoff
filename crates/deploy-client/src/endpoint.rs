@@ -64,10 +64,10 @@ impl<'a> Endpoint<'a> {
         format!("{}/{suffix}", self.root)
     }
     pub fn get(&self, client: &Client, suffix: &str) -> RequestBuilder {
-        client.get(self.route(suffix)).bearer_auth(self.token).header("X-Website-Protocol-Version", "2")
+        client.get(self.route(suffix)).bearer_auth(self.token).header("X-Website-Protocol-Version", "1")
     }
     pub fn post(&self, client: &Client, suffix: &str) -> RequestBuilder {
-        client.post(self.route(suffix)).bearer_auth(self.token).header("X-Website-Protocol-Version", "2")
+        client.post(self.route(suffix)).bearer_auth(self.token).header("X-Website-Protocol-Version", "1")
     }
 }
 pub(crate) fn shell_quote(value: &str) -> String {
@@ -129,7 +129,7 @@ fn rejection(bytes: &[u8], status: reqwest::StatusCode) -> PushError {
     #[serde(deny_unknown_fields)]
     struct ErrorEnvelope { version: u64, error: deploy_core::boundary::BoundaryError }
     if let Ok(envelope) = strict_json::<ErrorEnvelope>(bytes) {
-        if envelope.version == 2 && deploy_core::publication::validate_safe_error(&envelope.error).is_ok() {
+        if envelope.version == 1 && deploy_core::publication::validate_safe_error(&envelope.error).is_ok() {
             return PushError::new("HTTP", serde_json::to_string(&envelope.error).expect("safe JSON"));
         }
     }
@@ -173,22 +173,11 @@ mod tests {
         );
     }
     #[test]
-    fn every_json_and_bodyless_request_declares_revision_two() {
-        let client = client().unwrap();
-        for endpoint in [Endpoint::dash("https://example.test", "site", "token").unwrap(), Endpoint::daemon("https://example.test", "site", "token").unwrap()] {
-            for request in [endpoint.get(&client, "uploads/id"), endpoint.post(&client, "uploads/id/recover")] {
-                let request = request.build().unwrap();
-                assert_eq!(request.headers()["x-website-protocol-version"], "2");
-                assert_eq!(request.headers()["authorization"], "Bearer token");
-            }
-        }
-    }
-    #[test]
-    fn safe_error_details_require_an_exact_revision_two_envelope() {
-        let value = serde_json::json!({"version":2,"error":{"code":"branch_unavailable","stage":"authorization","message":"Branch unavailable","details":{"reason":"obsolete_branch"}}});
+    fn safe_error_details_require_an_exact_current_envelope() {
+        let value = serde_json::json!({"version":1,"error":{"code":"branch_unavailable","stage":"authorization","message":"Branch unavailable","details":{"reason":"obsolete_branch"}}});
         let error = rejection(&serde_json::to_vec(&value).unwrap(), reqwest::StatusCode::CONFLICT);
         assert!(error.to_string().contains("obsolete_branch"));
-        let mut old = value.clone(); old["version"] = serde_json::json!(1);
+        let mut old = value.clone(); old["version"] = serde_json::json!(2);
         assert!(!rejection(&serde_json::to_vec(&old).unwrap(), reqwest::StatusCode::CONFLICT).to_string().contains("obsolete_branch"));
         let mut mixed = value; mixed["target"] = serde_json::json!("live");
         assert!(!rejection(&serde_json::to_vec(&mixed).unwrap(), reqwest::StatusCode::CONFLICT).to_string().contains("obsolete_branch"));

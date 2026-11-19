@@ -1,17 +1,16 @@
 # Using the Takeoff client
 
-## Revision-2 compatibility
+## Website protocol v1
 
-Use Takeoff 0.2.0 or later with matching revision-2 core, client, daemon and Dash
-after the stopped-writer migration. Version 0.1.1 and revision-1 persisted state
-are incompatible: stop writers and preserve unresolved IDs/evidence; never clear
-state or allocate a replacement operation to conceal an unknown outcome.
-Every request declares `X-Website-Protocol-Version: 2`, including binary PUT and
-bodyless requests; JSON bodies also declare integer `version: 2`. Old/mixed
-responses fail closed without downgrade, aliases or replacement retries.
-For standalone Linux clients, use 0.2.1 or later: its musl build avoids the
-0.2.0 client's host-glibc NSS incompatibility. The revision-2 wire contract
-remains compatible with the 0.2.0 daemon.
+Takeoff is still in testing. Build the core, client, daemon and Dash together
+from matching checkouts; there is one current website protocol, v1.
+Every request declares `X-Website-Protocol-Version: 1`, including binary PUT and
+bodyless requests; JSON bodies also declare integer `version: 1`. Other revisions
+and mixed schemas fail closed without downgrade, aliases or replacement retries.
+The Dash `/api/v2` URL namespace is independent of this website protocol revision.
+Rebuild and restart the daemon as well as the client when changing the protocol.
+Preserve unresolved operation IDs and evidence; do not clear testing state or
+allocate replacement operations to conceal an unknown outcome.
 
 `--target` still selects the project configuration environment. `--branch`
 overrides configured `branch`, then the current Git branch. Git `main` publishes
@@ -27,7 +26,7 @@ recover that same operation if authorized. Historical reads preserve original
 manifests/outcomes and `original_evidence`; they are not new publication inputs
 or current edge-health assertions, and historical IDs cannot be recovered.
 Legacy upload history may preserve one UUID as both operation and upload ID
-when sealed `original_evidence` identifies it; new revision-2 operations still
+when sealed `original_evidence` identifies it; new revision-1 operations still
 require distinct identities. Never replace a historical UUID to satisfy a
 current-operation constraint.
 
@@ -51,15 +50,14 @@ HTTP 426 means incompatible protocol; 422 means malformed/mixed fields;
 409 `branch_unavailable` rejects obsolete `live`, missing or disabled branches.
 409 `historical_operation` makes a migrated original ID read-only. None is an
 instruction to downgrade, alias to main, create a branch, or allocate a new
-operation. Deliberate historical selection uses a fresh revision-2 rollback ID
+operation. Deliberate historical selection uses a fresh revision-1 rollback ID
 and unchanged retained release ID/current generation. The dashboard provides
 list/state/create/disable only; activation, rollback and recovery are API/CLI
 operations. Default disable/delete is forbidden.
 
-The 0.2.0 version identifies the minimum compatible implementation, not proof a
-download/image has been published. Confirm actual artifact revision and checksum
-against the matching Dash release before installation. Remote publication and
-deployment require separate authorization.
+Package versions do not identify the wire contract. Confirm actual artifact
+revision and checksum against the matching Dash build before installation.
+Remote publication and deployment require separate authorization.
 
 
 Takeoff scans and hashes your built files, uploads missing content through
@@ -677,7 +675,7 @@ The Takeoff-owned lifecycle and HTTP assertions are a reusable native Rust libra
 
 Dash owns disposable TestConfig HTTP/provider/Caddy hosting and PostgreSQL
 fixtures. The native scenario library does not create databases or launch
-services: the fixture owner supplies real operations, exact revision-2
+services: the fixture owner supplies real operations, exact revision-1
 publication envelopes and complete measured observations. Its descriptor supplies
 the website ID, exact enabled `branch` and stored `default_branch`; every CLI
 operation and assertion uses that destination, including preview branches.
@@ -768,7 +766,7 @@ cargo run --locked -p xtask -- website-generate --revision A \
 authenticated daemon fixture. It does not provision services, reset databases,
 purge provider storage or change the committed example source.
 
-Provision schema-3 / protocol-2 ownership/descriptor files with Dash's
+Provision schema-3 / protocol-1 ownership/descriptor files with Dash's
 `scripts/setup_takeoff_e2e.py setup`, supplying `--daemon-origin` and, when needed,
 `--ca-file`. DevConfig uses the existing Overmind environment. Ordinary TestConfig
 requires a matching local `dashdb_test_takeoff_boundary_*` database and loopback
@@ -1206,11 +1204,11 @@ All paths are website resources under `/api/v2/websites/<slug>`:
 
 | Request | Contract |
 | --- | --- |
-| `POST /authorize` | `{version:2,action,branch,deploy_id}`; action is `inspect`, `upload`, `publish` or `recover`. Returns stable user/website identity, canonical website slug, branch/generation, token expiry and non-secret provider policy. No transfer receipt or session is created. |
+| `POST /authorize` | `{version:1,action,branch,deploy_id}`; action is `inspect`, `upload`, `publish` or `recover`. Returns stable user/website identity, canonical website slug, branch/generation, token expiry and non-secret provider policy. No transfer receipt or session is created. |
 | `GET /manifest?branch=<name>` | Returns `{version,website_id,branch,generation,manifest,original_evidence}`; nullable selected mixed manifest, observational and fail-closed on degraded selection. |
-| `POST /publications` | `{version:2,operation_id,deploy_id,branch,expected_generation,manifest_id,manifest}`; publishes the completed build at its original location. |
+| `POST /publications` | `{version:1,operation_id,deploy_id,branch,expected_generation,manifest_id,manifest}`; publishes the completed build at its original location. |
 | `GET /publications/<operation_id>` | Reads the original recorded outcome only. No repair, reauthorization grant or file-deletion acknowledgement. |
-| `POST /publications/<operation_id>/recover` | `{version:2,deploy_id,manifest_id}`; explicitly asks Dash to reconcile the original operation/generation. |
+| `POST /publications/<operation_id>/recover` | `{version:1,deploy_id,manifest_id}`; explicitly asks Dash to reconcile the original operation/generation. |
 
 Daemon calls use `Authorization: Bearer <current user token>` plus the separately
 configured `X-Dash-Service-Authorization: Bearer <secret>`.
@@ -1230,7 +1228,7 @@ An identical original request returns its recorded outcome; changed identity or
 content conflicts, and cross-website/unknown operation IDs are indistinguishable.
 A replay of historical success cannot select that old build again.
 
-The generic manifest has exactly `{version:2,site,branch,deploy_id,files,
+The generic manifest has exactly `{version:1,site,branch,deploy_id,files,
 private_files,assets}`. File entries are `{path,size,sha256}` sorted by UTF-8 path
 bytes; private/empty arrays remain present and assets are distinct sorted scoped
 URLs. `manifest_id` is lowercase SHA-256 of RFC 8785 canonical JSON of that manifest
@@ -1317,7 +1315,7 @@ Keep this checkout beside Dash at `../dash`. On Linux x86-64 install the locked
 local dependencies, Rust, Just, Goose, native Caddy, curl, Git, tar, PostgreSQL
 client tools and agent-browser/Chromium. Local PostgreSQL needs the synthetic
 `dashu` / `password` role at `127.0.0.1:5432` with create-database permission.
-Prebuild compatible revision-2 0.2.0 native client/daemon/xtask and Dash dashboard
+Prebuild matching protocol-v1 native client/daemon/xtask and Dash dashboard
 assets. Native PostgreSQL dump/restore tools must match the local server major.
 Alternatively set `TAKEOFF_POSTGRES_TOOLS_IMAGE` to a matching already-cached image
 (for example `postgres:16-alpine`); this requires Docker, never pulls, records its

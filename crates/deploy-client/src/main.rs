@@ -204,7 +204,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 &c.url,
                 &c.site,
                 &operations::RollbackRequest {
-                    version: 2,
+                    version: 1,
                     operation_id: &id,
                     branch: &c.branch,
                     release_id: args.release,

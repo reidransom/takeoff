@@ -29,7 +29,7 @@ fn observation() -> (Value, Inventory, Value, Value) {
         .collect();
     let deploy = "00000000-0000-4000-8000-000000000001";
     let operation = "00000000-0000-4000-8000-000000000002";
-    let manifest = json!({"version":2,"site":"owned","branch":descriptor["branch"],"deploy_id":deploy,
+    let manifest = json!({"version":1,"site":"owned","branch":descriptor["branch"],"deploy_id":deploy,
         "files":files,"private_files":[],"assets":urls});
     let mut snapshot: BTreeMap<_, _> = public
         .iter()
@@ -76,7 +76,7 @@ fn args(root: &Path) -> Args {
     }
 }
 fn fixture(args: &Args) -> Value {
-    let descriptor = json!({"schema":"dash.takeoff-e2e.fixture","schema_version":3,"protocol_version":2,
+    let descriptor = json!({"schema":"dash.takeoff-e2e.fixture","schema_version":3,"protocol_version":1,
         "ownership_id":"owned-fixture","default_branch":"release",
         "identity":{"config_class":"app.config.DevConfig","storage_environment":"dev","dash_root":args.dash_root,"dash_origin":args.dash_origin,"instance":"owned","database":{"name":"dashdb_owned"}},
         "dash_origin":args.dash_origin,"daemon_origin":"http://127.0.0.1:9417","ca_file":null,
@@ -94,14 +94,14 @@ fn bind_ownership(args: &Args, descriptor: &Value) {
     write_private(&args.descriptor.parent().unwrap().join("ownership.json"), &Value::Object(record).to_string());
 }
 fn listing(descriptor: &Value, selection: &Value) -> Value {
-    json!({"version":2,"site":descriptor["site"],"branch":descriptor["branch"],
+    json!({"version":1,"site":descriptor["site"],"branch":descriptor["branch"],
         "release_id":selection["release_id"],"generation":selection["generation"],
         "inspection":{"state":"ready","edge_state":"unverified","edge_release_id":null,
             "pointer_release_id":selection["release_id"],"recorded_release_id":selection["release_id"],
             "generation":selection["generation"],"unresolved_activations":[]},"releases":[]})
 }
 fn inspection(descriptor: &Value) -> Value {
-    json!({"schema":"dash.takeoff-e2e.inspection","schema_version":3,"protocol_version":2,
+    json!({"schema":"dash.takeoff-e2e.inspection","schema_version":3,"protocol_version":1,
         "default_branch":descriptor["default_branch"],"read_only":true,"identity":descriptor["identity"],
         "site":"owned","site_id":1,"branch":descriptor["branch"],"branch_id":3,"storage_environment":"dev","provider_prefix":"owned/dev/assets-rev/",
         "selection":{"release_id":null,"generation":0,"operation_id":null,"public_root":null},"publications":[],"releases":[]})
@@ -298,7 +298,7 @@ fn dry_run_deltas_and_real_cli_summary_require_version_and_correlated_ids() {
     let a = expected("A");
     let b = expected("B");
     let mut comparison = delta(&a, &b);
-    comparison["version"] = json!(2);
+    comparison["version"] = json!(1);
     comparison["missing_bytes"] = json!(0);
     assert_dry(&comparison, &a, &b).unwrap();
     comparison["extra"] = json!(false);
@@ -453,7 +453,7 @@ fn durable_rollback_identity_precedes_mutation_and_failed_mutation_is_not_retrie
         let mut run = prepared(temporary.path());
         run.descriptor = fixture(&run.args);
         run.token = "private-token".into();
-        let body = format!("test \"$1\" = rollback\ntest \"$2\" = --release\ntest \"$3\" = 19\ntest \"$4\" = --expected-generation\ntest \"$5\" = 15\ntest \"$6\" = --operation-id\ncase \"$(cat ../evidence.json)\" in *\"$7\"*) ;; *) exit 8 ;; esac\nprintf 'called\\n' >> ../calls\nprintf '{{\"version\":2,\"operation_id\":\"%s\",\"branch\":\"release\",\"release_id\":19,\"expected_generation\":15,\"generation\":16,\"state\":\"committed\",\"original_evidence\":null}}\\n' \"$7\"\nexit {}",if fails {1} else {0});
+        let body = format!("test \"$1\" = rollback\ntest \"$2\" = --release\ntest \"$3\" = 19\ntest \"$4\" = --expected-generation\ntest \"$5\" = 15\ntest \"$6\" = --operation-id\ncase \"$(cat ../evidence.json)\" in *\"$7\"*) ;; *) exit 8 ;; esac\nprintf 'called\\n' >> ../calls\nprintf '{{\"version\":1,\"operation_id\":\"%s\",\"branch\":\"release\",\"release_id\":19,\"expected_generation\":15,\"generation\":16,\"state\":\"committed\",\"original_evidence\":null}}\\n' \"$7\"\nexit {}",if fails {1} else {0});
         script(&run.args.client, &body);
         let outcome = run.rollback(19, 15);
         let saved: Value =
@@ -727,7 +727,7 @@ fn test_config_preflight_launches_original_inspector_without_overmind_or_dotenv(
 #[test]
 fn incompatible_or_foreign_attachment_fails_before_commands_or_provider_work() {
     for (field, value) in [
-        ("schema_version", json!(2)), ("protocol_version", json!(1)),
+        ("schema_version", json!(2)), ("protocol_version", json!(2)),
         ("protocol_version", json!(3)), ("branch", json!("preview")),
         ("default_branch", json!("foreign")), ("branch_id", json!(99)),
         ("site_id", json!(99)), ("owner_id", json!(99)),
@@ -754,7 +754,7 @@ fn incompatible_or_foreign_attachment_fails_before_commands_or_provider_work() {
         assert!(run.evidence["commands"].as_array().unwrap().is_empty());
     }
     for (field, value) in [
-        ("schema_version", json!(2)), ("protocol_version", json!(1)),
+        ("schema_version", json!(2)), ("protocol_version", json!(2)),
         ("branch", json!("preview")), ("default_branch", json!("foreign")),
         ("branch_id", json!(99)), ("target", json!("live")),
     ] {
@@ -816,7 +816,7 @@ fn listing_and_rollback_require_complete_exact_returned_identity() {
     missing["releases"][0]["original_evidence"] = Value::Null;
     assert_listing(&missing, &observed).unwrap();
     let operation = "00000000-0000-4000-8000-000000000002";
-    let valid = json!({"version":2,"operation_id":operation,"branch":"release","release_id":9,
+    let valid = json!({"version":1,"operation_id":operation,"branch":"release","release_id":9,
         "expected_generation":4,"generation":5,"state":"committed","original_evidence":null});
     super::super::publication::check_rollback_outcome(&valid, "release", operation, 9, 4).unwrap();
     for field in ["version", "operation_id", "branch", "release_id", "expected_generation",

@@ -21,14 +21,14 @@ async fn revision_header_covers_every_method_after_fresh_authentication() {
         ("POST", f.url(&format!("/{id}/assets/0/complete"))),
     ];
     for (method, url) in endpoints {
-        for declaration in [None, Some("1"), Some("3"), Some("2, 2"), Some("duplicate")] {
+        for declaration in [None, Some("2"), Some("3"), Some("1, 1"), Some("duplicate")] {
             let before = f.policy.token_checks.load(Ordering::SeqCst);
             let mut request = client.request(method.parse().unwrap(), &url)
                 .bearer_auth("owner-token").build().unwrap();
             if let Some(value) = declaration {
                 if value == "duplicate" {
-                    request.headers_mut().append("x-website-protocol-version", "2".parse().unwrap());
-                    request.headers_mut().append("x-website-protocol-version", "2".parse().unwrap());
+                    request.headers_mut().append("x-website-protocol-version", "1".parse().unwrap());
+                    request.headers_mut().append("x-website-protocol-version", "1".parse().unwrap());
                 } else {
                     request.headers_mut().insert("x-website-protocol-version", value.parse().unwrap());
                 }
@@ -52,7 +52,7 @@ async fn revision_header_covers_every_method_after_fresh_authentication() {
 #[tokio::test]
 async fn json_revisions_shapes_and_obsolete_branch_fail_before_allocation() {
     let f = Fixture::new(Default::default()).await;
-    for version in [0, 1, 3] {
+    for version in [0, 2, 3] {
         let mut value = request();
         value["version"] = json!(version);
         code(f.client.post(f.url("")).bearer_auth("owner-token").json(&value)
@@ -62,7 +62,7 @@ async fn json_revisions_shapes_and_obsolete_branch_fail_before_allocation() {
             .send().await.unwrap(), StatusCode::UPGRADE_REQUIRED, "protocol_version_unsupported").await;
     }
     let mut shapes = Vec::new();
-    for version in [json!("2"), json!(2.0), json!(true), Value::Null, json!(-1), json!(9007199254740992u64)] {
+    for version in [json!("1"), json!(1.0), json!(true), Value::Null, json!(-1), json!(9007199254740992u64)] {
         let mut value = request();
         value["version"] = version;
         shapes.push(value.to_string());
@@ -75,9 +75,9 @@ async fn json_revisions_shapes_and_obsolete_branch_fail_before_allocation() {
     shapes.push(mixed.to_string());
     mixed.as_object_mut().unwrap().remove("branch");
     shapes.push(mixed.to_string());
-    shapes.push(r#"{"version":2,"version":2,"branch":"main","files":[]}"#.into());
-    shapes.push(r#"{"version":2,"branch":"main","files":[],"extra":null}"#.into());
-    shapes.push(r#"{"version":2,"branch":"main","files":[{"role":"public","path":"index.html","size":true,"sha256":"bad"}]}"#.into());
+    shapes.push(r#"{"version":1,"version":1,"branch":"main","files":[]}"#.into());
+    shapes.push(r#"{"version":1,"branch":"main","files":[],"extra":null}"#.into());
+    shapes.push(r#"{"version":1,"branch":"main","files":[{"role":"public","path":"index.html","size":true,"sha256":"bad"}]}"#.into());
     for body in shapes {
         let before = f.policy.token_checks.load(Ordering::SeqCst);
         code(f.client.post(f.url("")).bearer_auth("owner-token")
@@ -119,7 +119,7 @@ async fn incompatible_record_anywhere_blocks_all_rewriting_accounting_and_orphan
     let mut incompatible = Vec::new();
     for pointer in ["/version", "/request/version", "/inventory/manifest/version"] {
         let mut value = original.clone();
-        *value.pointer_mut(pointer).unwrap() = json!(1);
+        *value.pointer_mut(pointer).unwrap() = json!(2);
         incompatible.push(value);
     }
     for pointer in ["/binding", "/request", "/inventory/manifest"] {
@@ -157,7 +157,7 @@ async fn inspect(f: &Fixture) -> reqwest::Response {
 async fn selected_historical_public_inventory_is_observed_without_rewriting_or_private_reuse() {
     let f = Fixture::new(Default::default()).await;
     f.policy.generation.store(1, Ordering::SeqCst);
-    let historical = json!({"version":2,"website_id":3,"branch":"main","generation":1,
+    let historical = json!({"version":1,"website_id":3,"branch":"main","generation":1,
         "manifest":{"version":1,"site":"example","target":"live","upload_id":upload_sessions::uuid(),
             "files":[{"path":"index.html","size":3,"sha256":format!("{:x}",Sha256::digest(b"abc"))}],"assets":[]},
         "original_evidence":{"protocol":"retained_upload","version":1,"destination":"live",
@@ -166,14 +166,14 @@ async fn selected_historical_public_inventory_is_observed_without_rewriting_or_p
     let response = inspect(&f).await;
     assert_eq!(response.status(), StatusCode::OK);
     let plan: Value = response.json().await.unwrap();
-    assert_eq!(plan["version"], 2);
+    assert_eq!(plan["version"], 1);
     assert_eq!(plan["removed"], json!([]));
     assert_eq!(plan["changed"], json!([]));
     assert_eq!(plan["missing_bytes"], 6);
     assert_eq!(f.policy.selection.lock().unwrap().as_ref(), Some(&historical));
     assert!(f.boundary.sessions.entries.lock().await.is_empty());
     for (pointer, replacement) in [
-        ("/version", json!(1)), ("/branch", json!("preview")), ("/website_id", json!(4)),
+        ("/version", json!(2)), ("/branch", json!("preview")), ("/website_id", json!(4)),
         ("/generation", json!(2)), ("/original_evidence", Value::Null),
         ("/original_evidence/destination", json!("preview")), ("/manifest/version", json!(2)),
     ] {
@@ -217,7 +217,7 @@ async fn lost_publication_response_restart_and_recovery_keep_the_original_identi
     policy["environment"] = json!("changed");
     policy["asset_prefix"] = json!("example/changed/assets-rev/");
     *f.policy.fault.lock().unwrap() = Some((StatusCode::OK, json!({
-        "version":2,"user_id":1,"website_id":3,"website":"example","branch":"main",
+        "version":1,"user_id":1,"website_id":3,"website":"example","branch":"main",
         "action":"recover","deploy_id":id,"expected_generation":0,
         "token_expires_at":null,"storage_policy":policy
     }).to_string()));
@@ -254,7 +254,7 @@ async fn extra_queries_and_bodyless_payloads_cannot_rebind_or_cause_effects() {
         for payload in [false, true] {
             let mut request = f.client.request(method.parse().unwrap(), &url).bearer_auth("owner-token");
             if payload {
-                request = request.json(&json!({"version":2,"branch":"preview"}));
+                request = request.json(&json!({"version":1,"branch":"preview"}));
             } else {
                 request = request.query(&[("branch", "preview")]);
             }

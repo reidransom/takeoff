@@ -93,7 +93,7 @@ pub(crate) fn scan(directory: &Path, options: &PushOptions) -> Result<UploadRequ
         ));
     }
     let mut request = UploadRequest {
-        version: 2,
+        version: 1,
         branch: options.branch.clone(),
         files: vec![],
         cdn_blobs: vec![],

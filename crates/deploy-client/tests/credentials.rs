@@ -94,7 +94,7 @@ impl Fixture {
                     _ => "file-token",
                 };
                 assert!(headers.contains(&format!("authorization: bearer {expected_token}\r\n")));
-                assert!(headers.contains("x-website-protocol-version: 2\r\n"));
+                assert!(headers.contains("x-website-protocol-version: 1\r\n"));
                 assert!(!headers.contains("x-takeoff-service"));
                 assert!(!bytes.windows(10).any(|s| s == b"file-token"));
                 let payload = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
@@ -110,10 +110,10 @@ impl Fixture {
                 let mut code = 200;
                 let response = if fault == "branch_unavailable" && route.ends_with("/uploads") {
                     code = 409;
-                    json!({"version":2,"error":{"code":"branch_unavailable","stage":"authorization","message":"Branch unavailable","details":{"reason":"unknown_branch"}}})
+                    json!({"version":1,"error":{"code":"branch_unavailable","stage":"authorization","message":"Branch unavailable","details":{"reason":"unknown_branch"}}})
                 } else if fault == "revoked" && route.ends_with("/finalize") {
                     code = 401;
-                    json!({"version":2,"error":{"code":"invalid_token","stage":"authorization","message":"Token revoked","details":{}}})
+                    json!({"version":1,"error":{"code":"invalid_token","stage":"authorization","message":"Token revoked","details":{}}})
                 } else if route == "POST /v1/websites/site/uploads" {
                     let mut request: UploadRequest = strict_json(&bytes).unwrap();
                     assert_eq!(
@@ -135,9 +135,9 @@ impl Fixture {
                         },
                     )
                     .unwrap();
-                    view = json!({"version":2,"upload_id":UPLOAD,"operation_id":OP,"inventory_id":inventory_digest(&inventory),"manifest_id":manifest_digest(&inventory.manifest),"website_id":1,"branch":"main","expected_generation":0,"state":"uploading","expires_at":"2099-01-01T00:00:00Z","reserved_bytes":100,"received":[],"missing_files":request.files,"inventory":inventory,"provider":[{"state":"pending"}],"publication":null});
+                    view = json!({"version":1,"upload_id":UPLOAD,"operation_id":OP,"inventory_id":inventory_digest(&inventory),"manifest_id":manifest_digest(&inventory.manifest),"website_id":1,"branch":"main","expected_generation":0,"state":"uploading","expires_at":"2099-01-01T00:00:00Z","reserved_bytes":100,"received":[],"missing_files":request.files,"inventory":inventory,"provider":[{"state":"pending"}],"publication":null});
                     code = 201;
-                    if fault == "old_response" { view["version"] = json!(1); }
+                    if fault == "unsupported_response" { view["version"] = json!(2); }
                     if fault == "mixed_response" { view["target"] = json!("live"); }
                     view.clone()
                 } else if route.ends_with("/plan")
@@ -178,7 +178,7 @@ impl Fixture {
                         release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
                     }
                     view["state"] = json!("completed");
-                    let mut p = json!({"version":2,"operation_id":OP,"deploy_id":UPLOAD,"website_id":1,"branch":"main","manifest_id":view["manifest_id"],"expected_generation":0,"state":if result == "succeeded" {"committed"} else if result == "failed" {"rejected"} else {"prepared"},"result":result,"release_id":if result == "succeeded" {json!(7)} else {Value::Null},"generation":if result == "succeeded" {json!(1)} else {Value::Null},"manifest":view["inventory"]["manifest"],"error":if result == "failed" {json!({"code":"private_input_invalid","stage":"parse","message":"Private input could not be parsed","details":{"path":"_emails/receipt.html","reason":"invalid_template"}})} else {Value::Null},"attempt":1,"original_evidence":null});
+                    let mut p = json!({"version":1,"operation_id":OP,"deploy_id":UPLOAD,"website_id":1,"branch":"main","manifest_id":view["manifest_id"],"expected_generation":0,"state":if result == "succeeded" {"committed"} else if result == "failed" {"rejected"} else {"prepared"},"result":result,"release_id":if result == "succeeded" {json!(7)} else {Value::Null},"generation":if result == "succeeded" {json!(1)} else {Value::Null},"manifest":view["inventory"]["manifest"],"error":if result == "failed" {json!({"code":"private_input_invalid","stage":"parse","message":"Private input could not be parsed","details":{"path":"_emails/receipt.html","reason":"invalid_template"}})} else {Value::Null},"attempt":1,"original_evidence":null});
                     if fault == "wrong_manifest" {
                         p["manifest"]["private_files"] = json!([]);
                     }
@@ -191,9 +191,9 @@ impl Fixture {
                     view["publication"] = p;
                     view.clone()
                 } else if route == "POST /v1/websites/site/plan" {
-                    json!({"version":2,"added":["index.html"],"changed":[],"removed":[],"missing_bytes":6})
+                    json!({"version":1,"added":["index.html"],"changed":[],"removed":[],"missing_bytes":6})
                 } else if route == "GET /api/v2/websites/site/sync/releases?branch=main" {
-                    json!({"version":2,"site":"site","branch":"main","release_id":null,"generation":0,"inspection":{"state":"ready","edge_state":"unverified","edge_release_id":null,"pointer_release_id":null,"recorded_release_id":null,"generation":0,"unresolved_activations":[]},"releases":[]})
+                    json!({"version":1,"site":"site","branch":"main","release_id":null,"generation":0,"inspection":{"state":"ready","edge_state":"unverified","edge_release_id":null,"pointer_release_id":null,"recorded_release_id":null,"generation":0,"unresolved_activations":[]},"releases":[]})
                 } else {
                     panic!("unexpected route {route}");
                 };
@@ -258,7 +258,7 @@ fn real_cli_requires_committed_publication_and_never_calls_provider_urls() {
         "revoked",
         "branch_unavailable",
         "bad_inventory",
-        "old_response",
+        "unsupported_response",
         "mixed_response",
         "bad_manifest_id",
         "premature_publication",

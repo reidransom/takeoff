@@ -88,7 +88,7 @@ fn once(
     let response = client
         .put(endpoint.route(&slice.route))
         .bearer_auth(endpoint.token)
-        .header("X-Website-Protocol-Version", "2")
+        .header("X-Website-Protocol-Version", "1")
         .header("content-type", "application/octet-stream")
         .body(Body::sized(
             Reader {
