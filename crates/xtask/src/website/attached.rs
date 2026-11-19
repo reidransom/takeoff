@@ -10,7 +10,7 @@ use std::{
 };
 
 mod publication;
-use publication::{assert_publication, canonical_assets};
+use publication::{assert_publication, canonical_assets, validate_observed_publication};
 
 #[cfg(test)]
 mod tests;
@@ -42,6 +42,7 @@ fn text<'a>(value: &'a Value, field: &str) -> Result<&'a str> {
 fn number(value: &Value, field: &str) -> Result<u64> {
     value[field]
         .as_u64()
+        .filter(|n| *n <= deploy_core::boundary::MAX_SAFE_INTEGER)
         .ok_or_else(|| format!("missing/invalid {field}").into())
 }
 fn generation(value: &Value) -> Result<u64> {
@@ -187,18 +188,18 @@ fn assert_history(before: &Value, after: &Value) -> Result<()> {
     Ok(())
 }
 
+fn loopback_host(host: &str) -> bool {
+    host == "localhost" || host.ends_with(".localhost")
+        || host.trim_matches(&['[', ']'][..]).parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
 fn validate_origin(origin: &str) -> Result<()> {
     let url = reqwest::Url::parse(origin)?;
     require(
         (url.scheme() == "https"
             || (url.scheme() == "http"
-                && url.host_str().is_some_and(|host| {
-                    host == "localhost"
-                        || host
-                            .trim_matches(&['[', ']'][..])
-                            .parse::<std::net::IpAddr>()
-                            .is_ok_and(|ip| ip.is_loopback())
-                })))
+                && url.host_str().is_some_and(loopback_host)))
             && url.host_str().is_some()
             && url.username().is_empty()
             && url.password().is_none()
@@ -230,33 +231,66 @@ fn inspector_argv(args: &Args, descriptor: &Value) -> Result<Vec<String>> {
 }
 fn loopback_origin(origin: &str) -> Result<bool> {
     let url = reqwest::Url::parse(origin)?;
-    Ok(url.host_str().is_some_and(|host| {
-        host == "localhost"
-            || host
-                .trim_matches(&['[', ']'][..])
-                .parse::<std::net::IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback())
-    }))
+    Ok(url.host_str().is_some_and(loopback_host))
+}
+
+fn resolve_local_origins(mut builder: reqwest::blocking::ClientBuilder, descriptor: &Value)
+    -> Result<reqwest::blocking::ClientBuilder> {
+    // RFC 6761 names stay local without DNS, while the original URL continues
+    // to determine Host, TLS SNI and certificate verification.
+    for origin in ["dash_origin", "daemon_origin", "site_origin"].iter()
+        .map(|field| text(descriptor, field))
+        .chain(std::iter::once(text(&descriptor["provider"], "cdn_origin"))) {
+        let url = reqwest::Url::parse(origin?)?;
+        let host = url.host_str().ok_or("service origin host missing")?;
+        if host.ends_with(".localhost") {
+            builder = builder.resolve(host, std::net::SocketAddr::new(
+                std::net::Ipv4Addr::LOCALHOST.into(), url.port_or_known_default().ok_or("service origin port missing")?));
+        }
+    }
+    Ok(builder)
 }
 
 fn validate_descriptor(args: &Args, descriptor: &Value) -> Result<Vec<String>> {
     require(
-        descriptor["schema"] == "dash.takeoff-e2e.fixture" && descriptor["schema_version"] == 2,
-        "unsupported private descriptor",
+        descriptor["schema"] == "dash.takeoff-e2e.fixture"
+            && descriptor["schema_version"] == 3
+            && descriptor["protocol_version"] == 2,
+        "incompatible descriptor; recreate explicitly with schema 3 / protocol 2 tooling",
     )?;
+    for field in ["branch", "default_branch"] {
+        deploy_core::validate_branch(text(descriptor, field)?)?;
+    }
+    require(
+        descriptor.get("target").is_none() && descriptor.get("live").is_none(),
+        "mixed destination descriptor is incompatible; recreate explicitly",
+    )?;
+    let record: Value = deploy_core::boundary::strict_json(
+        private_text(&args.descriptor.parent().ok_or("descriptor parent missing")?.join("ownership.json"))?.as_bytes(),
+    )?;
+    require(
+        record["schema_version"] == 3 && record["protocol_version"] == 2
+            && record.get("target").is_none() && record.get("live").is_none()
+            && ["identity", "ownership_id", "site", "site_id", "owner_id", "branch",
+                "branch_id", "default_branch", "storage_environment"]
+                .iter().all(|key| descriptor.get(*key).is_some()
+                    && record.get(*key).is_some() && descriptor[*key] == record[*key]),
+        "foreign or incompatible ownership binding; recreate explicitly, never adopt or reset",
+    )?;
+    text(descriptor, "ownership_id")?;
     for path in [&args.dash_root, &args.client, &args.descriptor] {
         require(
             path.is_absolute() && safe_path(path)? == *path,
             "Dash root, client and descriptor paths must be absolute, normalized and not symlinked",
         )?;
     }
-    let environment = match text(&descriptor["identity"], "config_class")? {
+    let config_environment = match text(&descriptor["identity"], "config_class")? {
         "app.config.DevConfig" => "dev",
         "app.config.TestConfig" => "test",
         _ => return Err("descriptor requires ordinary DevConfig or TestConfig".into()),
     };
     let database = text(&descriptor["identity"]["database"], "name")?;
-    if environment == "test" {
+    if config_environment == "test" {
         require(
             database
                 .strip_prefix("dashdb_test_takeoff_boundary_")
@@ -280,13 +314,17 @@ fn validate_descriptor(args: &Args, descriptor: &Value) -> Result<Vec<String>> {
             "TestConfig CDN must be loopback",
         )?;
     }
+    let environment = text(descriptor, "storage_environment")?;
+    require(
+        environment.len() <= 64 && environment.bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_')),
+        "invalid persisted branch storage environment",
+    )?;
     require(
         descriptor["identity"]["dash_root"]
             == args.dash_root.to_str().ok_or("non-UTF8 Dash root")?
             && descriptor["dash_origin"] == args.dash_origin
             && descriptor["identity"]["dash_origin"] == args.dash_origin
-            && descriptor["storage_environment"] == environment
-            && descriptor["branch"] == "main"
             && descriptor["provider"]["prefix"]
                 == format!("{}/{environment}/assets-rev/", text(descriptor, "site")?),
         "explicit attachment differs from owned configuration descriptor",
@@ -334,7 +372,9 @@ fn validate_inspection(
 ) -> Result<()> {
     require(
         value["schema"] == "dash.takeoff-e2e.inspection"
-            && value["schema_version"] == 2
+            && value["schema_version"] == 3
+            && value["protocol_version"] == 2
+            && value.get("target").is_none() && value.get("live").is_none()
             && value["read_only"] == true
             && value["identity"] == descriptor["identity"]
             && [
@@ -342,6 +382,7 @@ fn validate_inspection(
                 "site_id",
                 "branch",
                 "branch_id",
+                "default_branch",
                 "storage_environment",
             ]
             .iter()
@@ -367,6 +408,8 @@ fn validate_inspection(
             ids.insert(text(row, "operation_id")?),
             "duplicate fixture publication identity",
         )?;
+        require(row.get("original_evidence").is_some(), "publication original_evidence missing")?;
+        validate_observed_publication(descriptor, row)?;
     }
     let mut release_ids = BTreeSet::new();
     for row in releases {
@@ -375,6 +418,18 @@ fn validate_inspection(
             id > 0 && release_ids.insert(id),
             "invalid/duplicate fixture release identity",
         )?;
+        require(row.get("original_evidence").is_some(), "release original_evidence missing")?;
+        let evidence = &row["original_evidence"];
+        if !evidence.is_null() {
+            let evidence: deploy_core::publication::OriginalEvidence = serde_json::from_value(evidence.clone())?;
+            deploy_core::publication::validate_original_manifest(&row["manifest"], &evidence,
+                text(descriptor, "site")?, text(descriptor, "branch")?, Some(text(row, "deploy_id")?))?;
+        } else {
+            let manifest: deploy_core::boundary::BoundaryManifest = serde_json::from_value(row["manifest"].clone())?;
+            require(manifest.version == 2 && manifest.site == text(descriptor, "site")?
+                && manifest.branch == text(descriptor, "branch")? && manifest.deploy_id == text(row, "deploy_id")?,
+                "release manifest identity mismatch")?;
+        }
     }
     if !value["selection"]["release_id"].is_null() {
         let id = number(&value["selection"], "release_id")?;
@@ -418,13 +473,13 @@ fn assert_dry(comparison: &Value, previous: &Inventory, expected: &Inventory) ->
     Ok(())
 }
 #[derive(Debug, PartialEq)]
-struct Completion {
-    counts: [u64; 4],
-    deploy_id: String,
-    operation_id: String,
+pub(super) struct Completion {
+    pub(super) counts: [u64; 4],
+    pub(super) deploy_id: String,
+    pub(super) operation_id: String,
 }
 
-fn completion(stdout: &str) -> Result<Completion> {
+pub(super) fn completion(stdout: &str) -> Result<Completion> {
     let words: Vec<_> = stdout.split_whitespace().collect();
     require(
         words.len() == 17
@@ -520,7 +575,7 @@ fn prepare_outputs(args: &mut Args) -> Result<()> {
     Ok(())
 }
 
-fn atomic_evidence(path: &Path, value: &Value) -> Result<()> {
+pub(super) fn atomic_evidence(path: &Path, value: &Value) -> Result<()> {
     let path = safe_path(path)?;
     if path.exists() {
         let metadata = fs::metadata(&path)?;
@@ -566,7 +621,7 @@ impl AttachedRun {
             inspector: None,
             pending_before: None,
             overmind: PathBuf::from("overmind"),
-            evidence: json!({"schema":"takeoff.attached-dev-evidence","schema_version":2,"status":"running","phase":"inputs","commands":[],"scenarios":[],
+            evidence: json!({"schema":"takeoff.attached-dev-evidence","schema_version":3,"protocol_version":2,"status":"running","phase":"inputs","commands":[],"scenarios":[],
                 "accounting":"observed Dash manifests/outcomes and actual CLI completed counts; not daemon plans or packet capture", "publication_attempted":false,
                 "external_evidence":{"runtime_readiness":{"status":"deferred","verified":false},"provider_readiness":{"status":"deferred","verified":false},"provider_failure_diagnostics":{"status":"deferred","verified":false}},"limitations":DEFERRED}),
             http: Client::builder()
@@ -759,7 +814,7 @@ impl AttachedRun {
             argv.extend(["--expected-generation".to_owned(), generation.to_string()]);
         }
         let cwd = self.args.dash_root.clone();
-        let value: Value = serde_json::from_str(&self.command(&argv, &cwd, false)?)?;
+        let value: Value = deploy_core::boundary::strict_json(self.command(&argv, &cwd, false)?.as_bytes())?;
         validate_inspection(&self.descriptor, &value, expected)?;
         if self.evidence.get("inspections").is_none() {
             self.evidence["inspections"] = json!([]);
@@ -784,7 +839,7 @@ impl AttachedRun {
             "--site".into(),
             text(&self.descriptor, "site")?.to_owned(),
             "--branch".into(),
-            "main".into(),
+            text(&self.descriptor, "branch")?.to_owned(),
         ]);
         let cwd = self.args.run_dir.clone();
         self.command(&argv, &cwd, true)
@@ -805,6 +860,8 @@ impl AttachedRun {
                 operation,
             ],
         )?)?;
+        super::publication::check_rollback_outcome(&outcome, text(&self.descriptor, "branch")?,
+            text(&intent, "operation_id")?, release, expected_generation)?;
         Ok((intent, outcome))
     }
     fn http(&self, expected: &Inventory, assets: &[Value]) -> Result<Vec<Value>> {
@@ -840,18 +897,18 @@ impl AttachedRun {
         Ok(())
     }
     fn execute(&mut self) -> Result<()> {
-        self.descriptor = serde_json::from_str(&private_text(&self.args.descriptor)?)?;
+        self.descriptor = deploy_core::boundary::strict_json(private_text(&self.args.descriptor)?.as_bytes())?;
         let inspector = validate_descriptor(&self.args, &self.descriptor)?;
+        let mut builder = resolve_local_origins(Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(60)), &self.descriptor)?;
         if let Some(path) = self.descriptor["ca_file"].as_str() {
-            let mut builder = Client::builder()
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(Duration::from_secs(60));
             for certificate in reqwest::Certificate::from_pem_bundle(&fs::read(path)?)? {
                 builder = builder.add_root_certificate(certificate);
             }
-            self.http = builder.build()?;
         }
+        self.http = builder.build()?;
         self.token = match std::env::var("DASH_API_TOKEN") {
             Ok(token) if !token.is_empty() => token,
             _ => private_text(Path::new(text(&self.descriptor, "token_file")?))?
@@ -867,6 +924,8 @@ impl AttachedRun {
             "owner_id",
             "branch_id",
             "branch",
+            "default_branch",
+            "protocol_version",
             "storage_environment",
             "dash_origin",
             "daemon_origin",
@@ -879,6 +938,7 @@ impl AttachedRun {
         self.evidence["client"] = json!(self.args.client);
         self.evidence["client_sha256"] = json!(digest(&fs::read(&self.args.client)?));
         self.phase("preflight")?;
+        let mut current = self.inspect(None)?;
         let daemon_status = self
             .http
             .get(format!(
@@ -895,7 +955,6 @@ impl AttachedRun {
             daemon_status == 401,
             "authenticated daemon /v1 routing unavailable: expected missing-token 401",
         )?;
-        let mut current = self.inspect(None)?;
         let listing: Value = serde_json::from_str(&self.cli("releases", &[])?)?;
         assert_listing(&listing, &current)?;
         // The existing inspector verifies owned dev configuration, retained selection, and served pointer.
@@ -1033,13 +1092,8 @@ impl AttachedRun {
     }
 }
 fn assert_listing(listing: &Value, current: &Value) -> Result<()> {
-    number(listing, "generation")?;
-    require(
-        ["release_id", "generation"]
-            .iter()
-            .all(|k| listing[*k] == current["selection"][*k]),
-        "authenticated release selection mismatch",
-    )
+    super::publication::check_listing(listing, text(current, "site")?, text(current, "branch")?,
+        &current["selection"])
 }
 
 pub fn run(mut args: Args) -> Result<()> {

@@ -15,6 +15,8 @@ overrides configured `branch`, then the current Git branch. Git `main` publishes
 to external `main` without an override; it does not select a storage environment.
 Branches must already exist and be enabled. Obsolete `live`, unknown and disabled
 branches are rejected rather than mapped to the site's default branch.
+The stored `Site.default_branch` controls the primary website/custom-domain URL;
+`main` is only the initial value, not a routing or CLI fallback.
 Only Dash `committed` plus `succeeded`, with the original complete identity and
 generation `expected_generation + 1`, is publication success. Upload completion
 is not success. Inspect the original ID after transport loss, then explicitly
@@ -636,14 +638,14 @@ configuration, credentials, tools, inventories, and logs outside
 
 The Takeoff-owned lifecycle and HTTP assertions are a reusable native Rust library.
 
-Isolated Dash hosting is **deferred**: Dash's existing development
-`setup`/`inspect` helper does not host the disposable TestConfig
-HTTP/provider/Caddy fixture. No fixture-host bridge or embedded Python is
-supplied. The reusable native scenario library does not create databases or
-launch isolated Dash services. It requires a real fixture owner to supply
-operations and complete measured observations; it does not simulate success.
-The authorized attached workflow below remains separate and is not a
-disposable-fixture substitute.
+Dash owns disposable TestConfig HTTP/provider/Caddy hosting and PostgreSQL
+fixtures. The native scenario library does not create databases or launch
+services: the fixture owner supplies real operations, exact revision-2
+publication envelopes and complete measured observations. Its descriptor supplies
+the website ID, exact enabled `branch` and stored `default_branch`; every CLI
+operation and assertion uses that destination, including preview branches.
+The authorized attached workflow below remains separate and never provisions
+or adopts a fixture.
 
 The reusable Rust scenario library retains initial A, repeat A, dry-run B, B,
 rename, and retained-A rollback. Its comparisons cover exact staged/sealed
@@ -653,8 +655,8 @@ and rename reuse, and rollback without uploads. Shared HTTP assertions check
 length/hash/MIME, `/`, ordinary public `release.json`, canonical CDN URLs,
 private/configuration/removed/source-CDN 404s, and site-header isolation.
 Measured traces distinguish discovery, uploads, verification and diagnostic
-downloads. Connecting those scenarios to an isolated Dash fixture requires the
-user's later Dash integration work; it has not been verified here.
+downloads. End-to-end execution is owned by Dash's
+`testdb/test_takeoff_client_publication.py` and branch-cutover acceptance tests.
 
 Focused native behavior checks do not require Dash or PostgreSQL:
 
@@ -703,7 +705,7 @@ The native scenario library generates its own source and inventories. Dash's
 owned local fixture supplies the real site, token, daemon origin and public edge
 for A, repeat A, dry-run B, B, rename and retained rollback. The attached runner
 below instead requires an explicitly owned running fixture; do not invent a production
-target or reuse an expired test origin.
+destination or reuse an expired test origin.
 
 For manual work in an authorized Dash environment, use its URL, site, and
 token with this guide's configuration and inspection commands. Keep config
@@ -729,12 +731,24 @@ cargo run --locked -p xtask -- website-generate --revision A \
 authenticated daemon fixture. It does not provision services, reset databases,
 purge provider storage or change the committed example source.
 
-Provision schema-2 ownership/descriptor files with Dash's
+Provision schema-3 / protocol-2 ownership/descriptor files with Dash's
 `scripts/setup_takeoff_e2e.py setup`, supplying `--daemon-origin` and, when needed,
 `--ca-file`. DevConfig uses the existing Overmind environment. Ordinary TestConfig
 requires a matching local `dashdb_test_takeoff_boundary_*` database and loopback
-Dash, daemon, site and provider endpoints; its validated inspector runs directly
+Dash, daemon, site and provider endpoints (including reserved `*.localhost`,
+resolved directly to loopback without changing HTTP Host or TLS verification);
+its validated inspector runs directly
 with explicit configuration rather than loading a checkout dotenv.
+The descriptor, adjacent `ownership.json` and read-only inspection must agree on
+protocol, instance/database/origin, site/owner, exact enabled branch name/ID,
+stored `default_branch` and storage environment. Old, mixed or foreign bindings
+fail before client/provider work with explicit-recreation guidance; the runner
+never upgrades, falls back or recreates them. Setup without `--branch` uses the
+stored default; setup `--branch preview` selects only an already enabled owned
+branch, never creates it. `--target` remains the CLI configuration environment.
+The selected branch's persisted `storage_environment` determines its provider
+prefix independently of the branch name, site default and Dash dev/test
+configuration; a preview may retain a namespace such as `independent-store`.
 
 From Dash, `just takeoff-e2e /absolute/private/fixture.json [arguments]` now runs
 the actual Cargo command from the Takeoff workspace. It preserves arguments,
@@ -752,8 +766,8 @@ cargo run --locked -p xtask -- website-dev-instance \
 ```
 
 The descriptor carries separate `dash_origin` and `daemon_origin`, optional
-`ca_file`, and the exact Dash-owned observational inspector invocation. Token
-and descriptor are owned regular `0600` files with nonsymlink paths. Evidence is
+`ca_file`, and the exact Dash-owned observational inspector invocation. Token,
+ownership and descriptor are owned regular `0600` files with nonsymlink paths. Evidence is
 atomic/fsynced `0600`, run directories `0700`, outside public sources. Tokens
 travel only in the authenticated CLI environment/headers; neither diagnostic
 redaction nor a process timeout grants retry or publication success.
@@ -766,7 +780,10 @@ correlate upload/operation UUIDs, manifests, generations, sealed history, HTTP
 bytes/digests/MIME and actual CLI transfer counts. There are no invented daemon
 plans, legacy server-upload rows or fake publication acknowledgements.
 
-Only committed/succeeded output permits push success. Repeat A must upload zero
+Only committed/succeeded output with bound identity and `expected_generation + 1`
+permits push success. Publication/release observations require `original_evidence`
+(null for new records); historical manifests and outcomes remain original.
+Repeat A must upload zero
 blobs/parts; warm runs do not force artificial uploads. Retained rollback creates
 no upload/release. Mutations are launched once; unknown outcomes retain original
 identities for explicit inspection/recovery. Failure diagnosis remains read-only.
@@ -781,10 +798,11 @@ Focused native contract tests (no Dash, provider account, or Docker required):
 cargo test --locked -p xtask website::attached::tests
 ```
 
-These tests cover private paths, redaction, immutable history, competing
-writers, candidate/server identity correlation, exact manifests and namespaces,
-multipart/planned accounting, durable rollback intent, and nonpublishing
-preflight/failure boundaries. Full HTTP byte/MIME/privacy assertions reuse the
+These tests cover non-main defaults and previews, incompatible/foreign branch and
+default attachment, exact returned identities/errors and nullable historical
+evidence, private paths, redaction, immutable history, competing writers,
+multipart accounting, durable rollback intent, and nonpublishing preflight/failure
+boundaries. Full HTTP byte/MIME/privacy assertions reuse the
 shared website helpers. Actual attached execution still depends on the external
 Dash prerequisites above.
 
@@ -1063,7 +1081,7 @@ Temporary inodes remain private. Caddy serves only the build's `public/`;
 metadata and private email inputs remain outside that serving root.
 Startup does not repair arbitrary existing trees or import old CAS/plan storage.
 Stop writers and follow the coordinated runtime migration before deployment.
-Shared build storage grants no authority over target pointers, SQL or Caddy.
+Shared build storage grants no authority over branch pointers, SQL or Caddy.
 
 See Dash's [storage ownership guide](../dash/docs/storage-ownership.md)
 and [external release operations](../dash/docs/external-releases.md) for

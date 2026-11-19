@@ -92,12 +92,14 @@ pub(super) fn assert_publication<'a>(
         "expected exactly one new publication (single-writer race)",
     )?;
     let publication = new[0];
+    validate_observed_publication(descriptor, publication)?;
+    require(publication["original_evidence"].is_null(), "new publication has historical evidence")?;
     assert_committed_outcome(publication, selection, before)?;
     let manifest = &publication["manifest"];
     require(
         manifest["version"] == 2
             && manifest["site"] == descriptor["site"]
-            && manifest["branch"] == "main"
+            && manifest["branch"] == descriptor["branch"]
             && manifest["deploy_id"] == publication["deploy_id"]
             && manifest["private_files"] == json!([])
             && text(publication, "manifest_id")? == digest(&serde_json::to_vec(manifest)?),
@@ -122,6 +124,10 @@ pub(super) fn assert_publication<'a>(
         .iter()
         .find(|r| r["release_id"] == selection["release_id"])
         .ok_or("selected completed build missing")?;
+    require(
+        release.get("original_evidence") == Some(&Value::Null),
+        "new release original_evidence must be present and null",
+    )?;
     assert_completed_build(descriptor, &public, publication, selection, release)?;
     assert_history(before, after)?;
     Ok(publication)
@@ -136,7 +142,26 @@ fn assert_committed_outcome(publication: &Value, selection: &Value, before: &Val
             && number(selection, "release_id")? > 0
             && publication["generation"] == selection["generation"]
             && publication["expected_generation"] == before["selection"]["generation"]
-            && publication["prior_release_id"] == before["selection"]["release_id"],
+            && publication["prior_release_id"] == before["selection"]["release_id"]
+            && publication.get("error") == Some(&Value::Null),
         "publication does not match recorded committed outcome/selected release",
     )
+}
+
+/// Inspector rows add retained-tree evidence, but their publication fields still
+/// obey the shared wire validator. Top-level identity is bound by the inspector.
+pub(super) fn validate_observed_publication(descriptor: &Value, row: &Value) -> Result<()> {
+    let mut envelope = serde_json::Map::new();
+    for key in ["operation_id", "deploy_id", "manifest_id", "expected_generation",
+        "state", "result", "release_id", "generation", "manifest", "error", "attempt",
+        "original_evidence"] {
+        envelope.insert(key.into(), row.get(key).ok_or("incomplete inspected publication")?.clone());
+    }
+    envelope.insert("version".into(), json!(2));
+    envelope.insert("website_id".into(), descriptor["site_id"].clone());
+    envelope.insert("branch".into(), descriptor["branch"].clone());
+    let publication = deploy_core::publication::Publication::parse(&serde_json::to_vec(&envelope)?)?;
+    publication.validate_read(text(descriptor, "site")?, text(descriptor, "branch")?,
+        text(row, "operation_id")?)?;
+    Ok(())
 }

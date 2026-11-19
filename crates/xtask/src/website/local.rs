@@ -116,6 +116,8 @@ pub fn preflight(client: &Path, evidence: &Path) -> Result<()> {
     let expected = generate(&pristine, "A", &work.path().join("inventory.json"))?;
     let tripwire = Tripwire::new()?;
     let requests = tripwire.requests.clone();
+    // Resolve an explicit configuration environment, not a hardcoded Git/default branch.
+    fs::write(work.path().join("project.toml"), "[takeoff.dev]\nbranch = \"preflight\"\n")?;
     let mut observations = vec![];
     for case in [
         "omitted-prefix",
@@ -157,6 +159,8 @@ pub fn preflight(client: &Path, evidence: &Path) -> Result<()> {
                 format!("{}{suffix}", tripwire.origin),
                 "--site".into(),
                 "takeoff-fixture".into(),
+                "--target".into(),
+                "dev".into(),
             ];
             if case == "omitted-prefix" {
                 args.push("--no-cdn".into());

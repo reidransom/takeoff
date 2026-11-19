@@ -6,6 +6,7 @@ publish = false
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
+deploy-core = { path = "../deploy-core" }
 flate2 = "1"
 libc = "0.2"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls-native-roots"] }

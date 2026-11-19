@@ -1909,6 +1909,7 @@ name = "xtask"
 version = "0.2.0"
 dependencies = [
  "clap",
+ "deploy-core",
  "flate2",
  "libc",
  "reqwest",

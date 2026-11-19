@@ -29,6 +29,7 @@ fn array<'a>(v: &'a Value, key: &str) -> Result<&'a Vec<Value>> {
 fn number(v: &Value, key: &str) -> Result<u64> {
     v[key]
         .as_u64()
+        .filter(|n| *n <= deploy_core::boundary::MAX_SAFE_INTEGER)
         .ok_or_else(|| format!("missing number: {key}").into())
 }
 fn text<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
@@ -101,7 +102,7 @@ impl Known {
     }
     pub fn comparison(&self, previous: &Inventory, expected: &Inventory) -> Value {
         let (site, cdn) = self.missing(expected);
-        json!({"added":expected.keys().filter(|p| !previous.contains_key(*p)).collect::<Vec<_>>(),
+        json!({"version":2,"added":expected.keys().filter(|p| !previous.contains_key(*p)).collect::<Vec<_>>(),
             "removed":previous.keys().filter(|p| !expected.contains_key(*p)).collect::<Vec<_>>(),
             "changed":expected.iter().filter(|(p,v)|previous.get(*p).is_some_and(|old|old != *v)).map(|(p,_)|p).collect::<Vec<_>>(),
             "missing_bytes":site.values().chain(cdn.values()).sum::<u64>()})
@@ -205,7 +206,7 @@ pub struct Publication {
 }
 
 pub fn check_publication(
-    site: &str,
+    descriptor: &Value,
     expected: &Inventory,
     known: &Known,
     before: &State,
@@ -240,23 +241,25 @@ pub fn check_publication(
         after.multipart.as_object().is_some_and(|v| v.is_empty()),
         "publication left an active multipart upload",
     )?;
+    let publication = deploy_core::publication::Publication::parse(&serde_json::to_vec(&observed.deployment)?)?;
+    publication.validate_read(text(descriptor, "site")?, text(descriptor, "branch")?,
+        text(&observed.deployment, "operation_id")?)?;
     require(
-        observed.deployment["state"] == "committed"
-            && observed.deployment["admitted_release_id"] == after.selection["release_id"],
-        "deployment not committed/selected",
+        publication.succeeded() && publication.website_id == number(descriptor, "site_id")?
+            && publication.release_id == Some(after.selected()?)
+            && publication.expected_generation == before.generation()?
+            && publication.generation == Some(after.generation()?)
+            && publication.original_evidence.is_none(),
+        "deployment not durably committed/succeeded with bound identity",
     )?;
-    let inventory = &observed.deployment["inventory"];
+    let manifest = &observed.deployment["manifest"];
     let expected_public = public(expected);
     require(
-        files(array(&inventory["manifest"], "files")?)? == expected_public,
+        files(array(manifest, "files")?)? == expected_public,
         "exact canonical site inventory mismatch",
     )?;
     let assets = array(&observed.plan, "assets")?;
     check_assets(expected, assets)?;
-    require(
-        inventory["assets"] == observed.plan["assets"],
-        "planned and admitted asset associations differ",
-    )?;
     let urls: BTreeSet<_> = assets
         .iter()
         .map(|v| text(v, "url"))
@@ -266,9 +269,10 @@ pub fn check_publication(
         "sealed canonical CDN URL set differs",
     )?;
     require(
-        observed.sealed_manifest == inventory["manifest"]
-            && observed.sealed_manifest["site"] == site
-            && observed.sealed_manifest["branch"] == "main",
+        observed.sealed_manifest == *manifest
+            && observed.sealed_manifest["site"] == descriptor["site"]
+            && observed.sealed_manifest["branch"] == descriptor["branch"]
+            && observed.sealed_manifest["private_files"] == json!([]),
         "sealed canonical manifest identity differs",
     )?;
     let wanted: BTreeSet<_> = expected_public
@@ -293,8 +297,7 @@ pub fn check_publication(
             )?;
         }
         require(
-            metadata["site"] == site
-                && metadata["branch"] == "main"
+            *metadata == observed.sealed_manifest
                 && *metadata != json!({"kind":"ordinary-public-content","name":"Takeoff fixture"}),
             "internal metadata confused with public release.json",
         )?;
@@ -448,8 +451,11 @@ pub trait Runtime {
     fn rollback_observations(&mut self) -> Result<(Vec<Value>, Value)>;
 }
 
-fn cli(runtime: &mut impl Runtime, args: &[String], token: &str) -> Result<String> {
-    let stdout = runtime.cli(args)?;
+fn cli(runtime: &mut impl Runtime, args: &[String], token: &str, descriptor: &Value) -> Result<String> {
+    let mut args = args.to_vec();
+    args.extend(["--site".into(), text(descriptor, "site")?.into(),
+        "--branch".into(), text(descriptor, "branch")?.into()]);
+    let stdout = runtime.cli(&args)?;
     require(
         !stdout.contains(token),
         "client output exposed fixture token",
@@ -459,12 +465,15 @@ fn cli(runtime: &mut impl Runtime, args: &[String], token: &str) -> Result<Strin
 
 pub fn scenarios(
     runtime: &mut impl Runtime,
-    site: &str,
+    descriptor: &Value,
     source: &Path,
     work: &Path,
     token: &str,
 ) -> Result<Value> {
     require(!token.is_empty(), "fixture token missing")?;
+    deploy_core::validate_branch(text(descriptor, "branch")?)?;
+    deploy_core::validate_branch(text(descriptor, "default_branch")?)?;
+    require(number(descriptor, "site_id")? > 0, "missing website identity")?;
     let mut evidence = json!({"scenarios":[],"inventories":{}});
     let mut known = Known::default();
     let mut previous = Inventory::new();
@@ -502,6 +511,7 @@ pub fn scenarios(
                     "--dry-run".into(),
                 ],
                 token,
+                descriptor,
             )?)?;
             let after = runtime.state()?;
             let observed = runtime.dry_observations()?;
@@ -528,6 +538,7 @@ pub fn scenarios(
                 CDN_PREFIX.into(),
             ],
             token,
+            descriptor,
         )?;
         let observed = runtime.publication()?;
         require(
@@ -537,7 +548,12 @@ pub fn scenarios(
         let after = runtime.state()?;
         let assets = array(&observed.plan, "assets")?;
         let http = runtime.http(&expected, assets)?;
-        check_publication(site, &expected, &known, &before, &after, &observed, &http)?;
+        check_publication(descriptor, &expected, &known, &before, &after, &observed, &http)?;
+        let completed = super::attached::completion(&stdout)?;
+        require(completed.deploy_id == text(&observed.deployment, "deploy_id")?
+            && completed.operation_id == text(&observed.deployment, "operation_id")?
+            && completed.counts[0] == public(&expected).len() as u64,
+            "CLI completion differs from recorded publication")?;
         require(runtime.state()? == after, "publication readback race")?;
         let (missing, cdn) = known.missing(&expected);
         if label == "unchanged-A" {
@@ -571,7 +587,8 @@ pub fn scenarios(
         current = after;
     }
     let (a, assets, selection) = initial.ok_or("initial A missing")?;
-    let listing: Value = serde_json::from_str(&cli(runtime, &["releases".into()], token)?)?;
+    let listing: Value = serde_json::from_str(&cli(runtime, &["releases".into()], token, descriptor)?)?;
+    check_listing(&listing, text(descriptor, "site")?, text(descriptor, "branch")?, &current.selection)?;
     require(
         listing["release_id"] == current.selection["release_id"]
             && listing["generation"] == current.selection["generation"]
@@ -582,6 +599,10 @@ pub fn scenarios(
     )?;
     let before = runtime.state()?;
     require(before == current, "fixture changed before rollback")?;
+    let operation = uuid::Uuid::new_v4().to_string();
+    let intent = json!({"version":2,"operation_id":operation,"branch":descriptor["branch"],
+        "release_id":selection["release_id"],"expected_generation":before.generation()?});
+    super::attached::atomic_evidence(&outside(&work.join("rollback-intent.json"), source)?, &intent)?;
     let rolled: Value = serde_json::from_str(&cli(
         runtime,
         &[
@@ -590,9 +611,14 @@ pub fn scenarios(
             number(&selection, "release_id")?.to_string(),
             "--expected-generation".into(),
             current.generation()?.to_string(),
+            "--operation-id".into(),
+            operation.clone(),
         ],
         token,
+        descriptor,
     )?)?;
+    check_rollback_outcome(&rolled, text(descriptor, "branch")?, &operation,
+        number(&selection, "release_id")?, before.generation()?)?;
     let after = runtime.state()?;
     check_rollback(&before, &after, number(&selection, "release_id")?)?;
     let http = runtime.http(&a, &assets)?;
@@ -606,6 +632,55 @@ pub fn scenarios(
         "evidence exposed fixture token",
     )?;
     Ok(evidence)
+}
+
+fn exact(value: &Value, fields: &[&str]) -> Result<()> {
+    let object = value.as_object().ok_or("response must be an object")?;
+    require(object.len() == fields.len() && fields.iter().all(|key| object.contains_key(*key)),
+        "incomplete or mixed revision-2 response")
+}
+
+pub(super) fn check_listing(listing: &Value, site: &str, branch: &str, selection: &Value) -> Result<()> {
+    exact(listing, &["version", "site", "branch", "release_id", "generation", "inspection", "releases"])?;
+    require(listing["version"] == 2 && listing["site"] == site && listing["branch"] == branch
+        && listing["release_id"] == selection["release_id"]
+        && listing["generation"] == selection["generation"],
+        "authenticated release identity/selection mismatch")?;
+    let inspection = &listing["inspection"];
+    exact(inspection, &["state", "edge_state", "edge_release_id", "pointer_release_id",
+        "recorded_release_id", "generation", "unresolved_activations"])?;
+    require(inspection["state"] == "ready" && inspection["edge_state"] == "unverified"
+        && inspection["edge_release_id"].is_null()
+        && inspection["pointer_release_id"] == selection["release_id"]
+        && inspection["recorded_release_id"] == selection["release_id"]
+        && inspection["generation"] == selection["generation"]
+        && inspection["unresolved_activations"] == json!([]), "release inspection not ready or mismatched")?;
+    let mut ids = BTreeSet::new();
+    for release in array(listing, "releases")? {
+        exact(release, &["release_id", "created_at", "selected", "available", "original_evidence"])?;
+        require(number(release, "release_id")? > 0 && ids.insert(number(release, "release_id")?)
+            && release["created_at"].as_str().is_some_and(|s| s.ends_with('Z'))
+            && (release["selected"].is_boolean() || release["selected"].is_null())
+            && release["available"].is_boolean(), "invalid retained release")?;
+        if !release["original_evidence"].is_null() {
+            let evidence: deploy_core::publication::OriginalEvidence =
+                serde_json::from_value(release["original_evidence"].clone())?;
+            evidence.validate(branch)?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn check_rollback_outcome(value: &Value, branch: &str, operation: &str,
+    release: u64, expected: u64) -> Result<()> {
+    exact(value, &["version", "operation_id", "branch", "release_id", "expected_generation",
+        "generation", "state", "original_evidence"])?;
+    require(value["version"] == 2 && value["operation_id"] == operation
+        && deploy_core::publication::canonical_uuid(operation) && value["branch"] == branch
+        && value["release_id"] == release && value["expected_generation"] == expected
+        && value["generation"].as_u64() == expected.checked_add(1)
+        && value["state"] == "committed" && value["original_evidence"].is_null(),
+        "rollback did not return bound committed revision-2 outcome")
 }
 
 pub fn check_rollback(before: &State, after: &State, release: u64) -> Result<()> {
