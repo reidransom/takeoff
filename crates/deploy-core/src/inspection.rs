@@ -47,8 +47,8 @@ pub fn validate_original_manifest(
             let path = entry["path"].as_str().ok_or(PathError("invalid historical file path"))?;
             if fields.len() != 3 || !fields.contains_key("size") || !fields.contains_key("sha256")
                 || validate_relative_path(path).is_err() || prior.is_some_and(|p| p >= path)
-                || !entry["size"].as_u64().is_some_and(|n| n <= MAX_SAFE_INTEGER)
-                || !entry["sha256"].as_str().is_some_and(|s| validate_digest(s).is_ok())
+                || entry["size"].as_u64().is_none_or(|n| n > MAX_SAFE_INTEGER)
+                || entry["sha256"].as_str().is_none_or(|s| validate_digest(s).is_err())
             { return Err(PathError("invalid historical file inventory")); }
             prior = Some(path);
         }
@@ -155,7 +155,7 @@ fn validate_asset_urls<'a>(
             .and_then(|rest| rest.strip_prefix(&policy.asset_prefix))
             .ok_or(PathError("asset URL outside authorized policy"))?;
         if key.len() < 66 || key.as_bytes()[64] != b'-'
-            || !key.get(..64).is_some_and(|digest| validate_digest(digest).is_ok())
+            || key.get(..64).is_none_or(|digest| validate_digest(digest).is_err())
         { return Err(PathError("invalid asset URL identity")); }
         let name = &key.as_bytes()[65..];
         let unreserved = |byte: &u8| byte.is_ascii_alphanumeric() || matches!(*byte, b'-' | b'_' | b'.' | b'~');

@@ -61,10 +61,10 @@ impl Binding {
         }
         // Recovery reconciles the original publication in Dash, which alone
         // decides whether a newer generation conflicts or is this operation.
-        if matches!(action, Action::Upload | Action::Publish) {
-            if self.expected_generation != a.expected_generation {
-                return Err(Error::conflict("generation_conflict"));
-            }
+        if matches!(action, Action::Upload | Action::Publish)
+            && self.expected_generation != a.expected_generation
+        {
+            return Err(Error::conflict("generation_conflict"));
         }
         if action != Action::Inspect && self.storage_policy != a.storage_policy {
             return Err(Error::conflict("policy_changed"));

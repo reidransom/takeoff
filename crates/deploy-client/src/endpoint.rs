@@ -124,6 +124,25 @@ pub(crate) fn empty(request: RequestBuilder) -> Result<(), PushError> {
     }
     Ok(())
 }
+fn rejection(bytes: &[u8], status: reqwest::StatusCode) -> PushError {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ErrorEnvelope { version: u64, error: deploy_core::boundary::BoundaryError }
+    if let Ok(envelope) = strict_json::<ErrorEnvelope>(bytes) {
+        if envelope.version == 2 && deploy_core::publication::validate_safe_error(&envelope.error).is_ok() {
+            return PushError::new("HTTP", serde_json::to_string(&envelope.error).expect("safe JSON"));
+        }
+    }
+    PushError::new("HTTP", format!("request rejected: HTTP {}", status.as_u16()))
+}
+pub(crate) fn response_error(response: reqwest::blocking::Response) -> PushError {
+    let status = response.status();
+    let mut bytes = Vec::new();
+    if response.take(MAX_RESPONSE + 1).read_to_end(&mut bytes).is_err() || bytes.len() as u64 > MAX_RESPONSE {
+        return rejection(&[], status);
+    }
+    rejection(&bytes, status)
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -174,23 +193,4 @@ mod tests {
         let mut mixed = value; mixed["target"] = serde_json::json!("live");
         assert!(!rejection(&serde_json::to_vec(&mixed).unwrap(), reqwest::StatusCode::CONFLICT).to_string().contains("obsolete_branch"));
     }
-}
-fn rejection(bytes: &[u8], status: reqwest::StatusCode) -> PushError {
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct ErrorEnvelope { version: u64, error: deploy_core::boundary::BoundaryError }
-    if let Ok(envelope) = strict_json::<ErrorEnvelope>(bytes) {
-        if envelope.version == 2 && deploy_core::publication::validate_safe_error(&envelope.error).is_ok() {
-            return PushError::new("HTTP", serde_json::to_string(&envelope.error).expect("safe JSON"));
-        }
-    }
-    PushError::new("HTTP", format!("request rejected: HTTP {}", status.as_u16()))
-}
-pub(crate) fn response_error(response: reqwest::blocking::Response) -> PushError {
-    let status = response.status();
-    let mut bytes = Vec::new();
-    if response.take(MAX_RESPONSE + 1).read_to_end(&mut bytes).is_err() || bytes.len() as u64 > MAX_RESPONSE {
-        return rejection(&[], status);
-    }
-    rejection(&bytes, status)
 }

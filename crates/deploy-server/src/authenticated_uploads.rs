@@ -164,10 +164,10 @@ async fn request_gate(
 async fn no_store(request: axum::extract::Request, next: middleware::Next) -> Response {
     let mut response = next.run(request).await;
     if (response.status().is_client_error() || response.status().is_server_error())
-        && !response
+        && response
             .headers()
             .get("content-type")
-            .is_some_and(|v| v == "application/json")
+            .is_none_or(|v| v != "application/json")
     {
         response = match response.status() {
             StatusCode::PAYLOAD_TOO_LARGE => Error::limit(),

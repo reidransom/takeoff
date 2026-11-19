@@ -368,7 +368,7 @@ fn historical_reads_require_exact_sealed_discriminator_without_inventing_private
     for pointer in ["/original_evidence", "/manifest/target", "/manifest/version",
         "/manifest/upload_id", "/original_evidence/destination", "/original_evidence/protocol"] {
         let mut value = original.clone();
-        value.pointer_mut(pointer).map(|v| *v = Value::Null);
+        *value.pointer_mut(pointer).unwrap() = Value::Null;
         let parsed = crate::boundary::strict_json::<SelectedManifest>(&serde_json::to_vec(&value).unwrap());
         assert!(parsed.is_err() || parsed.unwrap().validate("example", "main", 42).is_err(), "{pointer}");
     }
