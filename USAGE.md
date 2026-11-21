@@ -616,7 +616,7 @@ remain empty. In particular, omitted `rev_include` selects all assets and
 `rev_include = []` selects none. Do not put the standalone cdnware `cdn` field
 in this table: integrated preparation uses the selected target's URL hints.
 
-Integrated cdnware preparation must require `cdn_base_url` and `asset_prefix`
+Integrated cdnware preparation requires `cdn_base_url` and `asset_prefix`
 from the selected target, with no inheritance or fallback to prod. It resolves
 the project before the output directory and requires no API token, credentials
 file, Dash lookup, or provider access. Missing hints are preparation errors,
@@ -632,6 +632,17 @@ alignment check. Incorrect hints can therefore publish successfully but leave
 broken asset references. Build and prepare the selected output separately
 before uploading; Takeoff never invokes cdnware, builds, rewrites, or inspects
 HTML/asset alignment.
+
+The integrated naming contract is
+`<cdn_base_url>/<asset_prefix><full-sha256>-<local-revisioned-basename>`.
+cdnware resolves nested asset references before hashing final emitted bytes
+and retains the local short-MD5 basename; Takeoff's existing
+`deploy-core::transfer::prepare_inventory` prefixes that basename once with the
+same full SHA-256. The complete key uses uppercase UTF-8 percent escapes, with
+only ASCII letters/digits, `-._~`, and `/` left literal. URL fragments remain
+reference suffixes, not object keys. Excluded assets stay same-origin, and
+private `_emails` inputs never enter the CDN map. Standalone cdnware naming is
+unchanged. There is no publisher-side rewriting or alignment verification.
 
 ```sh
 takeoff push ./dist --url "$TAKEOFF_ORIGIN" --branch preview --dry-run
