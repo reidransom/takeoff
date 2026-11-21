@@ -48,6 +48,8 @@ struct Project {
     takeoff: BTreeMap<String, Table<TakeoffConfig>>,
     #[serde(default, deserialize_with = "deserialize_table")]
     tool: ProjectTools,
+    #[serde(default)]
+    cdnware: Option<Table<CdnwareConfig>>,
 }
 #[derive(Default, Deserialize)]
 struct ProjectTools {
@@ -62,6 +64,53 @@ struct TakeoffConfig {
     directory: Option<PathBuf>,
     cdn_prefixes: Option<Vec<String>>,
     api_key_env: Option<String>,
+    // Preparation-only URL hints; never forwarded as provider policy.
+    #[allow(dead_code)]
+    cdn_base_url: Option<String>,
+    #[allow(dead_code)]
+    asset_prefix: Option<String>,
+}
+
+// Parse the shared schema even though only dest affects the uploader.
+#[allow(dead_code)]
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CdnwareConfig {
+    #[serde(default, deserialize_with = "deserialize_asset_directory")]
+    src: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_asset_directory")]
+    dest: Option<String>,
+    rev_include: Option<Vec<String>>,
+    rev_exclude: Option<Vec<String>>,
+    rewrite_extensions: Option<Vec<String>>,
+    external_hosts: Option<Vec<String>>,
+    google_fonts: Option<bool>,
+}
+
+fn deserialize_asset_directory<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use std::path::Component;
+
+    let value = String::deserialize(deserializer)?;
+    let mut normalized = String::new();
+    for component in Path::new(&value).components() {
+        match component {
+            Component::CurDir => continue,
+            Component::Normal(name) => {
+                if !normalized.is_empty() {
+                    normalized.push('/');
+                }
+                normalized.push_str(name.to_str().ok_or_else(|| {
+                    serde::de::Error::custom("asset directory must be UTF-8")
+                })?);
+            }
+            _ => return Err(serde::de::Error::custom("expected a relative asset directory")),
+        }
+    }
+    deploy_core::validate_relative_path(&normalized).map_err(serde::de::Error::custom)?;
+    Ok(Some(normalized))
 }
 
 struct Table<T>(T);
@@ -188,7 +237,7 @@ fn load_project(cwd: &Path) -> Result<Project, String> {
     match std::fs::read_to_string(cwd.join("project.toml")) {
         Ok(text) => {
             let project: Project = toml::from_str(&text).map_err(|_| {
-                "invalid project.toml: expected supported fields in [takeoff.<environment>] tables"
+                "invalid project.toml: expected supported fields in [takeoff.<environment>] and [cdnware] tables"
                     .to_owned()
             })?;
             if project.tool.takeoff.is_some() {
@@ -212,7 +261,9 @@ pub(super) struct Resolved {
 }
 impl PushArgs {
     pub fn resolve(self, cwd: &Path) -> Result<Resolved, String> {
-        let mut config = load_project(cwd)?.select(self.target.as_deref())?;
+        let mut project = load_project(cwd)?;
+        let shared = project.cdnware.take();
+        let mut config = project.select(self.target.as_deref())?;
         let directory = self
             .directory
             .or(self.positional_directory)
@@ -224,10 +275,12 @@ impl PushArgs {
         let cdn_prefixes = if self.no_cdn {
             Vec::new()
         } else if self.cdn_prefix.is_empty() {
-            config
-                .cdn_prefixes
-                .take()
-                .unwrap_or_else(|| vec!["assets/".into()])
+            config.cdn_prefixes.take().unwrap_or_else(|| {
+                vec![match shared {
+                    Some(config) => format!("{}/", config.0.dest.as_deref().unwrap_or("assets-rev")),
+                    None => "assets/".into(),
+                }]
+            })
         } else {
             self.cdn_prefix
         };
@@ -291,6 +344,89 @@ mod tests {
 
     fn config(cwd: &Path, text: &str) {
         std::fs::write(cwd.join("project.toml"), text).unwrap();
+    }
+
+    #[test]
+    fn shared_settings_parse_without_consuming_unrelated_tables_or_tokens() {
+        let (_root, cwd) = project();
+        let text = r#"
+[notifuse]
+api_key_env = "NOTIFUSE_TOKEN"
+templates = ["welcome"]
+[cdnware]
+src = "./static/input"
+dest = "./static/revised/"
+rev_include = ["**/*.js"]
+rev_exclude = ["**/*.map"]
+rewrite_extensions = [".js", ".css"]
+external_hosts = ["fonts.example"]
+google_fonts = true
+[takeoff.default]
+url = "https://production.example"
+branch = "main"
+directory = "./_site"
+cdn_base_url = "https://cdn.r2ware.dev"
+asset_prefix = "pfly/prod/assets-rev/"
+api_key_env = "PRODUCTION_TOKEN"
+[takeoff.dev]
+url = "http://localhost:9876"
+branch = "main"
+directory = "./_site-dev"
+cdn_base_url = "https://cdn.r2ware.dev"
+asset_prefix = "pfly/dev/assets-rev/"
+api_key_env = "DEVELOPMENT_TOKEN"
+"#;
+        config(&cwd, text);
+        let project = load_project(&cwd).unwrap();
+        let shared = &project.cdnware.as_ref().unwrap().0;
+        assert_eq!(shared.src.as_deref(), Some("static/input"));
+        assert_eq!(shared.dest.as_deref(), Some("static/revised"));
+        assert_eq!(shared.rev_include.as_ref().unwrap(), &["**/*.js"]);
+        assert_eq!(shared.rev_exclude.as_ref().unwrap(), &["**/*.map"]);
+        assert_eq!(shared.rewrite_extensions.as_ref().unwrap(), &[".js", ".css"]);
+        assert_eq!(shared.external_hosts.as_ref().unwrap(), &["fonts.example"]);
+        assert_eq!(shared.google_fonts, Some(true));
+        for (target, directory, url, prefix, token) in [
+            ("default", "./_site", "https://production.example", "pfly/prod/assets-rev/", "PRODUCTION_TOKEN"),
+            ("dev", "./_site-dev", "http://localhost:9876", "pfly/dev/assets-rev/", "DEVELOPMENT_TOKEN"),
+        ] {
+            let selected = load_project(&cwd).unwrap().select(Some(target)).unwrap();
+            assert_eq!(selected.cdn_base_url.as_deref(), Some("https://cdn.r2ware.dev"));
+            assert_eq!(selected.asset_prefix.as_deref(), Some(prefix));
+            let resolved = args(&["--target", target]).resolve(&cwd).unwrap();
+            assert_eq!(resolved.directory, cwd.join(directory));
+            assert_eq!(resolved.url, url);
+            assert_eq!(resolved.options.cdn_prefixes, ["static/revised/"]);
+            assert_eq!(resolved.options.api_key_env.as_deref(), Some(token));
+        }
+        assert_eq!(std::fs::read_to_string(cwd.join("project.toml")).unwrap(), text);
+    }
+
+    #[test]
+    fn shared_routing_defaults_do_not_override_explicit_routing() {
+        let (_root, cwd) = project();
+        for (shared, expected) in [
+            ("", "assets/"),
+            ("[cdnware]\n", "assets-rev/"),
+            ("[cdnware]\ndest = './custom/rev/'\n", "custom/rev/"),
+        ] {
+            // Preparation-only CDN hints are not required by the publisher.
+            config(&cwd, &format!("{shared}[takeoff.default]\nbranch = 'main'\n"));
+            assert_eq!(args(&[]).resolve(&cwd).unwrap().options.cdn_prefixes, [expected]);
+            assert!(args(&["--no-cdn"]).resolve(&cwd).unwrap().options.cdn_prefixes.is_empty());
+            assert_eq!(
+                args(&["--cdn-prefix", "explicit/"]).resolve(&cwd).unwrap().options.cdn_prefixes,
+                ["explicit/"]
+            );
+            for prefixes in ["[]", "['explicit/']"] {
+                config(&cwd, &format!("{shared}[takeoff.default]\nbranch = 'main'\ncdn_prefixes = {prefixes}\n"));
+                let resolved = args(&[]).resolve(&cwd).unwrap();
+                assert_eq!(resolved.options.cdn_prefixes.is_empty(), prefixes == "[]");
+                if prefixes != "[]" {
+                    assert_eq!(resolved.options.cdn_prefixes, ["explicit/"]);
+                }
+            }
+        }
     }
 
     fn git(cwd: &Path, values: &[&str]) {
@@ -426,9 +562,16 @@ site = "production"
 branch = "main"
 directory = "production-output"
 cdn_prefixes = ["production/"]
+api_key_env = "PRODUCTION_TOKEN"
+cdn_base_url = "https://cdn.production.example"
+asset_prefix = "production/prod/assets-rev/"
 [takeoff.dev]
 "#,
         );
+        let selected = load_project(&cwd).unwrap().select(Some("dev")).unwrap();
+        assert!(selected.cdn_base_url.is_none());
+        assert!(selected.asset_prefix.is_none());
+        assert!(selected.api_key_env.is_none());
         let resolved = args(&["--target", "dev"]).resolve(&cwd).unwrap();
         assert_eq!(
             resolved.url,
@@ -438,6 +581,7 @@ cdn_prefixes = ["production/"]
         assert_eq!(resolved.options.branch, "feature/initial");
         assert_eq!(resolved.directory, cwd.join("./_site"));
         assert_eq!(resolved.options.cdn_prefixes, ["assets/"]);
+        assert!(resolved.options.api_key_env.is_none());
         let connection = connection_args(&["--target", "dev"]).resolve(&cwd).unwrap();
         assert_eq!(connection.url, resolved.url);
         assert_eq!(connection.site, resolved.options.site);
@@ -805,6 +949,23 @@ cdn_prefixes = ["production/"]
             "[takeoff.default]\nDASH_API_TOKEN = 'secret-value'",
             "[takeoff.default]\ntoken = 'secret-value'",
             "[takeoff.default]\ncdn_prefixes = 'secret-value'",
+            "[takeoff.default]\ncdn_base_url = ['secret-value']",
+            "[takeoff.default]\nasset_prefix = 42",
+            "cdnware = 'secret-value'",
+            "cdnware = []",
+            "[[cdnware]]\nsrc = 'assets'",
+            "[cdnware]\nsrc = 42",
+            "[cdnware]\nsrc = ''",
+            "[cdnware]\ndest = '/absolute'",
+            "[cdnware]\ndest = '../outside'",
+            "[cdnware]\ndest = '.'",
+            "[cdnware]\ndest = false",
+            "[cdnware]\nrev_include = '**/*.js'",
+            "[cdnware]\nrev_exclude = [42]",
+            "[cdnware]\nrewrite_extensions = false",
+            "[cdnware]\nexternal_hosts = [42]",
+            "[cdnware]\ngoogle_fonts = 'true'",
+            "[cdnware]\nunknown = 'secret-value'",
             "[takeoff.default]\ncdn_prefixes = ['assets/', 42]",
             "[takeoff.default]\nsite = 'secret-value'\nsite = 'duplicate'",
             "[takeoff]\nurl = 'secret-value'",
@@ -823,7 +984,7 @@ cdn_prefixes = ["production/"]
             .unwrap();
             assert_eq!(
                 error,
-                "invalid project.toml: expected supported fields in [takeoff.<environment>] tables"
+                "invalid project.toml: expected supported fields in [takeoff.<environment>] and [cdnware] tables"
             );
             assert_eq!(
                 ConnectionArgs::default().resolve(&cwd).err().unwrap(),

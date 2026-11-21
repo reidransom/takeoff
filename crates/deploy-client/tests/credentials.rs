@@ -90,7 +90,7 @@ impl Fixture {
                 reader.read_exact(&mut bytes).unwrap();
                 let expected_token = match fault {
                     "environment" => "environment-token",
-                    "alternate" => "alternate-token",
+                    "alternate" | "integrated" => "alternate-token",
                     _ => "file-token",
                 };
                 assert!(headers.contains(&format!("authorization: bearer {expected_token}\r\n")));
@@ -135,6 +135,13 @@ impl Fixture {
                         },
                     )
                     .unwrap();
+                    if fault == "integrated" {
+                        assert_eq!(inventory.cdn_blobs.len(), 1);
+                        let asset = &inventory.cdn_blobs[0];
+                        assert_eq!(asset.path, "static/revised/file.1234.bin");
+                        assert_eq!(asset.key, format!("site/test/assets-rev/{}-file.1234.bin", asset.sha256));
+                        assert_eq!(asset.url, format!("{url}/provider-tripwire/{}", asset.key));
+                    }
                     view = json!({"version":1,"upload_id":UPLOAD,"operation_id":OP,"inventory_id":inventory_digest(&inventory),"manifest_id":manifest_digest(&inventory.manifest),"website_id":1,"branch":"main","expected_generation":0,"state":"uploading","expires_at":"2099-01-01T00:00:00Z","reserved_bytes":100,"received":[],"missing_files":request.files,"inventory":inventory,"provider":[{"state":"pending"}],"publication":null});
                     code = 201;
                     if fault == "unsupported_response" { view["version"] = json!(2); }
@@ -370,6 +377,74 @@ fn missing_credentials_and_v0_are_rejected_before_network() {
         assert!(!output.status.success());
         assert!(fixture.calls.lock().unwrap().is_empty());
     }
+}
+
+#[test]
+fn integrated_project_real_cli_uses_prepared_directory_and_authorized_policy() {
+    let fixture = Fixture::new("integrated");
+    let prepared = fixture.home.path().join("_site-dev");
+    std::fs::create_dir_all(prepared.join("static/revised")).unwrap();
+    std::fs::create_dir_all(prepared.join("_emails")).unwrap();
+    std::fs::write(prepared.join("index.html"), "prepared dev").unwrap();
+    std::fs::write(prepared.join("_emails/receipt.html"), "private dev").unwrap();
+    std::fs::write(prepared.join("static/revised/file.1234.bin"), "dev asset").unwrap();
+    std::fs::write(
+        fixture.home.path().join("project.toml"),
+        format!(r#"
+[notifuse]
+api_key_env = "UNRELATED_TOKEN"
+[cdnware]
+src = "./static/input"
+dest = "./static/revised/"
+external_hosts = []
+google_fonts = false
+[takeoff.default]
+url = "https://production.invalid"
+site = "production"
+branch = "production"
+directory = "./_site"
+api_key_env = "PRODUCTION_TOKEN"
+cdn_base_url = "https://cdn.production.invalid"
+asset_prefix = "production/prod/assets-rev/"
+[takeoff.dev]
+url = "{}"
+site = "site"
+branch = "main"
+directory = "./_site-dev"
+api_key_env = "DEVELOPMENT_TOKEN"
+cdn_base_url = "https://local-hint.invalid"
+asset_prefix = "unauthorized/hint/"
+"#, fixture.origin),
+    ).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_takeoff"));
+    command.current_dir(fixture.home.path())
+        .env_clear()
+        .env("HOME", fixture.home.path())
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("DASH_API_TOKEN", "wrong-default-token")
+        .args(["--target", "dev"]);
+    // A selected token is still required, regardless of offline CDN hints.
+    let missing = command.output().unwrap();
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("DEVELOPMENT_TOKEN"));
+    assert!(fixture.calls.lock().unwrap().is_empty());
+    let output = command.env("DEVELOPMENT_TOKEN", "alternate-token").output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let calls = fixture.calls.lock().unwrap();
+    let (_, request) = calls.iter().find(|(route, _)| route == "POST /v1/websites/site/uploads").unwrap();
+    let request: UploadRequest = serde_json::from_value(request.clone()).unwrap();
+    assert_eq!(request.branch, "main");
+    assert_eq!(request.cdn_blobs.len(), 1);
+    assert_eq!(request.cdn_blobs[0].path, "static/revised/file.1234.bin");
+    assert_eq!(request.cdn_blobs[0].size, 9);
+    assert_eq!(request.files.iter().find(|file| file.path == "index.html").unwrap().size, 12);
+    assert!(!request.files.iter().any(|file| file.path.starts_with("assets/")));
+    assert!(calls.iter().any(|(route, _)| route.ends_with("/finalize")));
+    assert!(calls.iter().all(|(route, payload)| {
+        !route.contains("provider-tripwire")
+            && !payload.to_string().contains("local-hint.invalid")
+            && !payload.to_string().contains("unauthorized/hint/")
+    }));
 }
 
 #[test]

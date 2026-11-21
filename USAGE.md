@@ -533,7 +533,7 @@ Malformed/unreadable configuration errors do not print private values.
 
 ### Project configuration and dry-run
 
-Only `./project.toml` is read. All fields in each environment are optional:
+Only `./project.toml` is read. All Takeoff target fields are optional for publication:
 
 ```toml
 [takeoff.default]
@@ -558,16 +558,80 @@ Dash publication branch; otherwise the configured `branch`, then the current
 Git symbolic branch is used verbatim, including slashes. Outside a repository
 or in detached HEAD, supply `--branch` or configure `branch`.
 
-Relative source paths resolve against the working directory; positional
-`DIRECTORY` and `--directory` conflict. Unknown Takeoff settings, malformed
-tables, and obsolete `[tool.takeoff]` fail before network work. Other top-level
-keys and unrelated `[tool.*]` sections are allowed. API tokens belong only in
-credentials/environment, never project configuration or output.
+Relative output paths resolve from the project file's directory (the working
+directory); positional `DIRECTORY` and `--directory` conflict. Unknown Takeoff
+or shared cdnware settings, malformed tables, and obsolete `[tool.takeoff]`
+fail before network work. Other top-level keys, including `[notifuse]`, and
+unrelated `[tool.*]` sections are allowed and are not modified.
+API tokens belong only in credentials/environment, never project configuration or output.
 `api_key_env` names a process environment variable, not a token; it has no CLI
 flag. For the example above, export `TAKEOFF_DEV_TOKEN`, then use
 `takeoff --target dev --dry-run` or `takeoff releases --target dev`.
 An omitted `api_key_env` uses the default auth lookup, not another table's setting.
 `cdn_prefixes = []` disables CDN routing.
+
+#### Shared offline preparation contract
+
+An integrated project keeps transformation settings in `[cdnware]` and
+preparation URL hints in each `[takeoff.<target>]`. For example, pfly's contract
+keeps dev/prod outputs and namespaces distinct:
+
+```toml
+[cdnware]
+src = "assets"
+dest = "assets-rev"
+rev_exclude = ["**/*.map"]
+external_hosts = []
+google_fonts = false
+
+[takeoff.default]
+site = "pfly"
+branch = "main"
+directory = "./_site"
+cdn_base_url = "https://cdn.r2ware.dev"
+asset_prefix = "pfly/prod/assets-rev/"
+
+[takeoff.dev]
+site = "pfly"
+branch = "main"
+directory = "./_site-dev"
+api_key_env = "PFLY_DEV_TOKEN"
+cdn_base_url = "https://cdn.r2ware.dev"
+asset_prefix = "pfly/dev/assets-rev/"
+```
+
+The selected target's `directory` is the already-prepared site root. Shared
+`src` and `dest` are nonempty relative asset directories within that root, not
+independent project-root output directories; absolute paths and `..` are
+invalid. Leading `./` and trailing `/` are accepted. Their defaults are
+`assets` and `assets-rev`. With `[cdnware]`, the default Takeoff routing prefix
+is the normalized `dest` plus `/` (`assets-rev/` above). Without that table,
+standalone Takeoff retains `assets/`. Explicit `cdn_prefixes` (including `[]`),
+`--cdn-prefix`, and `--no-cdn` retain their precedence over this default.
+
+`rev_include`, `rev_exclude`, `rewrite_extensions`, and `external_hosts` are
+optional string arrays; `google_fonts` is an optional boolean. Omitted
+transformation options retain cdnware's defaults, while explicit empty arrays
+remain empty. In particular, omitted `rev_include` selects all assets and
+`rev_include = []` selects none. Do not put the standalone cdnware `cdn` field
+in this table: integrated preparation uses the selected target's URL hints.
+
+Integrated cdnware preparation must require `cdn_base_url` and `asset_prefix`
+from the selected target, with no inheritance or fallback to prod. It resolves
+the project before the output directory and requires no API token, credentials
+file, Dash lookup, or provider access. Missing hints are preparation errors,
+not new Takeoff publication requirements: standalone Takeoff still works
+without `[cdnware]` or either hint. Malformed shared field types fail project
+parsing. `cdn_base_url` and `asset_prefix` are strings describing the emitted
+URLs, not deployment credentials or provider destination overrides.
+
+Takeoff never forwards those hints as policy. Dash's authenticated storage
+policy still supplies all actual CDN keys and destinations. Operators maintain
+agreement between that policy and local URL hints; there is no local/server
+alignment check. Incorrect hints can therefore publish successfully but leave
+broken asset references. Build and prepare the selected output separately
+before uploading; Takeoff never invokes cdnware, builds, rewrites, or inspects
+HTML/asset alignment.
 
 ```sh
 takeoff push ./dist --url "$TAKEOFF_ORIGIN" --branch preview --dry-run
