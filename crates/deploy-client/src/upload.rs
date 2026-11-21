@@ -164,6 +164,36 @@ impl View {
         .map_err(|_| PushError::new("takeoffd", "invalid publication identity or outcome"))
     }
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Website {
+    id: u64,
+    slug: String,
+    default_branch: String,
+    live_url: String,
+    branches: Vec<WebsiteBranch>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WebsiteBranch { name: String, url: String }
+impl Website {
+    fn url(&self, site: &str, branch: &str) -> Result<String, PushError> {
+        let value = if branch == self.default_branch {
+            Some(self.live_url.as_str())
+        } else {
+            self.branches.iter().find(|b| b.name == branch).map(|b| b.url.as_str())
+        }.ok_or_else(|| PushError::new("website", "no authoritative URL for selected branch"))?;
+        let url = reqwest::Url::parse(value)
+            .map_err(|_| PushError::new("website", "invalid authoritative live URL"))?;
+        if self.slug != site || !matches!(url.scheme(), "https" | "http")
+            || url.host_str().is_none() || !url.username().is_empty() || url.password().is_some()
+            || value.chars().any(char::is_control)
+        {
+            return Err(PushError::new("website", "invalid authoritative website metadata"));
+        }
+        Ok(value.to_owned())
+    }
+}
 pub(crate) fn push(
     directory: &Path,
     endpoint: &Endpoint<'_>,
@@ -171,17 +201,38 @@ pub(crate) fn push(
     request: &UploadRequest,
 ) -> Result<PushSummary, PushError> {
     let client = endpoint::client()?;
+    // Resolve output metadata before creating any upload/publication mutation.
+    let website: Website = endpoint::json(endpoint.get(&client, ""))?;
+    let live_url = website.url(endpoint.site, &options.branch)?;
     let initial: View = endpoint::json(endpoint.post(&client, "uploads").json(request))?;
     initial.validate(None, Some((endpoint.site, request)))?;
-    eprintln!(
-        "upload_id: {}; operation_id: {}; manifest_id: {}; {}",
-        initial.upload_id,
-        initial.operation_id,
-        initial.manifest_id,
-        outcomes::hint(&endpoint.options, &initial)
-    );
-    let plan: View = endpoint::json(endpoint.post(&client, &initial.route("/plan")))?;
-    plan.validate(Some(&initial), Some((endpoint.site, request)))?;
+    if initial.website_id != website.id {
+        return Err(outcomes::unresolved(&endpoint.options, &initial, "website identity mismatch"));
+    }
+    let (uploaded, reused) = push_upload(directory, endpoint, options, request, &client, &initial)
+        .map_err(|error| outcomes::unresolved(&endpoint.options, &initial, &error.to_string()))?;
+    let publication = outcomes::mutate(&client, endpoint, &initial, "/finalize")?;
+    Ok(PushSummary {
+        upload_id: initial.upload_id,
+        operation_id: initial.operation_id,
+        site: endpoint.site.to_owned(),
+        branch: initial.branch,
+        release_id: publication.release_id.expect("validated succeeded release"),
+        live_url,
+        cdn_uploaded: uploaded,
+        cdn_reused: reused,
+    })
+}
+fn push_upload(
+    directory: &Path,
+    endpoint: &Endpoint<'_>,
+    options: &PushOptions,
+    request: &UploadRequest,
+    client: &reqwest::blocking::Client,
+    initial: &View,
+) -> Result<(usize, usize), PushError> {
+    let plan: View = endpoint::json(endpoint.post(client, &initial.route("/plan")))?;
+    plan.validate(Some(initial), Some((endpoint.site, request)))?;
     let mut jobs = vec![];
     for file in &plan.missing_files {
         jobs.push(Slice {
@@ -202,17 +253,23 @@ pub(crate) fn push(
             digest: &file.sha256,
         });
     }
-    transfer::parallel(&client, endpoint, directory, &jobs, options.concurrency)?;
-    let mut parts = 0;
+    transfer::parallel(client, endpoint, directory, &jobs, options.concurrency)?;
     let mut keys = BTreeSet::new();
+    let mut uploaded = 0;
+    let mut reused = 0;
     for (i, blob) in plan.inventory.cdn_blobs.iter().enumerate() {
-        if !keys.insert(&blob.key) || plan.provider[i]["state"] == "verified" {
+        if !keys.insert(&blob.key) {
             continue;
         }
+        if plan.provider[i]["state"] == "verified" {
+            reused += 1;
+            continue;
+        }
+        uploaded += 1;
         let route = format!("{}/assets/{i}", plan.route(""));
         if blob.parts_sha256.is_empty() {
             transfer::send(
-                &client,
+                client,
                 endpoint,
                 directory,
                 &Slice {
@@ -244,19 +301,30 @@ pub(crate) fn push(
                     digest,
                 })
                 .collect::<Vec<_>>();
-            transfer::parallel(&client, endpoint, directory, &jobs, options.concurrency)?;
-            parts += jobs.len();
+            transfer::parallel(client, endpoint, directory, &jobs, options.concurrency)?;
             // Completion is same-identity and idempotent in the daemon, never provider URLs.
-            endpoint::empty(endpoint.post(&client, &format!("{route}/complete")))?;
+            endpoint::empty(endpoint.post(client, &format!("{route}/complete")))?;
         }
     }
-    outcomes::mutate(&client, endpoint, &initial, "/finalize")?;
-    Ok(PushSummary {
-        site_files: request.files.len(),
-        site_blobs_uploaded: plan.missing_files.len(),
-        cdn_assets: plan.inventory.manifest.assets.len(),
-        multipart_parts: parts,
-        upload_id: initial.upload_id,
-        operation_id: initial.operation_id,
-    })
+    Ok((uploaded, reused))
+}
+
+#[cfg(test)]
+mod metadata_tests {
+    use super::*;
+
+    #[test]
+    fn authoritative_branch_urls_are_not_guessed() {
+        let website = Website {
+            id: 1, slug: "site".into(), default_branch: "release".into(),
+            live_url: "https://custom.example.test:8444/".into(),
+            branches: vec![WebsiteBranch {
+                name: "preview".into(), url: "https://actual-preview.example.test/".into(),
+            }],
+        };
+        assert_eq!(website.url("site", "release").unwrap(), website.live_url);
+        assert_eq!(website.url("site", "preview").unwrap(), website.branches[0].url);
+        assert!(website.url("site", "main").is_err());
+        assert!(website.url("other", "release").is_err());
+    }
 }

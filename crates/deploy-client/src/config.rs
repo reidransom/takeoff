@@ -40,6 +40,9 @@ pub(super) struct PushArgs {
     /// Compare through takeoffd without creating an upload or publication
     #[arg(long)]
     pub dry_run: bool,
+    /// Required credential environment variable (overrides the selected target)
+    #[arg(long)]
+    pub api_key_env: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -171,12 +174,16 @@ pub(super) struct ConnectionArgs {
     /// Existing Dash publication branch (default: configured branch, then Git branch)
     #[arg(long)]
     pub branch: Option<String>,
+    /// Required credential environment variable (overrides the selected target)
+    #[arg(long)]
+    pub api_key_env: Option<String>,
 }
 pub(super) struct Connection {
     pub url: String,
     pub site: String,
     pub branch: String,
     pub api_key_env: Option<String>,
+    pub target: Option<String>,
 }
 impl ConnectionArgs {
     pub fn resolve(self, cwd: &Path) -> Result<Connection, String> {
@@ -205,7 +212,8 @@ impl ConnectionArgs {
                 Some(branch) => branch,
                 None => git_branch(cwd)?,
             },
-            api_key_env: config.api_key_env,
+            api_key_env: self.api_key_env.or(config.api_key_env),
+            target: self.target,
         })
     }
 }
@@ -289,6 +297,7 @@ impl PushArgs {
             site: self.site,
             target: self.target,
             branch: self.branch,
+            api_key_env: self.api_key_env,
         }
         .resolve_with(cwd, config)?;
         Ok(Resolved {
@@ -300,6 +309,7 @@ impl PushArgs {
                 cdn_prefixes,
                 concurrency: self.concurrency as usize,
                 api_key_env: connection.api_key_env,
+                target: connection.target,
             },
             dry_run: self.dry_run,
         })

@@ -108,7 +108,14 @@ impl Fixture {
                     .unwrap()
                     .push((route.clone(), payload.clone()));
                 let mut code = 200;
-                let response = if fault == "branch_unavailable" && route.ends_with("/uploads") {
+                let response = if route == "GET /v1/websites/site" {
+                    if fault == "metadata_unavailable" {
+                        code = 503;
+                        json!({"version":1,"error":{"code":"publication_unavailable","stage":"authorization","message":"Metadata unavailable","details":{}}})
+                    } else {
+                        json!({"id":1,"slug":"site","default_branch":"main","live_url":if fault == "unsafe_metadata" {"https://token@actual.example.test/"} else {"https://actual.example.test:8444/"},"branches":[]})
+                    }
+                } else if fault == "branch_unavailable" && route.ends_with("/uploads") {
                     code = 409;
                     json!({"version":1,"error":{"code":"branch_unavailable","stage":"authorization","message":"Branch unavailable","details":{"reason":"unknown_branch"}}})
                 } else if fault == "revoked" && route.ends_with("/finalize") {
@@ -155,6 +162,9 @@ impl Fixture {
                     }
                     if fault == "bad_manifest_id" {
                         view["manifest_id"] = json!("f".repeat(64));
+                    }
+                    if fault == "reused" {
+                        view["provider"][0] = json!({"state":"verified"});
                     }
                     view.clone()
                 } else if route.starts_with("PUT /v1/websites/site/uploads/") {
@@ -258,6 +268,7 @@ impl Drop for Fixture {
 fn real_cli_requires_committed_publication_and_never_calls_provider_urls() {
     for fault in [
         "success",
+        "reused",
         "lost",
         "environment",
         "failed",
@@ -281,16 +292,26 @@ fn real_cli_requires_committed_publication_and_never_calls_provider_urls() {
         let output = command.output().unwrap();
         assert_eq!(
             output.status.success(),
-            matches!(fault, "success" | "lost" | "environment"),
+            matches!(fault, "success" | "lost" | "environment" | "reused"),
             "{fault}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
         let stderr = String::from_utf8_lossy(&output.stderr);
         if fault == "branch_unavailable" { assert!(stderr.contains("branch_unavailable") && stderr.contains("unknown_branch")); }
         let stdout = String::from_utf8_lossy(&output.stdout);
-        if fault == "revoked" { assert!(stderr.contains("invalid_token")); assert!(!fixture.calls.lock().unwrap().iter().any(|(r,_)| r.starts_with("GET "))); }
+        if fault == "revoked" { assert!(stderr.contains("invalid_token")); assert!(!fixture.calls.lock().unwrap().iter().any(|(r,_)| r.contains(&format!("/uploads/{UPLOAD}")) && r.starts_with("GET "))); }
         assert!(!stderr.contains("file-token") && !stdout.contains("file-token"));
         assert!(!stderr.contains("environment-token") && !stdout.contains("environment-token"));
+        if output.status.success() {
+            for expected in ["site: site", "branch: main", "release: 7", "https://actual.example.test:8444/"] {
+                assert!(stdout.contains(expected), "{stdout}");
+            }
+            let counts = if fault == "reused" { "CDN uploaded: 0; reused: 1" } else { "CDN uploaded: 1; reused: 0" };
+            assert!(stdout.contains(counts), "{stdout}");
+            assert!(!stderr.contains("recover") && !stderr.contains("inspect"));
+        } else {
+            assert!(!stdout.contains("published") && !stdout.contains("actual.example.test"));
+        }
         if fault == "failed" {
             for field in ["private_input_invalid", "parse", "invalid_template", OP] {
                 assert!(stderr.contains(field));
@@ -561,5 +582,19 @@ fn configured_token_is_required_without_default_or_file_fallback() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn metadata_failure_precedes_every_publication_mutation() {
+    for fault in ["metadata_unavailable", "unsafe_metadata"] {
+        let fixture = Fixture::new(fault);
+        let output = fixture.command().output().unwrap();
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        let calls = fixture.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "GET /v1/websites/site");
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("token@"));
     }
 }

@@ -41,12 +41,14 @@ impl Error for PushError {
 }
 #[derive(Debug)]
 pub struct PushSummary {
-    pub site_files: usize,
-    pub site_blobs_uploaded: usize,
-    pub cdn_assets: usize,
-    pub multipart_parts: usize,
     pub upload_id: String,
     pub operation_id: String,
+    pub site: String,
+    pub branch: String,
+    pub release_id: u64,
+    pub live_url: String,
+    pub cdn_uploaded: usize,
+    pub cdn_reused: usize,
 }
 #[derive(Debug)]
 pub struct PushOptions {
@@ -55,6 +57,7 @@ pub struct PushOptions {
     pub cdn_prefixes: Vec<String>,
     pub concurrency: usize,
     pub api_key_env: Option<String>,
+    pub target: Option<String>,
 }
 #[derive(Debug, serde::Deserialize, serde::Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -74,7 +77,8 @@ pub fn dry_run_directory(
     let request = source::scan(directory.as_ref(), options)?;
     let token = credentials::token(options.api_key_env.as_deref())
         .map_err(|e| PushError::new("credentials", e))?;
-    let endpoint = endpoint::Endpoint::daemon(base_url, &options.site, &token)?;
+    let endpoint = endpoint::Endpoint::daemon(base_url, &options.site, &token)?
+        .context(options.target.as_deref(), options.api_key_env.as_deref());
     let summary: DryRunSummary =
         endpoint::json(endpoint.post(&endpoint::client()?, "plan").json(&request))?;
     if summary.version != 1 || summary.missing_bytes > deploy_core::boundary::MAX_SAFE_INTEGER
@@ -92,6 +96,7 @@ pub fn push_directory(
     let request = source::scan(directory.as_ref(), options)?;
     let token = credentials::token(options.api_key_env.as_deref())
         .map_err(|e| PushError::new("credentials", e))?;
-    let endpoint = endpoint::Endpoint::daemon(base_url, &options.site, &token)?;
+    let endpoint = endpoint::Endpoint::daemon(base_url, &options.site, &token)?
+        .context(options.target.as_deref(), options.api_key_env.as_deref());
     upload::push(directory.as_ref(), &endpoint, options, &request)
 }

@@ -5,7 +5,7 @@ use reqwest::{
     redirect::Policy,
 };
 use serde::de::DeserializeOwned;
-use std::{io::Read, time::Duration};
+use std::{fmt::Write, io::Read, time::Duration};
 
 pub(crate) const DEADLINE: Duration = Duration::from_secs(30);
 const MAX_RESPONSE: u64 = 32 * 1024 * 1024;
@@ -60,8 +60,17 @@ impl<'a> Endpoint<'a> {
     pub fn dash(origin: &str, site: &'a str, token: &'a str) -> Result<Self, PushError> {
         Self::new(origin, site, token, false)
     }
+    pub fn context(mut self, target: Option<&str>, api_key_env: Option<&str>) -> Self {
+        if let Some(target) = target {
+            write!(&mut self.options, " --target {}", shell_quote(target)).expect("String write");
+        }
+        if let Some(name) = api_key_env {
+            write!(&mut self.options, " --api-key-env {}", shell_quote(name)).expect("String write");
+        }
+        self
+    }
     pub fn route(&self, suffix: &str) -> String {
-        format!("{}/{suffix}", self.root)
+        if suffix.is_empty() { self.root.clone() } else { format!("{}/{suffix}", self.root) }
     }
     pub fn get(&self, client: &Client, suffix: &str) -> RequestBuilder {
         client.get(self.route(suffix)).bearer_auth(self.token).header("X-Website-Protocol-Version", "1")
@@ -69,6 +78,9 @@ impl<'a> Endpoint<'a> {
     pub fn post(&self, client: &Client, suffix: &str) -> RequestBuilder {
         client.post(self.route(suffix)).bearer_auth(self.token).header("X-Website-Protocol-Version", "1")
     }
+}
+pub(crate) fn executable() -> String {
+    shell_quote(&std::env::args().next().unwrap_or_else(|| "takeoff".into()))
 }
 pub(crate) fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
@@ -130,7 +142,7 @@ fn rejection(bytes: &[u8], status: reqwest::StatusCode) -> PushError {
     struct ErrorEnvelope { version: u64, error: deploy_core::boundary::BoundaryError }
     if let Ok(envelope) = strict_json::<ErrorEnvelope>(bytes) {
         if envelope.version == 1 && deploy_core::publication::validate_safe_error(&envelope.error).is_ok() {
-            return PushError::new("HTTP", serde_json::to_string(&envelope.error).expect("safe JSON"));
+            return PushError::new("HTTP", format!("HTTP {}: {}", status.as_u16(), serde_json::to_string(&envelope.error).expect("safe JSON")));
         }
     }
     PushError::new("HTTP", format!("request rejected: HTTP {}", status.as_u16()))

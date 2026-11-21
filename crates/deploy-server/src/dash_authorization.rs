@@ -117,6 +117,49 @@ impl Dash {
         }
         Ok(())
     }
+    /// Read existing owner-scoped website metadata with the client credential only.
+    pub async fn website(&self, headers: &HeaderMap, website: &str) -> Result<serde_json::Value> {
+        let credential = Self::client_header(headers)?;
+        validate_site(website).map_err(|_| Error::invalid())?;
+        let mut response = self.client
+            .get(self.origin.join(&format!("api/v2/websites/{website}?include=branches"))
+                .map_err(|_| Error::unavailable())?)
+            .header("authorization", credential)
+            .send().await.map_err(|_| Error::unavailable())?;
+        let status = response.status();
+        if response.content_length().is_some_and(|n| n > 65536) {
+            return Err(Error::unavailable());
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| Error::unavailable())? {
+            if chunk.len() > 65536usize.saturating_sub(bytes.len()) {
+                return Err(Error::unavailable());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        if status != StatusCode::OK {
+            return Err(match status {
+                StatusCode::UNAUTHORIZED => invalid_token(),
+                StatusCode::NOT_FOUND | StatusCode::FORBIDDEN => Error::missing(),
+                _ => Error::unavailable(),
+            });
+        }
+        Self::protocol(headers)?;
+        let value: serde_json::Value = strict_json(&bytes).map_err(|_| Error::unavailable())?;
+        if value["slug"].as_str() != Some(website)
+            || !value["id"].as_u64().is_some_and(|id| id > 0 && id <= MAX_SAFE_INTEGER)
+        {
+            return Err(Error::unavailable());
+        }
+        // Never forward opaque metadata, private filesystem paths or Git remotes.
+        Ok(serde_json::json!({
+            "id": value["id"], "slug": value["slug"],
+            "default_branch": value["default_branch"], "live_url": value["live_url"],
+            "branches": value["branches"].as_array().map(|branches| branches.iter().map(|branch|
+                serde_json::json!({"name": branch["name"], "url": branch["url"]})
+            ).collect::<Vec<_>>()),
+        }))
+    }
     /// Error-only token check: it must not infer or resolve a publication branch.
     pub async fn authenticate(&self, headers: &HeaderMap) -> Result<()> {
         let credential = Self::client_header(headers)?;

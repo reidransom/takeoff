@@ -39,10 +39,10 @@ url = "https://dash.example.test"
 site = "example"
 ```
 
-Run `takeoff push --target dev` after building `./_site`; no publication-branch
-override is needed. Create `preview` in Dash first, then use
-`takeoff push --target dev --branch preview`. Default publication serves the
-primary URL and configured custom domains; preview serves its distinct branch
+Run `takeoff-dev --target dev` after preparing the selected directory (default
+`./_site`); no subcommand or publication-branch override is needed. Create
+`preview` in Dash first, then use `takeoff-dev --target dev --branch preview`.
+Default publication serves the primary URL and configured custom domains; preview serves its distinct branch
 URL without changing the default release/generation. A non-main stored default
 is not inferred from the environment: configure its exact branch explicitly.
 
@@ -64,6 +64,22 @@ Takeoff scans and hashes your built files, uploads missing content through
 takeoffd, and asks Dash to publish. It prints `published` and exits zero only
 after Dash returns a matching manifest and durable `committed` / `succeeded`
 outcome. Transfer completion alone is not success; takeoffd does not publish.
+
+The final line identifies the site, branch, committed release, authoritative
+live URL, and distinct CDN objects uploaded versus reused. Reuse means exact-key
+HEAD existence, not remote integrity verification. The URL comes from existing
+authenticated website metadata before any upload is created; it is not inferred
+from a hostname or checked by extra CDN requests. Takeoff publishes prepared
+bytes unchanged: it never runs a builder, cdnware, or an HTML alignment pass.
+Rebuild separately after source changes.
+
+Happy runs need no status/recovery command. Failures retain upload, manifest and
+operation IDs, with shell-quoted inspection and explicit recovery commands using
+the invoked executable, selected target, resolved site/branch/URL, and credential
+environment name (never its value). `--api-key-env NAME` explicitly retains that
+credential selection when replaying a diagnostic. Inspect pending/unknown
+outcomes before choosing explicit same-identity recovery; never blindly repeat
+publication mutations.
 
 `cargo build --workspace` builds the client at `target/debug/takeoff` and the
 private transfer service at `target/debug/takeoffd`. Use the Cargo package

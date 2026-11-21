@@ -171,6 +171,7 @@ mod tests {
             cdn_prefixes: vec!["_emails/".into()],
             concurrency: 4,
             api_key_env: None,
+            target: None,
         };
         let request = scan(root.path(), &options).unwrap();
         assert_eq!(request.files[0].role, FileRole::Private);
@@ -191,6 +192,7 @@ mod tests {
             cdn_prefixes: vec![],
             concurrency: 1,
             api_key_env: None,
+            target: None,
         };
         assert!(scan(root.path(), &o).is_err());
         o.cdn_prefixes.push("asset".into());
@@ -200,7 +202,7 @@ mod tests {
     #[test]
     fn obsolete_live_is_rejected_without_aliasing_main() {
         let root = tempfile::tempdir().unwrap();
-        let mut options = PushOptions { site: "site".into(), branch: "live".into(), cdn_prefixes: vec![], concurrency: 1, api_key_env: None };
+        let mut options = PushOptions { site: "site".into(), branch: "live".into(), cdn_prefixes: vec![], concurrency: 1, api_key_env: None, target: None };
         let error = scan(root.path(), &options).unwrap_err().to_string();
         assert!(error.contains("branch_unavailable") && error.contains("obsolete_branch"));
         options.branch = "main".into();

@@ -97,6 +97,7 @@ impl Boundary {
 }
 pub fn router(state: Arc<Boundary>, max_manifest_bytes: usize) -> Router {
     Router::new()
+        .route("/v1/websites/{website}", axum::routing::get(website))
         .route(
             "/v1/websites/{website}/plan",
             post(crate::transfer_inspection::inspect),
@@ -182,6 +183,14 @@ async fn no_store(request: axum::extract::Request, next: middleware::Next) -> Re
     );
     response
 }
+async fn website(
+    State(state): State<Arc<Boundary>>,
+    Path(website): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>> {
+    Ok(Json(state.dash.website(&headers, &website).await?))
+}
+
 async fn create(
     State(state): State<Arc<Boundary>>,
     Path(website): Path<String>,

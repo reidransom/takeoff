@@ -49,12 +49,13 @@ pub fn releases(
     site: &str,
     branch: &str,
     api_key_env: Option<&str>,
+    target: Option<&str>,
 ) -> Result<Value, PushError> {
     let token =
         crate::credentials::token(api_key_env).map_err(|e| PushError::new("credentials", e))?;
     selection(
         &endpoint::client()?,
-        &Endpoint::dash(url, site, &token)?,
+        &Endpoint::dash(url, site, &token)?.context(target, api_key_env),
         branch,
     )
 }
@@ -93,7 +94,7 @@ fn publication_status(
     Ok(publication)
 }
 fn unknown(endpoint: &Endpoint<'_>, branch: &str, id: &str) -> PushError {
-    PushError::new("Dash", format!("unknown publication outcome; operation_id: {id}; inspect: takeoff status --publication {id} {} --branch {}; explicit recover requires the original deploy and manifest IDs", endpoint.options, endpoint::shell_quote(branch)))
+    PushError::new("Dash", format!("unknown publication outcome; operation_id: {id}; inspect: {} status --publication {id} {} --branch {}; explicit recover requires the original deploy and manifest IDs", endpoint::executable(), endpoint.options, endpoint::shell_quote(branch)))
 }
 pub fn status(
     url: &str,
@@ -102,11 +103,12 @@ pub fn status(
     id: &str,
     rollback: bool,
     api_key_env: Option<&str>,
+    target: Option<&str>,
 ) -> Result<OperationResult, PushError> {
     identifier(id)?;
     let token =
         crate::credentials::token(api_key_env).map_err(|e| PushError::new("credentials", e))?;
-    let endpoint = Endpoint::dash(url, site, &token)?;
+    let endpoint = Endpoint::dash(url, site, &token)?.context(target, api_key_env);
     let client = endpoint::client()?;
     let outcome = if rollback {
         let response: crate::responses::Rollback = endpoint::json(endpoint.get(&client, &format!("sync/rollbacks/{id}")))?;
@@ -136,13 +138,14 @@ pub fn recover(
     deploy_id: &str,
     manifest_id: &str,
     api_key_env: Option<&str>,
+    target: Option<&str>,
 ) -> Result<OperationResult, PushError> {
     identifier(id)?;
     identifier(deploy_id)?;
     validate_digest(manifest_id).map_err(|e| PushError::new("Dash", e))?;
     let token =
         crate::credentials::token(api_key_env).map_err(|e| PushError::new("credentials", e))?;
-    let endpoint = Endpoint::dash(url, site, &token)?;
+    let endpoint = Endpoint::dash(url, site, &token)?.context(target, api_key_env);
     let client = endpoint::client()?;
     // Inspect first so a wrong supplied build/digest can never trigger recovery.
     let original = publication_status(&client, &endpoint, branch, id)?;
@@ -185,6 +188,7 @@ pub fn rollback(
     site: &str,
     request: &RollbackRequest<'_>,
     api_key_env: Option<&str>,
+    target: Option<&str>,
 ) -> Result<OperationResult, PushError> {
     identifier(request.operation_id)?;
     validate_site(request.branch).map_err(|e| PushError::new("Dash", e))?;
@@ -196,9 +200,11 @@ pub fn rollback(
     }
     let token =
         crate::credentials::token(api_key_env).map_err(|e| PushError::new("credentials", e))?;
-    let endpoint = Endpoint::dash(url, site, &token)?;
+    let endpoint = Endpoint::dash(url, site, &token)?.context(target, api_key_env);
     let client = endpoint::client()?;
-    eprintln!("operation_id: {}; inspect: takeoff status --operation {} {}; retry: takeoff rollback {} --release {} --expected-generation {} --operation-id {}", request.operation_id, request.operation_id, endpoint.options, endpoint.options, request.release_id, request.expected_generation, request.operation_id);
+    let executable = endpoint::executable();
+    let branch = endpoint::shell_quote(request.branch);
+    eprintln!("operation_id: {}; inspect: {executable} status --operation {} {} --branch {branch}; retry: {executable} rollback {} --branch {branch} --release {} --expected-generation {} --operation-id {}", request.operation_id, request.operation_id, endpoint.options, endpoint.options, request.release_id, request.expected_generation, request.operation_id);
     let reply = endpoint::json::<crate::responses::Rollback>(endpoint.post(&client, "sync/rollbacks").json(request));
     let outcome = match reply {
         Ok(value) => value,
@@ -267,11 +273,12 @@ pub fn upload_status(
     branch: &str,
     id: &str,
     api_key_env: Option<&str>,
+    target: Option<&str>,
 ) -> Result<Value, PushError> {
     identifier(id)?;
     let token =
         crate::credentials::token(api_key_env).map_err(|e| PushError::new("credentials", e))?;
-    let endpoint = Endpoint::daemon(url, site, &token)?;
+    let endpoint = Endpoint::daemon(url, site, &token)?.context(target, api_key_env);
     let client = endpoint::client()?;
     let view = bound_upload(&client, &endpoint, branch, id)?;
     Ok(
@@ -285,21 +292,22 @@ pub fn recover_upload(
     branch: &str,
     id: &str,
     api_key_env: Option<&str>,
+    target: Option<&str>,
 ) -> Result<Publication, PushError> {
     identifier(id)?;
     let token =
         crate::credentials::token(api_key_env).map_err(|e| PushError::new("credentials", e))?;
-    let endpoint = Endpoint::daemon(url, site, &token)?;
+    let endpoint = Endpoint::daemon(url, site, &token)?.context(target, api_key_env);
     let client = endpoint::client()?;
     let view = bound_upload(&client, &endpoint, branch, id)?;
     outcomes::mutate(&client, &endpoint, &view, "/recover")
 }
 
 /// Observe immutable publication history without recovery, rehashing or replacement IDs.
-pub fn history(url: &str, site: &str, branch: &str, id: &str, api_key_env: Option<&str>) -> Result<Value, PushError> {
+pub fn history(url: &str, site: &str, branch: &str, id: &str, api_key_env: Option<&str>, target: Option<&str>) -> Result<Value, PushError> {
     identifier(id)?;
     let token = crate::credentials::token(api_key_env).map_err(|e| PushError::new("credentials", e))?;
-    let endpoint = Endpoint::dash(url, site, &token)?;
+    let endpoint = Endpoint::dash(url, site, &token)?.context(target, api_key_env);
     let response: crate::responses::History = endpoint::json(endpoint.get(&endpoint::client()?, &format!("publication-history/{id}")))?;
     response.validate(site, branch, id)?;
     Ok(crate::responses::value(response))

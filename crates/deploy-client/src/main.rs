@@ -125,15 +125,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let summary =
                     push_directory(&resolved.directory, &resolved.url, &resolved.options)?;
                 println!(
-                    "published {} site files ({} blobs uploaded), {} cdn assets ({} multipart chunks); deploy_id: {}; operation_id: {}",
-                    summary.site_files,
-                    summary.site_blobs_uploaded,
-                    summary.cdn_assets,
-                    summary.multipart_parts,
+                    "published site: {}; branch: {}; release: {}; live URL: {}; CDN uploaded: {}; reused: {}; upload_id: {}; operation_id: {}",
+                    summary.site,
+                    summary.branch,
+                    summary.release_id,
+                    summary.live_url,
+                    summary.cdn_uploaded,
+                    summary.cdn_reused,
                     summary.upload_id,
                     summary.operation_id,
                 );
-                eprintln!("Recorded publication success; use `takeoff releases` with the same environment/site/branch for current selection.");
             }
         }
         Command::Releases(args) => {
@@ -143,6 +144,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 &c.site,
                 &c.branch,
                 c.api_key_env.as_deref(),
+                c.target.as_deref(),
             )?)?;
         }
         Command::Status(args) => {
@@ -154,6 +156,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     &c.branch,
                     &upload.to_string(),
                     c.api_key_env.as_deref(),
+                    c.target.as_deref(),
                 )?)?;
             } else {
                 let rollback = args.identifier.operation.is_some();
@@ -169,6 +172,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     &id.to_string(),
                     rollback,
                     c.api_key_env.as_deref(),
+                    c.target.as_deref(),
                 )?)?;
             }
         }
@@ -183,6 +187,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     &args.deploy.expect("required deploy").to_string(),
                     args.manifest.as_deref().expect("required manifest"),
                     c.api_key_env.as_deref(),
+                    c.target.as_deref(),
                 )?)?;
             } else {
                 print_json(&operations::recover_upload(
@@ -191,6 +196,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     &c.branch,
                     &args.upload.expect("required upload").to_string(),
                     c.api_key_env.as_deref(),
+                    c.target.as_deref(),
                 )?)?;
             }
         }
@@ -211,6 +217,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     expected_generation: args.expected_generation,
                 },
                 c.api_key_env.as_deref(),
+                c.target.as_deref(),
             )?)?;
         }
     }

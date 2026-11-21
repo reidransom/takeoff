@@ -9,15 +9,17 @@ use std::time::{Duration, Instant};
 
 pub(crate) fn hint(options: &str, view: &View) -> String {
     let branch = endpoint::shell_quote(&view.branch);
-    format!("inspect: takeoff status {options} --branch {branch} --upload {}; explicit recovery: takeoff recover {options} --branch {branch} --upload {}", view.upload_id, view.upload_id)
+    let executable = endpoint::executable();
+    format!("inspect: {executable} status {options} --branch {branch} --upload {}; explicit recovery: {executable} recover {options} --branch {branch} --upload {}", view.upload_id, view.upload_id)
 }
 pub(crate) fn unresolved(site: &str, view: &View, result: &str) -> PushError {
     PushError::new(
         "publication",
         format!(
-            "{result}; operation_id: {}; upload_id: {}; {}",
+            "{result}; operation_id: {}; upload_id: {}; manifest_id: {}; {}",
             view.operation_id,
             view.upload_id,
+            view.manifest_id,
             hint(site, view)
         ),
     )
@@ -49,9 +51,9 @@ pub(crate) fn mutate(
     let first = endpoint::json_reply::<View>(endpoint.post(client, &original.route(suffix)));
     let first = match first {
         Ok(reply) => reply,
-        Err(error) if !error.uncertain_transport() => return Err(error),
+        Err(error) if !error.uncertain_transport() => return Err(unresolved(&endpoint.options, original, &error.to_string())),
         Err(_) => endpoint::json_reply(endpoint.get(client, &original.route("")))
-            .map_err(|error| if error.uncertain_transport() { unresolved(&endpoint.options, original, "unknown") } else { error })?,
+            .map_err(|error| if error.uncertain_transport() { unresolved(&endpoint.options, original, "unknown") } else { unresolved(&endpoint.options, original, &error.to_string()) })?,
     };
     follow(
         &endpoint.options,
@@ -87,7 +89,7 @@ fn follow(
                 return Ok(publication);
             }
             "failed" => {
-                return Err(require_success(&publication).unwrap_err());
+                return Err(unresolved(site, original, &require_success(&publication).unwrap_err().to_string()));
             }
             "unknown" => {
                 let details = publication
@@ -110,7 +112,7 @@ fn follow(
         if remaining.is_zero() {
             return Err(unresolved(site, original, "pending"));
         }
-        reply = observe(remaining).map_err(|error| if error.uncertain_transport() { unresolved(site, original, "unknown") } else { error })?;
+        reply = observe(remaining).map_err(|error| if error.uncertain_transport() { unresolved(site, original, "unknown") } else { unresolved(site, original, &error.to_string()) })?;
     }
 }
 

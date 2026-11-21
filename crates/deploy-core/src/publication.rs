@@ -263,7 +263,8 @@ pub fn error_http_status(code: &str) -> Option<u16> {
         "protocol_version_unsupported" => 426,
         "storage_unavailable" => 500,
         "caddy_rejected" | "symlink_failed" => 502,
-        "authorization_unavailable" | "publication_unavailable" | "activation_unresolved" => 503,
+        "authorization_unavailable" | "publication_unavailable" | "activation_unresolved"
+            | "provider_unavailable" => 503,
         _ => return None,
     })
 }
