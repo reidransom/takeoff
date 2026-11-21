@@ -73,6 +73,15 @@ from a hostname or checked by extra CDN requests. Takeoff publishes prepared
 bytes unchanged: it never runs a builder, cdnware, or an HTML alignment pass.
 Rebuild separately after source changes.
 
+New CDN objects are created with a signed `x-amz-acl: public-read` header on
+single-object PUT and multipart initiation. This grants anonymous asset delivery
+while retaining the owner's full control; private website inputs do not use this
+CDN upload path. The provider account must permit this object ACL.
+Existing exact-key objects remain HEAD-only reuse: Takeoff neither inspects nor
+repairs their ACLs. An existing private object can therefore be reused successfully
+while its public URL returns 403. Correcting that object's permissions is a
+separately authorized operator action, not a deployment probe or automatic repair.
+
 Happy runs need no status/recovery command. Failures retain upload, manifest and
 operation IDs, with shell-quoted inspection and explicit recovery commands using
 the invoked executable, selected target, resolved site/branch/URL, and credential

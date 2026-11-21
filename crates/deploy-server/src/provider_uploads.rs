@@ -8,6 +8,7 @@ impl Provider {
     fn metadata(blob: &CdnBlob) -> Result<HeaderMap> {
         checksum(&blob.sha256).ok_or_else(integrity)?;
         let mut headers = HeaderMap::new();
+        header(&mut headers, "x-amz-acl", "public-read")?;
         header(&mut headers, "content-type", &blob.content_type)?;
         header(&mut headers, "x-amz-meta-sha256", &blob.sha256)?;
         Ok(headers)

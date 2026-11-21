@@ -116,6 +116,7 @@ async fn handle(State(shared): State<Arc<Mutex<FixtureState>>>, request: Request
     }
     match (parts.method.as_str(), query.get("uploadId")) {
         ("HEAD" | "GET", _) => {
+            assert!(!parts.headers.contains_key("x-amz-acl"));
             let Some(object) = state.object.as_ref() else {
                 return response(404, &[], "");
             };
@@ -134,6 +135,8 @@ async fn handle(State(shared): State<Arc<Mutex<FixtureState>>>, request: Request
             )
         }
         ("PUT", None) => {
+            assert!(signed.split(';').any(|name| name == "x-amz-acl"));
+            assert_eq!(parts.headers["x-amz-acl"], "public-read");
             assert!(signed.contains("content-type"));
             assert!(signed.contains("x-amz-meta-sha256"));
             assert!(signed.contains("x-amz-checksum-sha256"));
@@ -163,6 +166,8 @@ async fn handle(State(shared): State<Arc<Mutex<FixtureState>>>, request: Request
             )
         }
         ("POST", None) => {
+            assert!(signed.split(';').any(|name| name == "x-amz-acl"));
+            assert_eq!(parts.headers["x-amz-acl"], "public-read");
             assert_eq!(url.query(), Some("uploads="));
             assert_eq!(parts.headers["x-amz-checksum-algorithm"], "SHA256");
             state.pending = Some((
@@ -175,6 +180,7 @@ async fn handle(State(shared): State<Arc<Mutex<FixtureState>>>, request: Request
             response(200, &[], format!("<InitiateMultipartUploadResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Bucket>bucket</Bucket><Key>assets/blob.bin</Key><UploadId>{}</UploadId></InitiateMultipartUploadResult>", escape(ID)))
         }
         (method, Some(id)) => {
+            assert!(!parts.headers.contains_key("x-amz-acl"));
             assert_eq!(id, ID);
             assert!(url
                 .query()
