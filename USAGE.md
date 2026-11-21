@@ -81,6 +81,15 @@ credential selection when replaying a diagnostic. Inspect pending/unknown
 outcomes before choosing explicit same-identity recovery; never blindly repeat
 publication mutations.
 
+The matching Dash checkout provides `scripts/test_prepared_publication.sh` for
+the complete local prepared-site proof. Build this client/daemon and cdnware
+first, then select the cdnware executable with `CDNWARE_BIN`. The harness uses
+offline Jigyll/cdnware preparation, disposable TestConfig storage/database and
+local Caddy/provider services in a loopback-only network namespace. It measures
+the full unchanged publication interval separately from legitimate browser
+GETs, and isolates the deliberately accepted wrong-existing-byte case. It does
+not restart development services or publish a real website.
+
 `cargo build --workspace` builds the client at `target/debug/takeoff` and the
 private transfer service at `target/debug/takeoffd`. Use the Cargo package
 names `deploy-client` and `deploy-server` for package-specific builds and tests.
