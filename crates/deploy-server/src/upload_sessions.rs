@@ -10,7 +10,7 @@ use deploy_core::transfer::{inventory_digest, manifest_digest, prepare_inventory
 use deploy_core::{boundary::*, hash_reader};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     fs::File,
     io::Write,
     sync::Arc,
@@ -91,6 +91,9 @@ pub struct Record {
     pub cleanup_complete: bool,
     pub inventory: Inventory,
     pub provider: Vec<crate::provider_transfers::Operation>,
+    // Transient operation decisions: restarting an interrupted session may recheck.
+    #[serde(skip)]
+    pub planned_provider_keys: HashSet<String>,
 }
 pub struct Session {
     pub root: File,
@@ -177,6 +180,7 @@ impl Sessions {
             cleanup_complete: false,
             inventory,
             provider,
+            planned_provider_keys: HashSet::new(),
         };
         let root = storage::subdirectory(&self.root, &upload_id).map_err(Error::storage)?;
         // Persist identity before accepting any build bytes.

@@ -55,10 +55,6 @@ fn header(headers: &mut HeaderMap, name: &'static str, value: &str) -> Result<()
     headers.insert(name, HeaderValue::from_str(value).map_err(|_| integrity())?);
     Ok(())
 }
-fn matches(headers: &HeaderMap, name: &str, expected: &str) -> bool {
-    let mut values = headers.get_all(name).iter();
-    values.next().and_then(|v| v.to_str().ok()) == Some(expected) && values.next().is_none()
-}
 impl Provider {
     pub fn from_configuration(
         config: Configuration,
@@ -205,17 +201,7 @@ impl Provider {
             .await
             .map_err(|_| unavailable())
     }
-    fn check_metadata(response: &Response, blob: &CdnBlob) -> Result<()> {
-        if !matches(response.headers(), "content-length", &blob.size.to_string())
-            || !matches(response.headers(), "content-type", &blob.content_type)
-            || !matches(response.headers(), "x-amz-meta-sha256", &blob.sha256)
-        {
-            return Err(integrity());
-        }
-        Ok(())
-    }
-    pub async fn verify(&self, blob: &CdnBlob) -> Result<bool> {
-        checksum(&blob.sha256).ok_or_else(integrity)?;
+    pub async fn exists(&self, blob: &CdnBlob) -> Result<bool> {
         let response = self
             .send(
                 Method::HEAD,
@@ -231,33 +217,6 @@ impl Provider {
         }
         if response.status() != StatusCode::OK {
             return Err(unavailable());
-        }
-        Self::check_metadata(&response, blob)?;
-        let mut response = self
-            .send(
-                Method::GET,
-                blob,
-                &[],
-                HeaderMap::new(),
-                &hash(b""),
-                Body::from(""),
-            )
-            .await?;
-        if response.status() != StatusCode::OK {
-            return Err(unavailable());
-        }
-        Self::check_metadata(&response, blob)?;
-        let mut count = 0u64;
-        let mut digest = Sha256::new();
-        while let Some(chunk) = response.chunk().await.map_err(|_| unavailable())? {
-            count = count
-                .checked_add(chunk.len() as u64)
-                .filter(|n| *n <= blob.size)
-                .ok_or_else(integrity)?;
-            digest.update(&chunk);
-        }
-        if count != blob.size || hex(&digest.finalize()) != blob.sha256 {
-            return Err(integrity());
         }
         Ok(true)
     }

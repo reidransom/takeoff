@@ -72,9 +72,6 @@ impl Provider {
         if !response.status().is_success() {
             return Err(unavailable());
         }
-        if !matches(response.headers(), "x-amz-checksum-sha256", &expected) {
-            return Err(integrity());
-        }
         Ok(())
     }
     pub async fn initiate(&self, blob: &CdnBlob) -> Result<String> {
@@ -141,9 +138,6 @@ impl Provider {
             .await?;
         if !response.status().is_success() {
             return Err(unavailable());
-        }
-        if !matches(response.headers(), "x-amz-checksum-sha256", &expected) {
-            return Err(integrity());
         }
         let value = response
             .headers()

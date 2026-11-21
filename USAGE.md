@@ -905,16 +905,24 @@ boundaries. Full HTTP byte/MIME/privacy assertions reuse the
 shared website helpers. Actual attached execution still depends on the external
 Dash prerequisites above.
 
-For completion, admission, and reuse, Dash treats SHA-256 as the producer's
-content identity. It compares provider size, MIME, and SHA-256 metadata
-against the authorized producer's content-addressed inventory. It doesn't
-require a provider-native checksum HEAD response or full-object GET.
+Takeoff uses SHA-256 to address local source content and signs upload request
+checksums. CDN reuse is existence-only: one authenticated HEAD per unique
+authorized key during planning; 200 reuses it, 404 schedules an upload, and
+redirects, authorization failures, unexpected statuses and transport errors fail.
+It does not GET CDN objects or compare remote size, MIME, hashes or checksum
+response headers. Successful PUTs and multipart parts need no checksum echo;
+multipart IDs, required ETags and HTTP/XML errors still apply.
 
-Rollback keeps its public CDN HEAD availability checks. Retained manifests
-contain asset URLs, not provider size or SHA-256 metadata, so rollback adds
-no metadata checks or schema. Upload checksum headers still apply where
-supported. This changes no bucket policy, provider backend, or namespace.
-Only diagnostics and end-to-end checks read and hash full response bodies.
+Accepted uploads and reuse decisions complete the transfer without a final
+readback sweep. Dash validates the namespace locally during Takeoff admission
+and activation, without probing CDN assets again. Interrupted PUT/completion
+operations may HEAD again to discover an earlier committed object.
+Retained-release activation and rollback keep their public availability probes.
+
+Existence is not integrity: wrong, truncated, stale or incorrectly typed objects
+at the expected key are reused, and deletion after planning can break references.
+Publication success does not prove remote bytes, CDN caches or browser availability.
+There is no strict mode or bypass flag; this changes no provider authorization.
 
 The first native attempt uploaded real Spaces single-PUT and 16 MiB + 1-byte
 multipart content, then failed on the former `storage_checksum_unsupported`
@@ -1050,10 +1058,10 @@ manifest IDs; daemon recovery needs only the original upload locator.
   rejects changed upload bytes.
 - Identical site-file content uploads once, even at several source paths.
   Each path stays in the inventory.
-- Dash can reuse CDN assets when the content-addressed key, size, SHA-256
-  metadata, and MIME match, without downloading the bodies. This trusts
-  authorized producers' content identity; it is not an independent integrity
-  check. The same bytes under different filenames may need separate uploads.
+- Takeoff reuses a CDN object at its exact authorized content-addressed key
+  using HEAD existence alone, without downloading it or comparing metadata.
+  Incorrect existing bytes or MIME are intentionally not detected. The same
+  bytes under different filenames may need separate uploads.
 
 The success summary counts:
 

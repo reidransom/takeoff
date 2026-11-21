@@ -39,7 +39,7 @@ fn verify(root: &File, record: &Record) -> Result<()> {
     }
     Ok(())
 }
-async fn complete_inputs(state: &Boundary, session: &Session, record: &Record) -> Result<()> {
+fn complete_inputs(session: &Session, record: &Record) -> Result<()> {
     let paths = storage::inventory(&session.build()?).map_err(Error::storage)?;
     if record.request.files.iter().any(|file| {
         paths
@@ -48,16 +48,8 @@ async fn complete_inputs(state: &Boundary, session: &Session, record: &Record) -
     }) {
         return Err(Error::conflict("transfer_incomplete"));
     }
-    for (i, blob) in record.inventory.cdn_blobs.iter().enumerate() {
-        if record.inventory.cdn_blobs[..i]
-            .iter()
-            .any(|b| b.key == blob.key)
-        {
-            continue;
-        }
-        if !matches!(record.provider[i], Operation::Verified)
-            || !state.provider.verify(blob).await?
-        {
+    for operation in &record.provider {
+        if !matches!(operation, Operation::Available) {
             return Err(Error::conflict("transfer_incomplete"));
         }
     }
@@ -72,7 +64,7 @@ pub async fn finalize(state: &Boundary, session: &Session) -> Result<()> {
     let root = session.build()?;
     if record.state != UploadState::Finalizing {
         session.open(&record)?;
-        complete_inputs(state, session, &record).await?;
+        complete_inputs(session, &record)?;
         let mut metadata = storage::Temporary::new(&root).map_err(Error::storage)?;
         serde_json::to_writer(&mut metadata.file, &record.inventory.manifest)
             .map_err(Error::storage)?;

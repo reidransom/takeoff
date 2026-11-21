@@ -76,22 +76,20 @@ pub async fn plan(
         }
     }
     for i in 0..record.inventory.cdn_blobs.len() {
-        if !record.provider[i].cleanable()
-            || record.inventory.cdn_blobs[..i]
-                .iter()
-                .any(|b| b.key == record.inventory.cdn_blobs[i].key)
+        if !matches!(record.provider[i], Operation::Pending)
+            || record.planned_provider_keys.contains(&record.inventory.cdn_blobs[i].key)
         {
             continue;
         }
-        if state
+        let available = state
             .provider
-            .verify(&record.inventory.cdn_blobs[i])
-            .await?
-        {
-            checkpoint(&session, &mut record, i, Operation::Verified)?;
-        } else if matches!(record.provider[i], Operation::Verified) {
-            checkpoint(&session, &mut record, i, Operation::Pending)?;
+            .exists(&record.inventory.cdn_blobs[i])
+            .await?;
+        let key = record.inventory.cdn_blobs[i].key.clone();
+        if available {
+            checkpoint(&session, &mut record, i, Operation::Available)?;
         }
+        record.planned_provider_keys.insert(key);
     }
     Ok(Json(crate::authenticated_uploads::view(&session, &record)?))
 }

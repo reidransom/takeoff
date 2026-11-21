@@ -37,12 +37,13 @@ pub enum Operation {
         upload_id: String,
         etags: Vec<String>,
     },
-    Verified,
+    #[serde(rename = "verified")]
+    Available,
     Aborted,
 }
 impl Operation {
     pub fn cleanable(&self) -> bool {
-        matches!(self, Self::Pending | Self::Verified | Self::Aborted)
+        matches!(self, Self::Pending | Self::Available | Self::Aborted)
     }
     pub fn valid(&self, blob: &deploy_core::transfer::CdnBlob) -> bool {
         match self {
@@ -134,7 +135,7 @@ pub async fn single(
     if !blob.parts_sha256.is_empty() {
         return Err(Error::invalid());
     }
-    if matches!(record.provider[i], Operation::Verified) {
+    if matches!(record.provider[i], Operation::Available) {
         return Ok(StatusCode::NO_CONTENT);
     }
     let spool = storage::subdirectory(&session.root, "spool").map_err(Error::storage)?;
@@ -145,6 +146,16 @@ pub async fn single(
         sha256: blob.sha256.clone(),
     };
     let temp = streaming::receive_for_session(&session, &record, body, &entry, &spool).await?;
+    // Only an unplanned or interrupted PUT needs another existence decision.
+    if matches!(record.provider[i], Operation::Single { .. })
+        || matches!(record.provider[i], Operation::Pending)
+            && !record.planned_provider_keys.contains(&blob.key)
+    {
+        if state.provider.exists(&blob).await? {
+            checkpoint(&session, &mut record, i, Operation::Available)?;
+            return Ok(StatusCode::NO_CONTENT);
+        }
+    }
     match &record.provider[i] {
         Operation::Pending => checkpoint(
             &session,
@@ -157,26 +168,9 @@ pub async fn single(
         Operation::Single { .. } => {}
         _ => return Err(Error::conflict("provider_unresolved")),
     }
-    if !state.provider.verify(&blob).await? {
-        state.provider.put(&blob, temp.file).await?;
-    }
-    if !state.provider.verify(&blob).await? {
-        return Err(Error::conflict("provider_unresolved"));
-    }
-    mark_verified(&session, &mut record, i)?;
+    state.provider.put(&blob, temp.file).await?;
+    checkpoint(&session, &mut record, i, Operation::Available)?;
     Ok(StatusCode::NO_CONTENT)
-}
-fn mark_verified(session: &Session, record: &mut Record, index: usize) -> Result<()> {
-    let key = record.inventory.cdn_blobs[index].key.clone();
-    let mut next = record.clone();
-    for (i, blob) in next.inventory.cdn_blobs.iter().enumerate() {
-        if blob.key == key {
-            next.provider[i] = Operation::Verified;
-        }
-    }
-    upload_sessions::save(&session.root, &next).map_err(Error::storage)?;
-    *record = next;
-    Ok(())
 }
 pub async fn part(
     State(state): State<Arc<Boundary>>,
@@ -264,19 +258,21 @@ pub async fn complete(
     session.open(&record)?;
     let i = index(&record, &digest)?;
     let blob = record.inventory.cdn_blobs[i].clone();
-    if matches!(record.provider[i], Operation::Verified) {
+    if matches!(record.provider[i], Operation::Available) {
         return Ok(StatusCode::NO_CONTENT);
     }
     if matches!(record.provider[i], Operation::Initiating { .. }) {
         return Err(Error::conflict("provider_unresolved"));
     }
-    if state.provider.verify(&blob).await? {
+    if matches!(record.provider[i], Operation::Completing { .. })
+        && state.provider.exists(&blob).await?
+    {
         if let Operation::Multipart { upload_id, .. } | Operation::Completing { upload_id, .. } =
             &record.provider[i]
         {
             state.provider.abort(&blob, upload_id).await?;
         }
-        mark_verified(&session, &mut record, i)?;
+        checkpoint(&session, &mut record, i, Operation::Available)?;
         return Ok(StatusCode::NO_CONTENT);
     }
     let (operation_id, upload_id, etags) = match record.provider[i].clone() {
@@ -306,10 +302,7 @@ pub async fn complete(
         },
     )?;
     state.provider.complete(&blob, &upload_id, &etags).await?;
-    if !state.provider.verify(&blob).await? {
-        return Err(Error::conflict("provider_unresolved"));
-    }
-    mark_verified(&session, &mut record, i)?;
+    checkpoint(&session, &mut record, i, Operation::Available)?;
     Ok(StatusCode::NO_CONTENT)
 }
 pub async fn cleanup(state: &Boundary, session: &Session) -> Result<()> {
@@ -331,12 +324,12 @@ pub async fn cleanup(state: &Boundary, session: &Session) -> Result<()> {
                 // Its content-addressed object is not a cleanup target.
                 if !state
                     .provider
-                    .verify(&record.inventory.cdn_blobs[i])
+                    .exists(&record.inventory.cdn_blobs[i])
                     .await?
                 {
                     return Err(Error::conflict("provider_unresolved"));
                 }
-                checkpoint(session, &mut record, i, Operation::Verified)?;
+                checkpoint(session, &mut record, i, Operation::Available)?;
             }
             Operation::Initiating { .. } => return Err(Error::conflict("provider_unresolved")),
             _ => {}
