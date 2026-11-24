@@ -137,8 +137,8 @@ impl Fixture {
                         &mut request,
                         &StoragePolicy {
                             environment: "test".into(),
-                            asset_prefix: "site/test/assets-rev/".into(),
-                            cdn_base_url: format!("{url}/provider-tripwire"),
+                            cdn_base_url: format!("{url}/provider-tripwire/"),
+                            bucket_key_prefix: Some("site/test/assets-rev/".into()),
                         },
                     )
                     .unwrap();
@@ -146,8 +146,8 @@ impl Fixture {
                         assert_eq!(inventory.cdn_blobs.len(), 1);
                         let asset = &inventory.cdn_blobs[0];
                         assert_eq!(asset.path, "static/revised/file.1234.bin");
-                        assert_eq!(asset.key, format!("site/test/assets-rev/{}-file.1234.bin", asset.sha256));
-                        assert_eq!(asset.url, format!("{url}/provider-tripwire/{}", asset.key));
+                        assert_eq!(asset.key, "site/test/assets-rev/file.1234.bin");
+                        assert_eq!(asset.url, format!("{url}/provider-tripwire/file.1234.bin"));
                     }
                     view = json!({"version":1,"upload_id":UPLOAD,"operation_id":OP,"inventory_id":inventory_digest(&inventory),"manifest_id":manifest_digest(&inventory.manifest),"website_id":1,"branch":"main","expected_generation":0,"state":"uploading","expires_at":"2099-01-01T00:00:00Z","reserved_bytes":100,"received":[],"missing_files":request.files,"inventory":inventory,"provider":[{"state":"pending"}],"publication":null});
                     code = 201;
@@ -425,16 +425,15 @@ site = "production"
 branch = "production"
 directory = "./_site"
 api_key_env = "PRODUCTION_TOKEN"
-cdn_base_url = "https://cdn.production.invalid"
-asset_prefix = "production/prod/assets-rev/"
+cdn_base_url = "https://cdn.production.invalid/production/prod/assets-rev/"
 [takeoff.dev]
 url = "{}"
 site = "site"
 branch = "main"
 directory = "./_site-dev"
 api_key_env = "DEVELOPMENT_TOKEN"
-cdn_base_url = "https://local-hint.invalid"
-asset_prefix = "unauthorized/hint/"
+cdn_base_url = "https://local-hint.invalid/unauthorized/public/"
+bucket_key_prefix = "unauthorized/hint/"
 "#, fixture.origin),
     ).unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_takeoff"));

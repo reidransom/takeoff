@@ -67,11 +67,11 @@ struct TakeoffConfig {
     directory: Option<PathBuf>,
     cdn_prefixes: Option<Vec<String>>,
     api_key_env: Option<String>,
-    // Preparation-only URL hints; never forwarded as provider policy.
+    // Shared CDN hints are parsed for type checking, never used as provider policy.
     #[allow(dead_code)]
     cdn_base_url: Option<String>,
     #[allow(dead_code)]
-    asset_prefix: Option<String>,
+    bucket_key_prefix: Option<String>,
 }
 
 // Parse the shared schema even though only dest affects the uploader.
@@ -375,15 +375,14 @@ google_fonts = true
 url = "https://production.example"
 branch = "main"
 directory = "./_site"
-cdn_base_url = "https://cdn.r2ware.dev"
-asset_prefix = "pfly/prod/assets-rev/"
+cdn_base_url = "https://cdn.r2ware.dev/pfly/prod/assets-rev/"
 api_key_env = "PRODUCTION_TOKEN"
 [takeoff.dev]
 url = "http://localhost:9876"
 branch = "main"
 directory = "./_site-dev"
-cdn_base_url = "https://cdn.r2ware.dev"
-asset_prefix = "pfly/dev/assets-rev/"
+cdn_base_url = "https://cdn.r2ware.dev/pfly/dev/assets-rev/"
+bucket_key_prefix = "pfly/dev/storage/"
 api_key_env = "DEVELOPMENT_TOKEN"
 "#;
         config(&cwd, text);
@@ -396,13 +395,13 @@ api_key_env = "DEVELOPMENT_TOKEN"
         assert_eq!(shared.rewrite_extensions.as_ref().unwrap(), &[".js", ".css"]);
         assert_eq!(shared.external_hosts.as_ref().unwrap(), &["fonts.example"]);
         assert_eq!(shared.google_fonts, Some(true));
-        for (target, directory, url, prefix, token) in [
-            ("default", "./_site", "https://production.example", "pfly/prod/assets-rev/", "PRODUCTION_TOKEN"),
-            ("dev", "./_site-dev", "http://localhost:9876", "pfly/dev/assets-rev/", "DEVELOPMENT_TOKEN"),
+        for (target, directory, url, prefix, key_prefix, token) in [
+            ("default", "./_site", "https://production.example", "https://cdn.r2ware.dev/pfly/prod/assets-rev/", None, "PRODUCTION_TOKEN"),
+            ("dev", "./_site-dev", "http://localhost:9876", "https://cdn.r2ware.dev/pfly/dev/assets-rev/", Some("pfly/dev/storage/"), "DEVELOPMENT_TOKEN"),
         ] {
             let selected = load_project(&cwd).unwrap().select(Some(target)).unwrap();
-            assert_eq!(selected.cdn_base_url.as_deref(), Some("https://cdn.r2ware.dev"));
-            assert_eq!(selected.asset_prefix.as_deref(), Some(prefix));
+            assert_eq!(selected.cdn_base_url.as_deref(), Some(prefix));
+            assert_eq!(selected.bucket_key_prefix.as_deref(), key_prefix);
             let resolved = args(&["--target", target]).resolve(&cwd).unwrap();
             assert_eq!(resolved.directory, cwd.join(directory));
             assert_eq!(resolved.url, url);
@@ -573,14 +572,14 @@ branch = "main"
 directory = "production-output"
 cdn_prefixes = ["production/"]
 api_key_env = "PRODUCTION_TOKEN"
-cdn_base_url = "https://cdn.production.example"
-asset_prefix = "production/prod/assets-rev/"
+cdn_base_url = "https://cdn.production.example/production/prod/assets-rev/"
+bucket_key_prefix = "production/prod/storage/"
 [takeoff.dev]
 "#,
         );
         let selected = load_project(&cwd).unwrap().select(Some("dev")).unwrap();
         assert!(selected.cdn_base_url.is_none());
-        assert!(selected.asset_prefix.is_none());
+        assert!(selected.bucket_key_prefix.is_none());
         assert!(selected.api_key_env.is_none());
         let resolved = args(&["--target", "dev"]).resolve(&cwd).unwrap();
         assert_eq!(
@@ -960,7 +959,8 @@ asset_prefix = "production/prod/assets-rev/"
             "[takeoff.default]\ntoken = 'secret-value'",
             "[takeoff.default]\ncdn_prefixes = 'secret-value'",
             "[takeoff.default]\ncdn_base_url = ['secret-value']",
-            "[takeoff.default]\nasset_prefix = 42",
+            "[takeoff.default]\nbucket_key_prefix = 42",
+            "[takeoff.default]\nasset_prefix = 'obsolete/'",
             "cdnware = 'secret-value'",
             "cdnware = []",
             "[[cdnware]]\nsrc = 'assets'",

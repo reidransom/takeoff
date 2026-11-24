@@ -88,7 +88,7 @@ async fn authorize(
     } else {
         1
     };
-    Json(json!({"version":1,"user_id":user_id,"website_id":if site == "example" {3}else{4},"website":site,"branch":body["branch"],"action":body["action"],"deploy_id":body["deploy_id"],"expected_generation":policy.generation.load(Ordering::SeqCst),"token_expires_at":"2026-11-12T21:02:03.123456Z","storage_policy":{"environment":"test","asset_prefix":format!("{site}/test/assets-rev/"),"cdn_base_url":"http://127.0.0.1:9"}})).into_response()
+    Json(json!({"version":1,"user_id":user_id,"website_id":if site == "example" {3}else{4},"website":site,"branch":body["branch"],"action":body["action"],"deploy_id":body["deploy_id"],"expected_generation":policy.generation.load(Ordering::SeqCst),"token_expires_at":"2026-11-12T21:02:03.123456Z","storage_policy":{"environment":"test","cdn_base_url":format!("http://127.0.0.1:9/{site}/test/assets-rev/")}})).into_response()
 }
 async fn publication(State(policy): State<Arc<Policy>>, headers: HeaderMap) -> Response {
     assert_eq!(headers["x-website-protocol-version"], "1");
@@ -813,7 +813,7 @@ async fn persisted_bindings_contain_only_authorization_scope_and_storage_policy(
     );
     assert_eq!(
         binding["storage_policy"].as_object().unwrap().keys().map(String::as_str).collect::<Vec<_>>(),
-        vec!["asset_prefix", "cdn_base_url", "environment"]
+        vec!["cdn_base_url", "environment"]
     );
     let root = storage::directory(f.directory.path()).unwrap();
     for (pointer, field) in [("/binding", "service_id"), ("/binding/storage_policy", "provider_profile")] {

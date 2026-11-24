@@ -3,10 +3,13 @@ use crate::boundary::{
     upload_manifest, validate_upload, BoundaryManifest, StoragePolicy, UploadRequest,
     MAX_SAFE_INTEGER,
 };
-use crate::{encode_path, validate_digest, PathError};
+use crate::{
+    storage_policy::validate_basename,
+    validate_digest, PathError,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 pub const PART_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -69,13 +72,18 @@ fn valid_content_type(value: &str) -> bool {
 }
 
 pub(crate) fn validate_assets(assets: &[AssetUpload]) -> Result<(), PathError> {
-    let mut identities = BTreeMap::new();
+    let mut basenames = BTreeSet::new();
     for asset in assets {
         if asset.size > MAX_SAFE_INTEGER {
             return Err(PathError("asset size is not a safe integer"));
         }
         if asset.path.split('/').any(|part| part == "_emails") {
             return Err(PathError("private input cannot be CDN content"));
+        }
+        let basename = asset.path.rsplit('/').next().expect("path has a basename");
+        validate_basename(basename)?;
+        if !basenames.insert(basename) {
+            return Err(PathError("duplicate asset object key"));
         }
         if !valid_content_type(&asset.content_type) {
             return Err(PathError("invalid asset content type"));
@@ -91,20 +99,6 @@ pub(crate) fn validate_assets(assets: &[AssetUpload]) -> Result<(), PathError> {
         for digest in &asset.parts_sha256 {
             validate_digest(digest)?;
         }
-        // Prefix is common to every asset, so digest/basename identifies the
-        // provider key before policy is available to validate_upload.
-        let identity = (
-            &asset.sha256,
-            asset.path.rsplit('/').next().unwrap_or_default(),
-        );
-        if let Some(previous) = identities.insert(identity, asset) {
-            if previous.size != asset.size
-                || previous.content_type != asset.content_type
-                || previous.parts_sha256 != asset.parts_sha256
-            {
-                return Err(PathError("conflicting metadata for the same object key"));
-            }
-        }
     }
     Ok(())
 }
@@ -117,17 +111,14 @@ pub fn prepare_inventory(
     policy: &StoragePolicy,
 ) -> Result<Inventory, PathError> {
     validate_upload(site, request)?;
+    let namespace = policy.asset_namespace(site)?;
     let mut manifest = upload_manifest(site, id, request);
     let mut cdn_blobs = Vec::with_capacity(request.cdn_blobs.len());
-    let mut urls = BTreeSet::new();
+    manifest.assets.reserve(request.cdn_blobs.len());
     for asset in &request.cdn_blobs {
         let basename = asset.path.rsplit('/').next().expect("validated asset path");
-        let key = format!("{}{}-{basename}", policy.asset_prefix, asset.sha256);
-        if key.len() > 1024 {
-            return Err(PathError("asset object key exceeds 1024 bytes"));
-        }
-        let url = format!("{}/{}", policy.cdn_base_url, encode_path(&key));
-        urls.insert(url.clone());
+        let (key, url) = namespace.destination(basename)?;
+        manifest.assets.push(url.clone());
         cdn_blobs.push(CdnBlob {
             path: asset.path.clone(),
             size: asset.size,
@@ -138,7 +129,7 @@ pub fn prepare_inventory(
             url,
         });
     }
-    manifest.assets = urls.into_iter().collect();
+    manifest.assets.sort_unstable();
     Ok(Inventory {
         manifest,
         cdn_blobs,

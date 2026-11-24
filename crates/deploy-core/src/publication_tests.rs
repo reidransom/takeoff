@@ -412,12 +412,12 @@ fn historical_publication_is_observational_not_a_current_success_binding() {
 #[test]
 fn selected_inventory_and_asset_policy_reject_cross_role_and_namespace_forgery() {
     let policy = crate::boundary::StoragePolicy {
-        environment: "prod".into(), asset_prefix: "example/prod/assets-rev/".into(),
-        cdn_base_url: "https://cdn.example.invalid".into(),
+        environment: "prod".into(),
+        cdn_base_url: "https://cdn.example.invalid/example/prod/assets-rev/".into(),
+        bucket_key_prefix: None,
     };
     let mut current = manifest();
-    current.assets = vec![format!("{}/{}{}-caf%C3%A9.bin",
-        policy.cdn_base_url, policy.asset_prefix, "a".repeat(64))];
+    current.assets = vec![format!("{}caf%C3%A9%20%25.1234.bin", policy.cdn_base_url)];
     let mut selected = SelectedManifest {
         version: 1, website_id: 42, branch: "main".into(), generation: 1,
         manifest: Some(PublicationManifest::Current(current.clone())), original_evidence: None,
@@ -436,17 +436,42 @@ fn selected_inventory_and_asset_policy_reject_cross_role_and_namespace_forgery()
         assert!(parsed.validate("example", "main", 42).is_err());
     }
     for bad in [
-        format!("{}/example/preview/assets-rev/{}-file.bin", policy.cdn_base_url, "a".repeat(64)),
-        format!("{}/{}{}-file%2Fname.bin", policy.cdn_base_url, policy.asset_prefix, "a".repeat(64)),
-        format!("{}/{}{}-%66ile.bin", policy.cdn_base_url, policy.asset_prefix, "a".repeat(64)),
-        format!("{}/{}{}-caf%c3%a9.bin", policy.cdn_base_url, policy.asset_prefix, "a".repeat(64)),
-        format!("{}/{}{}-file.bin?token=secret", policy.cdn_base_url, policy.asset_prefix, "a".repeat(64)),
+        "https://cdn.example.invalid/example/preview/assets-rev/file.bin".into(),
+        "https://cdn.example.invalid/example/prod/assets-rev-other/file.bin".into(),
+        "https://cdn.other.invalid/example/prod/assets-rev/file.bin".into(),
+        format!("{}subdir/file.bin", policy.cdn_base_url),
+        format!("{}file%2Fname.bin", policy.cdn_base_url),
+        format!("{}file%5Cname.bin", policy.cdn_base_url),
+        format!("{}%66ile.bin", policy.cdn_base_url),
+        format!("{}caf%c3%a9.bin", policy.cdn_base_url),
+        format!("{}file.bin?", policy.cdn_base_url),
+        format!("{}file.bin#", policy.cdn_base_url),
+        format!("{}%FF.bin", policy.cdn_base_url),
+        format!("{}%00.bin", policy.cdn_base_url),
+        format!("{}%5Femails", policy.cdn_base_url),
+        format!("{}_emails", policy.cdn_base_url),
+        format!("{}.", policy.cdn_base_url),
+        format!("{}%2E%2E", policy.cdn_base_url),
+        format!("{}..", policy.cdn_base_url),
+        policy.cdn_base_url.clone(),
     ] {
         let mut changed = current.clone();
         changed.assets = vec![bad];
         selected.manifest = Some(PublicationManifest::Current(changed));
         assert!(selected.validate_asset_policy(&policy).is_err());
     }
+    let mut override_policy = policy.clone();
+    let mut changed = current.clone();
+    changed.assets = vec![format!("{}%C3%A9", policy.cdn_base_url)];
+    selected.manifest = Some(PublicationManifest::Current(changed));
+    let prefix = "example/prod/";
+    let stem = format!("{prefix}{}", "é".repeat((1024 - prefix.len() - 3) / 2));
+    override_policy.bucket_key_prefix = Some(format!("{stem}/"));
+    selected.validate_asset_policy(&override_policy).unwrap();
+    override_policy.bucket_key_prefix = Some(format!("{stem}x/"));
+    assert!(selected.validate_asset_policy(&override_policy).is_err());
+    override_policy.bucket_key_prefix = Some("example/preview/assets-rev/".into());
+    assert!(selected.validate_asset_policy(&override_policy).is_err());
     for path in ["_emails/public.html", "nested/_emails/public.html"] {
         let mut changed = current.clone();
         changed.files[0].path = path.into();

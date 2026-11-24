@@ -81,9 +81,8 @@ impl View {
                 .cdn_blobs
                 .iter()
                 .map(|b| b.url.clone())
-                .collect::<BTreeSet<_>>()
-                .into_iter()
                 .collect();
+            expected.assets.sort_unstable();
             if self.inventory.manifest != expected
                 || self.inventory.cdn_blobs.len() != request.cdn_blobs.len()
             {
@@ -129,6 +128,7 @@ impl View {
         Ok(())
     }
     fn validate_inventory(&self) -> Result<(), PushError> {
+        let mut keys = BTreeSet::new();
         if !crate::responses::timestamp(&self.expires_at)
             || !matches!(
                 self.state.as_str(),
@@ -142,6 +142,7 @@ impl View {
             || self.received.iter().chain(&self.missing_files).any(|f| f.size > MAX_SAFE_INTEGER || deploy_core::validate_digest(&f.sha256).is_err() || deploy_core::validate_relative_path(&f.path).is_err())
             || self.inventory.manifest.branch != self.branch
             || self.provider.len() != self.inventory.cdn_blobs.len()
+            || self.inventory.cdn_blobs.iter().any(|b| !keys.insert(&b.key))
             || self.provider.iter().any(|p| !valid_provider(p))
         {
             return Err(PushError::new("takeoffd", "invalid upload inventory"));
@@ -254,13 +255,9 @@ fn push_upload(
         });
     }
     transfer::parallel(client, endpoint, directory, &jobs, options.concurrency)?;
-    let mut keys = BTreeSet::new();
     let mut uploaded = 0;
     let mut reused = 0;
     for (i, blob) in plan.inventory.cdn_blobs.iter().enumerate() {
-        if !keys.insert(&blob.key) {
-            continue;
-        }
         if plan.provider[i]["state"] == "verified" {
             reused += 1;
             continue;

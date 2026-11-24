@@ -622,16 +622,14 @@ google_fonts = false
 site = "pfly"
 branch = "main"
 directory = "./_site"
-cdn_base_url = "https://cdn.r2ware.dev"
-asset_prefix = "pfly/prod/assets-rev/"
+cdn_base_url = "https://cdn.r2ware.dev/pfly/prod/assets-rev/"
 
 [takeoff.dev]
 site = "pfly"
 branch = "main"
 directory = "./_site-dev"
 api_key_env = "PFLY_DEV_TOKEN"
-cdn_base_url = "https://cdn.r2ware.dev"
-asset_prefix = "pfly/dev/assets-rev/"
+cdn_base_url = "https://cdn.r2ware.dev/pfly/dev/assets-rev/"
 ```
 
 The selected target's `directory` is the already-prepared site root. Shared
@@ -650,33 +648,32 @@ remain empty. In particular, omitted `rev_include` selects all assets and
 `rev_include = []` selects none. Do not put the standalone cdnware `cdn` field
 in this table: integrated preparation uses the selected target's URL hints.
 
-Integrated cdnware preparation requires `cdn_base_url` and `asset_prefix`
-from the selected target, with no inheritance or fallback to prod. It resolves
-the project before the output directory and requires no API token, credentials
-file, Dash lookup, or provider access. Missing hints are preparation errors,
-not new Takeoff publication requirements: standalone Takeoff still works
-without `[cdnware]` or either hint. Malformed shared field types fail project
-parsing. `cdn_base_url` and `asset_prefix` are strings describing the emitted
-URLs, not deployment credentials or provider destination overrides.
+Integrated cdnware preparation requires the selected target's `cdn_base_url`,
+with no inheritance or fallback to prod. This is the complete public HTTPS
+prefix, including a nonempty path and trailing `/`. Path bytes are encoded
+as uppercase UTF-8 percent escapes; only ASCII letters/digits, `-._~`, and
+path separators stay literal. Preparation requires no token, credentials
+file, Dash lookup, or provider access. Takeoff type-checks the shared hints
+but does not require them to publish. The optional `bucket_key_prefix` is
+storage-only and does not affect cdnware's output.
 
-Takeoff never forwards those hints as policy. Dash's authenticated storage
-policy still supplies all actual CDN keys and destinations. Operators maintain
-agreement between that policy and local URL hints; there is no local/server
-alignment check. Incorrect hints can therefore publish successfully but leave
-broken asset references. Build and prepare the selected output separately
-before uploading; Takeoff never invokes cdnware, builds, rewrites, or inspects
-HTML/asset alignment.
+Takeoff never forwards the project hints as policy. Dash authorizes the
+canonical public URL prefix and the writable bucket namespace. By default
+the key prefix is the URL's decoded path without its leading `/`. Dash can
+authorize a different decoded `bucket_key_prefix` in the same site's
+storage environment; this changes keys but not public URLs.
 
-The integrated naming contract is
-`<cdn_base_url>/<asset_prefix><full-sha256>-<local-revisioned-basename>`.
-cdnware resolves nested asset references before hashing final emitted bytes
-and retains the local short-MD5 basename; Takeoff's existing
-`deploy-core::transfer::prepare_inventory` prefixes that basename once with the
-same full SHA-256. The complete key uses uppercase UTF-8 percent escapes, with
-only ASCII letters/digits, `-._~`, and `/` left literal. URL fragments remain
-reference suffixes, not object keys. Excluded assets stay same-origin, and
-private `_emails` inputs never enter the CDN map. Standalone cdnware naming is
-unchanged. There is no publisher-side rewriting or alignment verification.
+Each CDN object uses the prepared basename unchanged in its key and
+percent-encoded after `cdn_base_url` in its public URL. cdnware resolves
+nested references before hashing final emitted bytes into the short-MD5
+revision name. Takeoff rejects two sources with the same CDN basename and
+keys over 1024 decoded bytes. URL fragments remain reference suffixes, not
+object keys. Excluded assets stay same-origin, and private `_emails` inputs
+never enter the CDN map. Standalone cdnware naming is unchanged.
+
+Build and prepare the selected output before uploading. Operators maintain
+agreement between Dash policy, CDN routing, and the local URL hint. Takeoff
+does not invoke cdnware, rewrite files, or check their outgoing links.
 
 ```sh
 takeoff push ./dist --url "$TAKEOFF_ORIGIN" --branch preview --dry-run
@@ -1103,7 +1100,7 @@ manifest IDs; daemon recovery needs only the original upload locator.
   rejects changed upload bytes.
 - Identical site-file content uploads once, even at several source paths.
   Each path stays in the inventory.
-- Takeoff reuses a CDN object at its exact authorized content-addressed key
+- Takeoff reuses a CDN object at its exact authorized flat key
   using HEAD existence alone, without downloading it or comparing metadata.
   Incorrect existing bytes or MIME are intentionally not detected. The same
   bytes under different filenames may need separate uploads.

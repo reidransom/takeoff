@@ -80,28 +80,17 @@ pub(crate) fn checkpoint(
     operation: Operation,
 ) -> Result<()> {
     let mut next = record.clone();
-    let key = next.inventory.cdn_blobs[index].key.clone();
-    for (i, blob) in next.inventory.cdn_blobs.iter().enumerate() {
-        if blob.key == key {
-            next.provider[i] = operation.clone();
-        }
-    }
+    next.provider[index] = operation;
     upload_sessions::save(&session.root, &next).map_err(Error::storage)?;
     *record = next;
     Ok(())
 }
 fn index(record: &Record, asset: &str) -> Result<usize> {
-    let i = asset
+    asset
         .parse::<usize>()
         .ok()
         .filter(|i| *i < record.inventory.cdn_blobs.len())
-        .ok_or_else(Error::invalid)?;
-    Ok(record
-        .inventory
-        .cdn_blobs
-        .iter()
-        .position(|b| b.key == record.inventory.cdn_blobs[i].key)
-        .expect("inventory member"))
+        .ok_or_else(Error::invalid)
 }
 async fn bound(
     state: &Boundary,

@@ -214,8 +214,7 @@ async fn lost_publication_response_restart_and_recovery_keep_the_original_identi
     f.policy.denied.store(false, Ordering::SeqCst);
     let session = f.boundary.sessions.get("example", id).await.unwrap();
     let mut policy = serde_json::to_value(&session.binding.storage_policy).unwrap();
-    policy["environment"] = json!("changed");
-    policy["asset_prefix"] = json!("example/changed/assets-rev/");
+    policy["bucket_key_prefix"] = json!("example/test/changed/");
     *f.policy.fault.lock().unwrap() = Some((StatusCode::OK, json!({
         "version":1,"user_id":1,"website_id":3,"website":"example","branch":"main",
         "action":"recover","deploy_id":id,"expected_generation":0,

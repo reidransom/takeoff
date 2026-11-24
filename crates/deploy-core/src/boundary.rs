@@ -42,8 +42,9 @@ pub struct UploadRequest {
 #[serde(deny_unknown_fields)]
 pub struct StoragePolicy {
     pub environment: String,
-    pub asset_prefix: String,
     pub cdn_base_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bucket_key_prefix: Option<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

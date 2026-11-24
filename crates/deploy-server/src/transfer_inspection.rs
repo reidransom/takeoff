@@ -112,9 +112,8 @@ pub async fn inspect(
             missing_bytes += file.size;
         }
     }
-    let mut seen = BTreeSet::new();
     for blob in &inventory.cdn_blobs {
-        if seen.insert(&blob.key) && !state.provider.exists(blob).await? {
+        if !state.provider.exists(blob).await? {
             missing_bytes += blob.size;
         }
     }

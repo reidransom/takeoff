@@ -9,8 +9,8 @@ const ID: &str = "7ce8d243-dbad-4e16-85ba-4c0ff94527f9";
 fn policy() -> StoragePolicy {
     StoragePolicy {
         environment: "prod".into(),
-        asset_prefix: "example/prod/assets-rev/".into(),
-        cdn_base_url: "https://cdn.example.invalid".into(),
+        cdn_base_url: "https://cdn.example.invalid/example/prod/custom%20caf%C3%A9/".into(),
+        bucket_key_prefix: None,
     }
 }
 fn asset(path: &str, size: u64) -> AssetUpload {
@@ -58,28 +58,25 @@ fn derives_exact_policy_keys_escaped_urls_and_canonical_hash() {
     let blob = &inventory.cdn_blobs[0];
     assert_eq!(
         blob.key,
-        format!("example/prod/assets-rev/{}-café 100%.bin", "a".repeat(64))
+        "example/prod/custom café/café 100%.bin"
     );
     assert_eq!(
         blob.url,
-        format!(
-            "https://cdn.example.invalid/example/prod/assets-rev/{}-caf%C3%A9%20100%25.bin",
-            "a".repeat(64)
-        )
+        "https://cdn.example.invalid/example/prod/custom%20caf%C3%A9/caf%C3%A9%20100%25.bin"
     );
     assert_eq!(inventory.manifest.assets, vec![blob.url.clone()]);
     assert_eq!(
         inventory_digest(&inventory),
-        "cbad449121413acb9d466ade5ecc411ed98faada60b0efdfc93a90e14b4a94b6"
+        "d38b3bceb9479ed143bdf8c3ce8d93bca5f39a6241ab3a0d3d18876e6efabcad"
     );
     let encoded = serde_json::to_vec(&inventory).unwrap();
     assert_eq!(strict_json::<Inventory>(&encoded).unwrap(), inventory);
 }
 
 #[test]
-fn preserves_alias_paths_and_deduplicates_only_exact_provider_urls() {
+fn sorts_flat_destinations_without_losing_source_paths() {
     let mut input = request(vec![
-        asset("z/same.bin", 3),
+        asset("z/unique.bin", 3),
         asset("a/same.bin", 3),
         asset("renamed.bin", 3),
     ]);
@@ -95,11 +92,10 @@ fn preserves_alias_paths_and_deduplicates_only_exact_provider_urls() {
             .iter()
             .map(|a| a.path.as_str())
             .collect::<Vec<_>>(),
-        vec!["a/same.bin", "renamed.bin", "z/same.bin"]
+        vec!["a/same.bin", "renamed.bin", "z/unique.bin"]
     );
-    assert_eq!(first.cdn_blobs[0].key, first.cdn_blobs[2].key);
-    assert_ne!(first.cdn_blobs[0].key, first.cdn_blobs[1].key);
-    assert_eq!(first.manifest.assets.len(), 2);
+    assert_eq!(first.cdn_blobs[2].key, "example/prod/custom café/unique.bin");
+    assert_eq!(first.manifest.assets.len(), 3);
     assert!(first
         .manifest
         .assets
@@ -111,6 +107,75 @@ fn preserves_alias_paths_and_deduplicates_only_exact_provider_urls() {
     let reordered = prepare(&mut input).unwrap();
     assert_eq!(first, reordered);
     assert_eq!(inventory_digest(&first), inventory_digest(&reordered));
+}
+
+#[test]
+fn scoped_override_only_changes_storage_and_preserves_reserved_bytes() {
+    let mut input = request(vec![asset("assets/C: café+%#?.bin", 3), asset("assets/%2E%2E", 3)]);
+    let default = prepare(&mut input).unwrap();
+    let mut destination = policy();
+    destination.bucket_key_prefix = Some("example/prod/bucket café/".into());
+    let overridden = prepare_inventory("example", ID, &mut input, &destination).unwrap();
+    assert_eq!(overridden.manifest, default.manifest);
+    assert_eq!(overridden.cdn_blobs[0].key, "example/prod/bucket café/%2E%2E");
+    assert_eq!(overridden.cdn_blobs[0].url, format!("{}%252E%252E", destination.cdn_base_url));
+    assert_eq!(overridden.cdn_blobs[1].key, "example/prod/bucket café/C: café+%#?.bin");
+    assert_eq!(overridden.cdn_blobs[1].url, format!("{}C%3A%20caf%C3%A9%2B%25%23%3F.bin", destination.cdn_base_url));
+    for prefix in [
+        "example/dev/assets/", "other/prod/assets/", "example-other/prod/assets/",
+        "example/production/assets/", "", "/example/prod/", "example/prod",
+        "example/prod/../", "example/prod/./", "example/prod//", "example/prod/back\\slash/",
+    ] {
+        destination.bucket_key_prefix = Some(prefix.into());
+        assert!(prepare_inventory("example", ID, &mut input, &destination).is_err(), "{prefix:?}");
+    }
+}
+
+#[test]
+fn validates_canonical_full_url_before_mapping() {
+    let mut destination = policy();
+    let mut input = request(vec![asset("assets/file.bin", 3)]);
+    for url in [
+        "https://cdn.example.com/example/prod/caf%C3%A9%20%2B/~/",
+        "https://cdn.example.com/example/prod/a%20b%2Bc%40%23%3F%25/",
+        "http://127.0.0.1:9/example/prod/assets/",
+        "http://[::1]:9/example/prod/assets/",
+    ] {
+        destination.cdn_base_url = url.into();
+        assert!(prepare_inventory("example", ID, &mut input, &destination).is_ok(), "{url}");
+    }
+    for url in [
+        "http://cdn.example.com/example/prod/",
+        "https:///example/prod/",
+        "https://cdn.example.com",
+        "https://cdn.example.com/",
+        "https://cdn.example.com/example/prod",
+        "https://user:secret@cdn.example.com/example/prod/",
+        "https://@cdn.example.com/example/prod/",
+        "https://cdn.example.com/example/prod/?secret",
+        "https://cdn.example.com/example/prod/?",
+        "https://cdn.example.com/example/prod/#secret",
+        "https://cdn.example.com/example/prod/#",
+        "https://cdn.example.com/example/prod/./assets/",
+        "https://cdn.example.com/example/prod/../prod/",
+        "https://cdn.example.com/example/prod/%2e./assets/",
+        "https://cdn.example.com/example/prod/pub%2Fassets/",
+        "https://cdn.example.com/example/prod%2F",
+        "https://cdn.example.com/example/prod/pub%5Cassets/",
+        r"https://cdn.example.com/example/prod/pub\assets/",
+        "https://cdn.example.com/example/prod/pub//assets/",
+        "https://cdn.example.com//example/prod/",
+        "https://cdn.example.com/example/prod/%6/",
+        "https://cdn.example.com/example/prod/%FF/",
+        "https://cdn.example.com/example/prod/%00/",
+        "https://cdn.example.com/example/prod/café%20%2b/%7e/",
+        "https://cdn.example.com/example/prod/plain%20under%5Fscore/",
+        "https://cdn.example.com/example/dev/assets/",
+        "https://cdn.example.com/other/prod/assets/",
+    ] {
+        destination.cdn_base_url = url.into();
+        assert!(prepare_inventory("example", ID, &mut input, &destination).is_err(), "{url}");
+    }
 }
 
 #[test]
@@ -216,17 +281,11 @@ fn rejects_unsafe_paths_and_cross_role_directory_collisions() {
 }
 
 #[test]
-fn rejects_conflicting_digest_sizes_and_provider_key_metadata() {
+fn rejects_duplicate_keys_even_for_identical_content_and_preserves_digest_checks() {
     let first = asset("a/same.bin", 3);
     let mut alias = asset("b/same.bin", 3);
-    alias.size = 4;
-    assert!(prepare(&mut request(vec![first.clone(), alias.clone()])).is_err());
-    alias.size = 3;
-    alias.content_type = "text/plain".into();
-    assert!(validate_upload("example", &mut request(vec![first.clone(), alias])).is_err());
-    let first = asset("a/same.bin", PART_BYTES + 1);
-    let mut alias = asset("b/same.bin", PART_BYTES + 1);
-    alias.parts_sha256[1] = "e".repeat(64);
+    assert!(validate_upload("example", &mut request(vec![first.clone(), alias.clone()])).is_err());
+    alias.sha256 = "b".repeat(64);
     assert!(prepare(&mut request(vec![first, alias])).is_err());
     let mut input = request(vec![asset("asset.bin", 3)]);
     input
@@ -295,11 +354,13 @@ fn enforces_digest_mime_and_safe_size_rules() {
 #[test]
 fn rejects_overlong_utf8_keys_without_truncation() {
     let mut destination = policy();
-    destination.asset_prefix = "x".repeat(1024 - 64 - 1 - 2);
+    let stem = format!("example/prod/{}", "é".repeat((1024 - "example/prod/".len() - 3) / 2));
     let mut input = request(vec![asset("é", 3)]);
+    destination.cdn_base_url = format!("https://cdn.example.invalid/{}", crate::encode_path(&format!("{stem}/")));
     let inventory = prepare_inventory("example", ID, &mut input, &destination).unwrap();
     assert_eq!(inventory.cdn_blobs[0].key.len(), 1024);
-    destination.asset_prefix.push('x');
+    assert!(inventory.cdn_blobs[0].url.len() > 1024);
+    destination.bucket_key_prefix = Some(format!("{stem}x/"));
     assert!(prepare_inventory("example", ID, &mut input, &destination).is_err());
 }
 

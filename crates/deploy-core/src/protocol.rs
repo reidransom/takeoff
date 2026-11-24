@@ -44,11 +44,20 @@ pub fn validate_digest(digest: &str) -> Result<(), PathError> {
     Ok(())
 }
 
+pub(crate) fn unreserved(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~')
+}
+
 pub fn encode_path(path: &str) -> String {
     let mut out = String::new();
+    append_encoded_path(&mut out, path);
+    out
+}
+
+pub(crate) fn append_encoded_path(out: &mut String, path: &str) {
     const HEX: &[u8] = b"0123456789ABCDEF";
     for b in path.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/') {
+        if unreserved(b) || b == b'/' {
             out.push(b as char);
         } else {
             out.push('%');
@@ -56,7 +65,6 @@ pub fn encode_path(path: &str) -> String {
             out.push(HEX[(b & 15) as usize] as char);
         }
     }
-    out
 }
 
 pub fn hash_reader(mut reader: impl Read) -> io::Result<(u64, String)> {

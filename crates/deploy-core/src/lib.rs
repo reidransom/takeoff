@@ -7,6 +7,7 @@ pub use protocol::*;
 pub mod publication;
 #[cfg(test)]
 mod publication_tests;
+mod storage_policy;
 pub mod transfer;
 #[cfg(test)]
 mod transfer_tests;

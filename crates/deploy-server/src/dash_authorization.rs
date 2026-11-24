@@ -19,13 +19,6 @@ pub struct Dash {
     pub(crate) origin: Url,
     pub(crate) service_authorization: HeaderValue,
 }
-fn name(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 64
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
-}
 fn safe_url(value: &str) -> std::result::Result<Url, &'static str> {
     let url = Url::parse(value).map_err(|_| "invalid URL")?;
     let loopback = url.host_str().is_some_and(|h| {
@@ -46,13 +39,7 @@ fn safe_url(value: &str) -> std::result::Result<Url, &'static str> {
     Ok(url)
 }
 pub(crate) fn validate_policy(website: &str, policy: &StoragePolicy) -> Result<()> {
-    if !name(&policy.environment)
-        || policy.asset_prefix != format!("{website}/{}/assets-rev/", policy.environment)
-        || safe_url(&policy.cdn_base_url).is_err()
-    {
-        return Err(Error::unavailable());
-    }
-    Ok(())
+    policy.validate_for_site(website).map_err(|_| Error::unavailable())
 }
 impl Dash {
     pub fn from_configuration(
@@ -445,7 +432,8 @@ mod tests {
             "branch":"main","action":"upload","deploy_id":request.deploy_id,
             "expected_generation":3,"token_expires_at":null,
             "storage_policy":{"environment":"prod",
-                "asset_prefix":"example/prod/assets-rev/","cdn_base_url":"https://cdn.example.invalid"}
+                "cdn_base_url":"https://cdn.example.invalid/published/example/prod/assets-rev/",
+                "bucket_key_prefix":"example/prod/assets-rev/"}
         });
         let dash = configured_dash();
         let decision: Authorization = strict_json(&serde_json::to_vec(&value).unwrap()).unwrap();
@@ -466,8 +454,16 @@ mod tests {
             ("/branch", serde_json::json!("preview")),
             ("/user_id", serde_json::json!(0)),
             (
-                "/storage_policy/asset_prefix",
+                "/storage_policy/bucket_key_prefix",
                 serde_json::json!("other/prod/assets-rev/"),
+            ),
+            (
+                "/storage_policy/bucket_key_prefix",
+                serde_json::json!("example/dev/assets-rev/"),
+            ),
+            (
+                "/storage_policy/bucket_key_prefix",
+                serde_json::Value::Null,
             ),
             (
                 "/storage_policy/cdn_base_url",
@@ -489,6 +485,9 @@ mod tests {
         }
         let mut obsolete = value.clone();
         obsolete["storage_policy"]["handoff_namespace"] = serde_json::json!("old");
+        assert!(strict_json::<Authorization>(&serde_json::to_vec(&obsolete).unwrap()).is_err());
+        obsolete["storage_policy"].as_object_mut().unwrap().remove("handoff_namespace");
+        obsolete["storage_policy"]["asset_prefix"] = serde_json::json!("example/prod/assets-rev/");
         assert!(strict_json::<Authorization>(&serde_json::to_vec(&obsolete).unwrap()).is_err());
         let mut obsolete = value;
         obsolete["upload_id"] = serde_json::json!(request.deploy_id);

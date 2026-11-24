@@ -2,6 +2,7 @@
 //! CDNWARE_BIN=/absolute/path/to/cdnware cargo test -p deploy-core --test cdnware_contract -- --ignored
 use deploy_core::{
     boundary::{StoragePolicy, UploadRequest},
+    encode_path,
     transfer::{prepare_inventory, AssetUpload, Inventory},
 };
 use sha2::{Digest, Sha256};
@@ -27,7 +28,7 @@ fn prepare(binary: &std::ffi::OsStr, root: &Path, target: &str) -> BTreeMap<Stri
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
-fn inventory(root: &Path, environment: &str) -> Inventory {
+fn inventory(root: &Path, environment: &str, bucket_key_prefix: Option<&str>) -> Inventory {
     let mut request = UploadRequest {
         version: 1,
         branch: "main".into(),
@@ -56,15 +57,16 @@ fn inventory(root: &Path, environment: &str) -> Inventory {
         &mut request,
         &StoragePolicy {
             environment: environment.into(),
-            asset_prefix: format!("example/{environment}/custom café/"),
-            cdn_base_url: "https://cdn.example.invalid".into(),
+            cdn_base_url: format!("https://cdn.example.invalid/example/{environment}/custom%20caf%C3%A9/"),
+            bucket_key_prefix: bucket_key_prefix.map(str::to_owned),
         },
     )
     .unwrap()
 }
 
 fn assert_contract(root: &Path, environment: &str, manifest: &BTreeMap<String, String>) {
-    let inventory = inventory(root, environment);
+    let override_prefix = (environment == "dev").then_some("example/dev/storage only/");
+    let inventory = inventory(root, environment, override_prefix);
     assert_eq!(manifest.len(), 6);
     assert!(!manifest.keys().any(|key| key.contains("_emails") || key.ends_with(".map")));
     let mut actual: Vec<_> = manifest.values().cloned().collect();
@@ -78,6 +80,10 @@ fn assert_contract(root: &Path, environment: &str, manifest: &BTreeMap<String, S
     assert!(html.contains("/static/input/keep.map"));
     assert!(html.contains("https://unapproved.invalid/remote.js"));
     for blob in inventory.cdn_blobs {
+        let basename = blob.path.rsplit('/').next().unwrap();
+        let default_prefix = format!("example/{environment}/custom café/");
+        assert_eq!(blob.key, format!("{}{basename}", override_prefix.unwrap_or(&default_prefix)));
+        assert_eq!(blob.url, format!("https://cdn.example.invalid/{}{}", encode_path(&default_prefix), encode_path(basename)));
         let bytes = fs::read(root.join(&blob.path)).unwrap();
         assert_eq!(blob.sha256, format!("{:x}", Sha256::digest(&bytes)));
         if blob.path.ends_with(".css") {
@@ -112,12 +118,11 @@ dest = "static/revised"
 rev_exclude = ["**/*.map"]
 [takeoff.default]
 directory = "prod output"
-cdn_base_url = "https://cdn.example.invalid"
-asset_prefix = "example/prod/custom café/"
+cdn_base_url = "https://cdn.example.invalid/example/prod/custom café/"
 [takeoff.dev]
 directory = "dev output"
-cdn_base_url = "https://cdn.example.invalid"
-asset_prefix = "example/dev/custom café/"
+cdn_base_url = "https://cdn.example.invalid/example/dev/custom café/"
+bucket_key_prefix = "example/dev/storage only/"
 "#);
     for directory in ["dev output", "prod output"] {
         let site = root.join(directory);

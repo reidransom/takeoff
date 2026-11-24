@@ -99,12 +99,18 @@ impl SelectedManifest {
     pub fn validate_asset_policy(&self, policy: &StoragePolicy) -> Result<(), PathError> {
         match self.manifest.as_ref() {
             None => Ok(()),
-            Some(PublicationManifest::Current(manifest)) =>
-                validate_asset_urls(manifest.assets.iter().map(String::as_str), policy),
+            Some(PublicationManifest::Current(manifest)) => {
+                let namespace = policy.asset_namespace(&manifest.site)?;
+                manifest.assets.iter().try_for_each(|url| namespace.validate_url(url))
+            }
             Some(PublicationManifest::Historical(value)) => {
+                let site = value["site"].as_str().ok_or(PathError("historical site missing"))?;
+                let namespace = policy.asset_namespace(site)?;
                 let assets = value["assets"].as_array()
                     .ok_or(PathError("historical assets missing"))?;
-                validate_asset_urls(assets.iter().map(|url| url.as_str().unwrap_or("")), policy)
+                assets.iter().try_for_each(|url| {
+                    namespace.validate_url(url.as_str().ok_or(PathError("invalid historical asset"))?)
+                })
             }
         }
     }
@@ -143,57 +149,5 @@ pub(crate) fn validate_manifest_inventory(manifest: &BoundaryManifest) -> Result
     if manifest.assets.iter().any(|url| url.is_empty())
         || manifest.assets.windows(2).any(|pair| pair[0] >= pair[1])
     { return Err(PathError("invalid manifest asset inventory")); }
-    Ok(())
-}
-
-fn validate_asset_urls<'a>(
-    urls: impl Iterator<Item = &'a str>, policy: &StoragePolicy,
-) -> Result<(), PathError> {
-    let mut decoded = Vec::new();
-    for url in urls {
-        let key = url.strip_prefix(&policy.cdn_base_url).and_then(|rest| rest.strip_prefix('/'))
-            .and_then(|rest| rest.strip_prefix(&policy.asset_prefix))
-            .ok_or(PathError("asset URL outside authorized policy"))?;
-        if key.len() < 66 || key.as_bytes()[64] != b'-'
-            || key.get(..64).is_none_or(|digest| validate_digest(digest).is_err())
-        { return Err(PathError("invalid asset URL identity")); }
-        let name = &key.as_bytes()[65..];
-        let unreserved = |byte: &u8| byte.is_ascii_alphanumeric() || matches!(*byte, b'-' | b'_' | b'.' | b'~');
-        if name.iter().all(unreserved) {
-            if matches!(name, b"." | b".." | b"_emails")
-                || policy.asset_prefix.len() + key.len() > 1024
-            { return Err(PathError("invalid asset URL basename")); }
-            continue;
-        }
-        decoded.clear();
-        let mut index = 0;
-        while index < name.len() {
-            let byte = name[index];
-            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-                decoded.push(byte);
-                index += 1;
-            } else if byte == b'%' && index + 2 < name.len() {
-                let hex = |b: u8| match b {
-                    b'0'..=b'9' => Some(b - b'0'),
-                    b'A'..=b'F' => Some(b - b'A' + 10),
-                    _ => None,
-                };
-                let value = hex(name[index + 1]).zip(hex(name[index + 2]))
-                    .map(|(high, low)| high * 16 + low)
-                    .ok_or(PathError("noncanonical asset URL escape"))?;
-                if value.is_ascii_alphanumeric() || matches!(value, 0 | b'/' | b'\\' | b'-' | b'_' | b'.' | b'~') {
-                    return Err(PathError("noncanonical asset URL name"));
-                }
-                decoded.push(value);
-                index += 3;
-            } else {
-                return Err(PathError("noncanonical asset URL"));
-            }
-        }
-        if std::str::from_utf8(&decoded).is_err()
-            || policy.asset_prefix.len() + 65 + decoded.len() > 1024
-            || matches!(decoded.as_slice(), b"." | b".." | b"_emails")
-        { return Err(PathError("invalid asset URL basename")); }
-    }
     Ok(())
 }
