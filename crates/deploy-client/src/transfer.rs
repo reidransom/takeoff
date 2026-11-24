@@ -21,7 +21,7 @@ pub(crate) struct Slice<'a> {
     pub offset: u64,
     pub length: u64,
     pub size: u64,
-    pub digest: &'a str,
+    pub digest: Option<&'a str>,
 }
 struct Reader {
     file: Take<File>,
@@ -47,13 +47,8 @@ fn once(
     slice: &Slice<'_>,
 ) -> Result<(), PushError> {
     let path = directory.join(slice.path);
-    let mut file = source::open(&path).map_err(|e| PushError::new(slice.path, e))?;
-    if file
-        .metadata()
-        .map_err(|e| PushError::new(slice.path, e))?
-        .len()
-        != slice.size
-    {
+    let (mut file, size) = source::open(&path).map_err(|e| PushError::new(slice.path, e))?;
+    if size != slice.size {
         return Err(PushError::new(
             slice.path,
             "source size changed after scanning",
@@ -62,28 +57,30 @@ fn once(
     file.seek(SeekFrom::Start(slice.offset))
         .map_err(|e| PushError::new(slice.path, e))?;
     let mut reader = file.take(slice.length);
-    let mut hash = Sha256::new();
-    let mut buffer = [0u8; 64 * 1024];
-    loop {
-        let n = reader
-            .read(&mut buffer)
-            .map_err(|e| PushError::new(slice.path, e))?;
-        if n == 0 {
-            break;
+    if let Some(digest) = slice.digest {
+        let mut hash = Sha256::new();
+        let mut buffer = [0u8; 64 * 1024];
+        loop {
+            let n = reader
+                .read(&mut buffer)
+                .map_err(|e| PushError::new(slice.path, e))?;
+            if n == 0 {
+                break;
+            }
+            hash.update(&buffer[..n]);
         }
-        hash.update(&buffer[..n]);
+        if reader.limit() != 0 || format!("{:x}", hash.finalize()) != digest {
+            return Err(PushError::new(
+                slice.path,
+                "source bytes changed after scanning",
+            ));
+        }
+        reader
+            .get_mut()
+            .seek(SeekFrom::Start(slice.offset))
+            .map_err(|e| PushError::new(slice.path, e))?;
+        reader.set_limit(slice.length);
     }
-    if format!("{:x}", hash.finalize()) != slice.digest {
-        return Err(PushError::new(
-            slice.path,
-            "source bytes changed after scanning",
-        ));
-    }
-    reader
-        .get_mut()
-        .seek(SeekFrom::Start(slice.offset))
-        .map_err(|e| PushError::new(slice.path, e))?;
-    reader.set_limit(slice.length);
     let count = Arc::new(AtomicU64::new(0));
     let response = client
         .put(endpoint.route(&slice.route))

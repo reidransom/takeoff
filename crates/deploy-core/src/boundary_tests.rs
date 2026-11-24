@@ -14,6 +14,7 @@ fn validates_mixed_inputs_without_losing_private_role() {
     let mut request = UploadRequest {
         version: 1,
         branch: "main".into(),
+        checksum: false,
         files: vec![
             file(FileRole::Private, "_emails/receipt.html"),
             file(FileRole::Public, "index.html"),
@@ -35,6 +36,7 @@ fn matches_agreed_canonical_empty_manifest_digest() {
         &UploadRequest {
             version: 1,
             branch: "main".into(),
+            checksum: false,
             files: vec![],
             cdn_blobs: vec![],
         },
@@ -68,6 +70,7 @@ fn rejects_ambiguous_json_and_inventory() {
             &mut UploadRequest {
                 version: 1,
                 branch: "main".into(),
+                checksum: false,
                 files,
                 cdn_blobs: vec![],
             }
@@ -88,6 +91,7 @@ fn reserves_build_layout_names_only_at_private_tree_root() {
         let mut request = UploadRequest {
             version: 1,
             branch: "main".into(),
+            checksum: false,
             files: vec![file(FileRole::Private, path)],
             cdn_blobs: vec![],
         };
@@ -103,6 +107,7 @@ fn reserves_build_layout_names_only_at_private_tree_root() {
         let mut request = UploadRequest {
             version: 1,
             branch: "main".into(),
+            checksum: false,
             files: vec![file(role, path)],
             cdn_blobs: vec![],
         };
@@ -113,7 +118,7 @@ fn reserves_build_layout_names_only_at_private_tree_root() {
 #[test]
 fn branch_identity_and_revision_are_digest_inputs_not_aliases() {
     let mut request = UploadRequest {
-        version: 1, branch: "main".into(), files: vec![], cdn_blobs: vec![],
+        version: 1, branch: "main".into(), checksum: false, files: vec![], cdn_blobs: vec![],
     };
     let main = upload_manifest("example", "7ce8d243-dbad-4e16-85ba-4c0ff94527f9", &request);
     request.branch = "preview".into();

@@ -124,15 +124,15 @@ pub fn router(state: Arc<Boundary>, max_manifest_bytes: usize) -> Router {
             post(crate::daemon_publication::recover),
         )
         .route(
-            "/v1/websites/{website}/uploads/{id}/assets/{asset}/single",
+            "/v1/websites/{website}/uploads/{id}/assets/{entry_id}/single",
             axum::routing::put(crate::provider_transfers::single),
         )
         .route(
-            "/v1/websites/{website}/uploads/{id}/assets/{asset}/parts/{number}",
+            "/v1/websites/{website}/uploads/{id}/assets/{entry_id}/parts/{number}",
             axum::routing::put(crate::provider_transfers::part),
         )
         .route(
-            "/v1/websites/{website}/uploads/{id}/assets/{asset}/complete",
+            "/v1/websites/{website}/uploads/{id}/assets/{entry_id}/complete",
             post(crate::provider_transfers::complete),
         )
         .route_layer(middleware::from_fn_with_state(state.clone(), request_gate))
@@ -277,8 +277,15 @@ async fn write(
         .find(|f| f.path == path && f.role == role)
         .ok_or_else(Error::invalid)?;
     let payload = session.build()?;
-    let temporary =
-        streaming::receive_for_session(&session, &record, body, entry, &payload).await?;
+    let temporary = streaming::receive_for_session(
+        &session,
+        &record,
+        body,
+        entry.size,
+        Some(&entry.sha256),
+        &payload,
+    )
+    .await?;
     session.open(&record)?;
     session.build()?;
     temporary

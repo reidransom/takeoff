@@ -17,7 +17,7 @@ fn asset(path: &str, size: u64) -> AssetUpload {
     AssetUpload {
         path: path.into(),
         size,
-        sha256: "a".repeat(64),
+        sha256: Some("a".repeat(64)),
         content_type: "application/octet-stream".into(),
         parts_sha256: if size > PART_BYTES && size <= PART_BYTES * 10_000 {
             vec!["d".repeat(64); size.div_ceil(PART_BYTES) as usize]
@@ -30,6 +30,7 @@ fn request(assets: Vec<AssetUpload>) -> UploadRequest {
     UploadRequest {
         version: 1,
         branch: "main".into(),
+        checksum: true,
         files: vec![],
         cdn_blobs: assets,
     }
@@ -67,7 +68,7 @@ fn derives_exact_policy_keys_escaped_urls_and_canonical_hash() {
     assert_eq!(inventory.manifest.assets, vec![blob.url.clone()]);
     assert_eq!(
         inventory_digest(&inventory),
-        "d38b3bceb9479ed143bdf8c3ce8d93bca5f39a6241ab3a0d3d18876e6efabcad"
+        "112b5e0fa6091a9c42853d0d55884fa02191945f82e10a77bbdd67332814e24c"
     );
     let encoded = serde_json::to_vec(&inventory).unwrap();
     assert_eq!(strict_json::<Inventory>(&encoded).unwrap(), inventory);
@@ -184,6 +185,7 @@ fn binds_every_transfer_field_to_inventory_digest() {
     let original_digest = inventory_digest(&original);
     for field in [
         "path",
+        "entry_id",
         "size",
         "sha256",
         "content_type",
@@ -285,7 +287,7 @@ fn rejects_duplicate_keys_even_for_identical_content_and_preserves_digest_checks
     let first = asset("a/same.bin", 3);
     let mut alias = asset("b/same.bin", 3);
     assert!(validate_upload("example", &mut request(vec![first.clone(), alias.clone()])).is_err());
-    alias.sha256 = "b".repeat(64);
+    alias.sha256 = Some("b".repeat(64));
     assert!(prepare(&mut request(vec![first, alias])).is_err());
     let mut input = request(vec![asset("asset.bin", 3)]);
     input
@@ -312,7 +314,7 @@ fn enforces_digest_mime_and_safe_size_rules() {
         String::new(),
     ] {
         let mut entry = asset("a.bin", 3);
-        entry.sha256 = digest.clone();
+        entry.sha256 = Some(digest.clone());
         assert!(prepare(&mut request(vec![entry])).is_err());
         let mut entry = asset("a.bin", PART_BYTES + 1);
         entry.parts_sha256[0] = digest;
@@ -368,6 +370,7 @@ fn rejects_overlong_utf8_keys_without_truncation() {
 fn strict_request_defaults_assets_but_never_accepts_client_provider_identity() {
     let input: UploadRequest = strict_json(br#"{"version":1,"branch":"main","files":[]}"#).unwrap();
     assert!(input.cdn_blobs.is_empty());
+    assert!(!input.checksum);
     for value in [
         serde_json::json!(true),
         serde_json::json!(1.5),
@@ -377,15 +380,56 @@ fn strict_request_defaults_assets_but_never_accepts_client_provider_identity() {
         input["cdn_blobs"][0]["size"] = value;
         assert!(strict_json::<UploadRequest>(&serde_json::to_vec(&input).unwrap()).is_err());
     }
-    for field in ["key", "url", "put_url", "provider_profile"] {
+    for field in ["entry_id", "key", "url", "put_url", "provider_profile"] {
         let mut input = serde_json::to_value(request(vec![asset("a.bin", 3)])).unwrap();
         input["cdn_blobs"][0][field] = serde_json::json!("client-selected");
         assert!(strict_json::<UploadRequest>(&serde_json::to_vec(&input).unwrap()).is_err());
     }
-    let mut input = serde_json::to_value(request(vec![asset("a.bin", 3)])).unwrap();
-    input["cdn_blobs"][0]
-        .as_object_mut()
-        .unwrap()
-        .remove("parts_sha256");
-    assert!(strict_json::<UploadRequest>(&serde_json::to_vec(&input).unwrap()).is_err());
+    let mut without_parts = serde_json::to_value(request(vec![asset("a.bin", PART_BYTES + 1)])).unwrap();
+    without_parts["cdn_blobs"][0].as_object_mut().unwrap().remove("parts_sha256");
+    let mut input = strict_json::<UploadRequest>(&serde_json::to_vec(&without_parts).unwrap()).unwrap();
+    assert!(prepare(&mut input).is_err());
+}
+
+#[test]
+fn checksum_mode_changes_transfer_evidence_but_not_asset_identity_or_manifest() {
+    let mut checked = request(vec![asset("a.bin", PART_BYTES + 1)]);
+    let signed = prepare(&mut checked).unwrap();
+    let mut unchecked = checked.clone();
+    unchecked.checksum = false;
+    assert!(prepare(&mut unchecked).is_err());
+    unchecked.cdn_blobs[0].sha256 = None;
+    assert!(prepare(&mut unchecked).is_err());
+    unchecked.cdn_blobs[0].parts_sha256.clear();
+    let plain = prepare(&mut unchecked).unwrap();
+    assert_eq!(signed.cdn_blobs[0].entry_id, plain.cdn_blobs[0].entry_id);
+    assert_eq!(signed.manifest, plain.manifest);
+    assert_ne!(inventory_digest(&signed), inventory_digest(&plain));
+    let mut inserted = unchecked.clone();
+    let mut earlier = unchecked.cdn_blobs[0].clone();
+    earlier.path = "0.bin".into();
+    inserted.cdn_blobs.push(earlier);
+    let shifted = prepare(&mut inserted).unwrap();
+    assert_eq!(plain.cdn_blobs[0].entry_id, shifted.cdn_blobs[1].entry_id);
+    assert_ne!(shifted.cdn_blobs[0].entry_id, shifted.cdn_blobs[1].entry_id);
+    let mut toggled = plain.clone();
+    toggled.checksum = true;
+    assert_ne!(inventory_digest(&plain), inventory_digest(&toggled));
+
+    for (input, inventory, checksum) in [(checked, signed, true), (unchecked, plain, false)] {
+        let request_wire = serde_json::to_value(input).unwrap();
+        let inventory_wire = serde_json::to_value(&inventory).unwrap();
+        for wire in [&request_wire, &inventory_wire] {
+            assert_eq!(wire["checksum"], checksum);
+            let blob = &wire["cdn_blobs"][0];
+            assert_eq!(blob.get("sha256").is_some(), checksum);
+            assert_eq!(blob.get("parts_sha256").is_some(), checksum);
+        }
+        assert!(request_wire["cdn_blobs"][0].get("entry_id").is_none());
+        let blob = &inventory.cdn_blobs[0];
+        assert_eq!(blob.part(0).unwrap().0, PART_BYTES);
+        assert_eq!(blob.part(1).unwrap().0, 1);
+        assert_eq!(blob.part(1).unwrap().1.is_some(), checksum);
+        assert!(blob.part(2).is_none());
+    }
 }

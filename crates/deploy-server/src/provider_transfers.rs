@@ -9,10 +9,7 @@ use axum::{
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
 };
-use deploy_core::{
-    boundary::{Action, FileRole, UploadFile},
-    transfer::PART_BYTES,
-};
+use deploy_core::{boundary::Action, transfer::{multipart_count, CdnBlob}};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -45,10 +42,14 @@ impl Operation {
     pub fn cleanable(&self) -> bool {
         matches!(self, Self::Pending | Self::Available | Self::Aborted)
     }
-    pub fn valid(&self, blob: &deploy_core::transfer::CdnBlob) -> bool {
+    pub fn valid(&self, blob: &CdnBlob) -> bool {
+        let part_count = multipart_count(blob.size);
         match self {
-            Self::Initiating { operation_id } | Self::Single { operation_id } => {
-                upload_sessions::valid_uuid(operation_id)
+            Self::Initiating { operation_id } => {
+                part_count != 0 && upload_sessions::valid_uuid(operation_id)
+            }
+            Self::Single { operation_id } => {
+                part_count == 0 && upload_sessions::valid_uuid(operation_id)
             }
             Self::Multipart {
                 operation_id,
@@ -64,7 +65,9 @@ impl Operation {
                     && !upload_id.is_empty()
                     && upload_id.len() <= 1024
                     && !upload_id.chars().any(char::is_control)
-                    && etags.len() == blob.parts_sha256.len()
+                    && part_count != 0
+                    && etags.len() as u64 == part_count
+                    && (!matches!(self, Self::Completing { .. }) || etags.iter().all(|s| !s.is_empty()))
                     && etags
                         .iter()
                         .all(|s| s.len() <= 256 && !s.chars().any(char::is_control))
@@ -85,12 +88,8 @@ pub(crate) fn checkpoint(
     *record = next;
     Ok(())
 }
-fn index(record: &Record, asset: &str) -> Result<usize> {
-    asset
-        .parse::<usize>()
-        .ok()
-        .filter(|i| *i < record.inventory.cdn_blobs.len())
-        .ok_or_else(Error::invalid)
+fn index(session: &Session, entry_id: &str) -> Result<usize> {
+    session.asset_indices.get(entry_id).copied().ok_or_else(Error::invalid)
 }
 async fn bound(
     state: &Boundary,
@@ -107,7 +106,7 @@ async fn bound(
 }
 pub async fn single(
     State(state): State<Arc<Boundary>>,
-    Path((website, id, digest)): Path<(String, String, String)>,
+    Path((website, id, entry_id)): Path<(String, String, String)>,
     headers: HeaderMap,
     body: Body,
 ) -> Result<StatusCode> {
@@ -119,22 +118,19 @@ pub async fn single(
         .uploads
         .try_acquire()
         .map_err(|_| Error::limit())?;
-    let i = index(&record, &digest)?;
+    let i = index(&session, &entry_id)?;
     let blob = record.inventory.cdn_blobs[i].clone();
-    if !blob.parts_sha256.is_empty() {
+    if multipart_count(blob.size) != 0 {
         return Err(Error::invalid());
     }
     if matches!(record.provider[i], Operation::Available) {
         return Ok(StatusCode::NO_CONTENT);
     }
     let spool = storage::subdirectory(&session.root, "spool").map_err(Error::storage)?;
-    let entry = UploadFile {
-        role: FileRole::Public,
-        path: blob.path.clone(),
-        size: blob.size,
-        sha256: blob.sha256.clone(),
-    };
-    let temp = streaming::receive_for_session(&session, &record, body, &entry, &spool).await?;
+    let temp = streaming::receive_for_session(
+        &session, &record, body, blob.size, blob.sha256.as_deref(), &spool,
+    )
+    .await?;
     // Only an unplanned or interrupted PUT needs another existence decision.
     let needs_existence_check = matches!(record.provider[i], Operation::Single { .. })
         || matches!(record.provider[i], Operation::Pending)
@@ -161,7 +157,7 @@ pub async fn single(
 }
 pub async fn part(
     State(state): State<Arc<Boundary>>,
-    Path((website, id, digest, number)): Path<(String, String, String, u32)>,
+    Path((website, id, entry_id, number)): Path<(String, String, String, u32)>,
     headers: HeaderMap,
     body: Body,
 ) -> Result<StatusCode> {
@@ -173,22 +169,12 @@ pub async fn part(
         .uploads
         .try_acquire()
         .map_err(|_| Error::limit())?;
-    let i = index(&record, &digest)?;
+    let i = index(&session, &entry_id)?;
     let blob = record.inventory.cdn_blobs[i].clone();
-    let part_digest = number
-        .checked_sub(1)
-        .and_then(|n| blob.parts_sha256.get(n as usize))
-        .ok_or_else(Error::invalid)?
-        .clone();
-    let size = PART_BYTES.min(blob.size - (u64::from(number) - 1) * PART_BYTES);
+    let part_index = number.checked_sub(1).ok_or_else(Error::invalid)? as usize;
+    let (size, part_digest) = blob.part(part_index).ok_or_else(Error::invalid)?;
     let spool = storage::subdirectory(&session.root, "spool").map_err(Error::storage)?;
-    let entry = UploadFile {
-        role: FileRole::Public,
-        path: blob.path.clone(),
-        size,
-        sha256: part_digest.clone(),
-    };
-    let temp = streaming::receive_for_session(&session, &record, body, &entry, &spool).await?;
+    let temp = streaming::receive_for_session(&session, &record, body, size, part_digest, &spool).await?;
     if matches!(record.provider[i], Operation::Pending) {
         let operation_id = upload_sessions::uuid();
         checkpoint(
@@ -207,7 +193,7 @@ pub async fn part(
             Operation::Multipart {
                 operation_id,
                 upload_id,
-                etags: vec![String::new(); blob.parts_sha256.len()],
+                etags: vec![String::new(); multipart_count(blob.size) as usize],
             },
         )?;
     }
@@ -219,9 +205,9 @@ pub async fn part(
     else {
         return Err(Error::conflict("provider_unresolved"));
     };
-    etags[number as usize - 1] = state
+    etags[part_index] = state
         .provider
-        .part(&blob, &upload_id, number, temp.file, size, &part_digest)
+        .part(&blob, &upload_id, number, temp.file)
         .await?;
     checkpoint(
         &session,
@@ -237,14 +223,17 @@ pub async fn part(
 }
 pub async fn complete(
     State(state): State<Arc<Boundary>>,
-    Path((website, id, digest)): Path<(String, String, String)>,
+    Path((website, id, entry_id)): Path<(String, String, String)>,
     headers: HeaderMap,
 ) -> Result<StatusCode> {
     let session = bound(&state, &headers, &website, &id).await?;
     let mut record = session.record.write().await;
     session.open(&record)?;
-    let i = index(&record, &digest)?;
+    let i = index(&session, &entry_id)?;
     let blob = record.inventory.cdn_blobs[i].clone();
+    if multipart_count(blob.size) == 0 {
+        return Err(Error::invalid());
+    }
     if matches!(record.provider[i], Operation::Available) {
         return Ok(StatusCode::NO_CONTENT);
     }

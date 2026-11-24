@@ -55,6 +55,7 @@ pub struct PushOptions {
     pub site: String,
     pub branch: String,
     pub cdn_prefixes: Vec<String>,
+    pub checksum: bool,
     pub concurrency: usize,
     pub api_key_env: Option<String>,
     pub target: Option<String>,

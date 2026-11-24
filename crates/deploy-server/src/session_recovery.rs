@@ -2,7 +2,7 @@
 use crate::{
     limits::Limits,
     storage,
-    upload_sessions::{now, save, valid_uuid, Record, Session, Sessions, UploadState},
+    upload_sessions::{asset_indices, now, save, valid_uuid, Record, Session, Sessions, UploadState},
 };
 use deploy_core::{
     boundary::*,
@@ -129,6 +129,7 @@ impl Sessions {
                     build_identity: record.build_identity,
                     binding: record.binding.clone(),
                     upload_id: record.upload_id.clone(),
+                    asset_indices: asset_indices(&record.inventory),
                     charge: std::sync::Mutex::new((record.reserved_bytes, record.cleanup_complete)),
                     record: RwLock::new(record),
                     closed,

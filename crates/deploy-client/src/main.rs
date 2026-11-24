@@ -259,6 +259,7 @@ mod tests {
             "--url=https://dash.dev.example",
             "--cdn-prefix=media/",
             "--dry-run",
+            "--checksum",
         ])
         .unwrap()
         .into_command() else {
@@ -274,6 +275,7 @@ mod tests {
         assert_eq!(args.url.as_deref(), Some("https://dash.dev.example"));
         assert_eq!(args.cdn_prefix, ["media/"]);
         assert!(args.dry_run);
+        assert!(args.checksum);
     }
 
     #[test]

@@ -153,6 +153,17 @@ async fn recovery(State(policy): State<Arc<Policy>>, headers: HeaderMap, Json(bo
 }
 impl Fixture {
     async fn new(limits: crate::limits::Limits) -> Self {
+        let provider = Arc::new(
+            crate::provider::Provider::from_environment(
+                crate::provider::test_configuration(),
+                crate::provider::test_environment,
+            )
+            .unwrap(),
+        );
+        Self::with_provider(limits, provider).await
+    }
+
+    async fn with_provider(limits: crate::limits::Limits, provider: Arc<crate::provider::Provider>) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let policy = Arc::new(Policy {
             denied: AtomicBool::new(false),
@@ -190,13 +201,7 @@ impl Fixture {
         let boundary = Arc::new(Boundary {
             dash: Dash::new(&dash_origin, SECRET, None).unwrap(),
             sessions,
-            provider: Arc::new(
-                crate::provider::Provider::from_environment(
-                    crate::provider::test_configuration(),
-                    crate::provider::test_environment,
-                )
-                .unwrap(),
-            ),
+            provider,
         });
         let (origin, server) = serve(boundary.clone()).await;
         Self {

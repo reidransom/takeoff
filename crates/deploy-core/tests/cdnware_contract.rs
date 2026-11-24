@@ -32,6 +32,7 @@ fn inventory(root: &Path, environment: &str, bucket_key_prefix: Option<&str>) ->
     let mut request = UploadRequest {
         version: 1,
         branch: "main".into(),
+        checksum: false,
         files: vec![],
         cdn_blobs: fs::read_dir(root.join("static/revised"))
             .unwrap()
@@ -44,7 +45,7 @@ fn inventory(root: &Path, environment: &str, bucket_key_prefix: Option<&str>) ->
                 AssetUpload {
                     path: format!("static/revised/{name}"),
                     size: bytes.len() as u64,
-                    sha256: format!("{:x}", Sha256::digest(&bytes)),
+                    sha256: None,
                     content_type: "application/octet-stream".into(),
                     parts_sha256: vec![],
                 }
@@ -85,7 +86,8 @@ fn assert_contract(root: &Path, environment: &str, manifest: &BTreeMap<String, S
         assert_eq!(blob.key, format!("{}{basename}", override_prefix.unwrap_or(&default_prefix)));
         assert_eq!(blob.url, format!("https://cdn.example.invalid/{}{}", encode_path(&default_prefix), encode_path(basename)));
         let bytes = fs::read(root.join(&blob.path)).unwrap();
-        assert_eq!(blob.sha256, format!("{:x}", Sha256::digest(&bytes)));
+        assert_eq!(blob.size, bytes.len() as u64);
+        assert!(blob.sha256.is_none());
         if blob.path.ends_with(".css") {
             let css = String::from_utf8(bytes).unwrap();
             if blob.path.contains("main.") {

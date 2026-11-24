@@ -34,6 +34,8 @@ pub struct UploadFile {
 pub struct UploadRequest {
     pub version: u64,
     pub branch: String,
+    #[serde(default)]
+    pub checksum: bool,
     pub files: Vec<UploadFile>,
     #[serde(default)]
     pub cdn_blobs: Vec<AssetUpload>,
@@ -106,11 +108,12 @@ pub fn validate_upload(site: &str, request: &mut UploadRequest) -> Result<u64, P
     if request.version != 1 {
         return Err(PathError("unsupported version"));
     }
-    validate_assets(&request.cdn_blobs)?;
+    validate_assets(&request.cdn_blobs, request.checksum)?;
     let mut paths = BTreeSet::new();
     let mut sizes = BTreeMap::new();
     let mut bytes = 0u64;
     for f in &request.files {
+        validate_digest(&f.sha256)?;
         if f.size > MAX_SITE_FILE_BYTES {
             return Err(PathError("oversized site file"));
         }
@@ -126,20 +129,19 @@ pub fn validate_upload(site: &str, request: &mut UploadRequest) -> Result<u64, P
     for (path, size, digest) in request
         .files
         .iter()
-        .map(|f| (&f.path, f.size, &f.sha256))
+        .map(|f| (&f.path, f.size, Some(f.sha256.as_str())))
         .chain(
             request
                 .cdn_blobs
                 .iter()
-                .map(|f| (&f.path, f.size, &f.sha256)),
+                .map(|f| (&f.path, f.size, f.sha256.as_deref())),
         )
     {
         validate_relative_path(path)?;
-        validate_digest(digest)?;
         if !paths.insert(path.as_str()) {
             return Err(PathError("duplicate path"));
         }
-        if let Some(previous) = sizes.insert(digest, size) {
+        if let Some(previous) = digest.and_then(|digest| sizes.insert(digest, size)) {
             if previous != size {
                 return Err(PathError("conflicting hash size"));
             }

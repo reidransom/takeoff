@@ -128,6 +128,7 @@ mod tests {
         let upload = "00000000-0000-4000-8000-000000000001";
         let operation = "00000000-0000-4000-8000-000000000002";
         let inventory = Inventory {
+            checksum: false,
             manifest: BoundaryManifest {
                 version: 1,
                 site: "site".into(),

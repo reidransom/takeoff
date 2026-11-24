@@ -29,13 +29,15 @@ enum Fault {
 #[derive(Clone)]
 struct Object {
     bytes: Vec<u8>,
-    digest: String,
+    digest: Option<String>,
     content_type: String,
 }
 #[derive(Default)]
 struct FixtureState {
+    key: String,
+    checksum: bool,
     object: Option<Object>,
-    pending: Option<(String, String)>,
+    pending: Option<(String, Option<String>)>,
     parts: BTreeMap<u32, Vec<u8>>,
     methods: Vec<String>,
     requests: usize,
@@ -60,7 +62,8 @@ async fn handle(State(shared): State<Arc<Mutex<FixtureState>>>, request: Request
         parts.uri
     ))
     .unwrap();
-    assert_eq!(url.path(), "/bucket/assets/blob.bin");
+    let mut state = shared.lock().unwrap();
+    assert_eq!(url.path(), format!("/bucket/{}", state.key));
     assert!(!url.as_str().contains(ACCESS));
     assert!(!url.as_str().contains(SECRET));
     assert!(!parts.headers.contains_key("cookie"));
@@ -84,7 +87,22 @@ async fn handle(State(shared): State<Arc<Mutex<FixtureState>>>, request: Request
             parts.headers[name].clone(),
         );
     }
-    assert_eq!(parts.headers["x-amz-content-sha256"], hash(&body));
+    let checksum_mode = state.checksum;
+    let payload = if parts.method == Method::PUT && !checksum_mode {
+        "UNSIGNED-PAYLOAD".into()
+    } else {
+        hash(&body)
+    };
+    assert_eq!(parts.headers["x-amz-content-sha256"], payload);
+    if !checksum_mode {
+        for name in ["x-amz-meta-sha256", "x-amz-checksum-sha256", "x-amz-checksum-algorithm", "content-md5"] {
+            assert!(!parts.headers.contains_key(name), "{name}");
+        }
+    }
+    if parts.method == Method::PUT {
+        assert_eq!(parts.headers["content-length"], body.len().to_string());
+        assert!(signed.split(';').any(|name| name == "content-length"));
+    }
     let signing = Signing {
         access_key: ACCESS.into(),
         secret_key: SECRET.into(),
@@ -95,13 +113,12 @@ async fn handle(State(shared): State<Arc<Mutex<FixtureState>>>, request: Request
             &parts.method,
             &url,
             &mut headers,
-            &hash(&body),
+            &payload,
             parts.headers["x-amz-date"].to_str().unwrap(),
         )
         .unwrap();
     assert_eq!(headers["authorization"], parts.headers["authorization"]);
     let query = url.query_pairs().into_owned().collect::<BTreeMap<_, _>>();
-    let mut state = shared.lock().unwrap();
     state.requests += 1;
     if matches!(state.fault, Fault::Redirect) {
         return response(
@@ -120,38 +137,34 @@ async fn handle(State(shared): State<Arc<Mutex<FixtureState>>>, request: Request
             let Some(object) = state.object.as_ref() else {
                 return response(404, &[], "");
             };
-            response(
-                200,
-                &[
-                    ("content-length", &object.bytes.len().to_string()),
-                    ("content-type", &object.content_type),
-                    ("x-amz-meta-sha256", &object.digest),
-                ],
-                if parts.method == Method::HEAD {
-                    Vec::new()
-                } else {
-                    object.bytes.clone()
-                },
-            )
+            let length = object.bytes.len().to_string();
+            let mut headers = vec![("content-length", length.as_str()), ("content-type", object.content_type.as_str())];
+            if let Some(digest) = &object.digest {
+                headers.push(("x-amz-meta-sha256", digest));
+            }
+            response(200, &headers, if parts.method == Method::HEAD { Vec::new() } else { object.bytes.clone() })
         }
         ("PUT", None) => {
             assert!(signed.split(';').any(|name| name == "x-amz-acl"));
             assert_eq!(parts.headers["x-amz-acl"], "public-read");
             assert!(signed.contains("content-type"));
-            assert!(signed.contains("x-amz-meta-sha256"));
-            assert!(signed.contains("x-amz-checksum-sha256"));
-            let digest = hash(&body);
-            let expected = checksum(&digest).unwrap();
-            assert_eq!(parts.headers["x-amz-checksum-sha256"], expected);
-            assert_eq!(parts.headers["x-amz-meta-sha256"], digest);
+            let digest = checksum_mode.then(|| payload.clone());
+            let expected = digest.as_deref().map(|digest| {
+                assert!(signed.contains("x-amz-meta-sha256"));
+                assert!(signed.contains("x-amz-checksum-sha256"));
+                assert_eq!(parts.headers["x-amz-meta-sha256"], digest);
+                let expected = checksum(digest).unwrap();
+                assert_eq!(parts.headers["x-amz-checksum-sha256"], expected);
+                expected
+            });
             state.object = Some(Object {
                 bytes: body.to_vec(),
                 digest,
                 content_type: parts.headers["content-type"].to_str().unwrap().into(),
             });
-            if matches!(state.fault, Fault::NoChecksum) {
+            let Some(expected) = expected.filter(|_| !matches!(state.fault, Fault::NoChecksum)) else {
                 return response(200, &[], "");
-            }
+            };
             response(
                 200,
                 &[(
@@ -169,15 +182,19 @@ async fn handle(State(shared): State<Arc<Mutex<FixtureState>>>, request: Request
             assert!(signed.split(';').any(|name| name == "x-amz-acl"));
             assert_eq!(parts.headers["x-amz-acl"], "public-read");
             assert_eq!(url.query(), Some("uploads="));
-            assert_eq!(parts.headers["x-amz-checksum-algorithm"], "SHA256");
+            if checksum_mode {
+                assert_eq!(parts.headers["x-amz-checksum-algorithm"], "SHA256");
+                assert!(signed.contains("x-amz-checksum-algorithm"));
+                assert!(signed.contains("x-amz-meta-sha256"));
+            }
             state.pending = Some((
                 parts.headers["content-type"].to_str().unwrap().into(),
-                parts.headers["x-amz-meta-sha256"].to_str().unwrap().into(),
+                checksum_mode.then(|| parts.headers["x-amz-meta-sha256"].to_str().unwrap().into()),
             ));
             if matches!(state.fault, Fault::OversizedXml) {
                 return response(200, &[], "x".repeat(65537));
             }
-            response(200, &[], format!("<InitiateMultipartUploadResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Bucket>bucket</Bucket><Key>assets/blob.bin</Key><UploadId>{}</UploadId></InitiateMultipartUploadResult>", escape(ID)))
+            response(200, &[], format!("<InitiateMultipartUploadResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Bucket>bucket</Bucket><Key>{}</Key><UploadId>{}</UploadId></InitiateMultipartUploadResult>", escape(&state.key), escape(ID)))
         }
         (method, Some(id)) => {
             assert!(!parts.headers.contains_key("x-amz-acl"));
@@ -189,16 +206,19 @@ async fn handle(State(shared): State<Arc<Mutex<FixtureState>>>, request: Request
             match method {
                 "PUT" => {
                     let number: u32 = query["partNumber"].parse().unwrap();
-                    let expected = checksum(&hash(&body)).unwrap();
-                    assert_eq!(parts.headers["x-amz-checksum-sha256"], expected);
-                    assert!(signed.contains("x-amz-checksum-sha256"));
+                    let expected = checksum_mode.then(|| {
+                        let expected = checksum(&payload).unwrap();
+                        assert_eq!(parts.headers["x-amz-checksum-sha256"], expected);
+                        assert!(signed.contains("x-amz-checksum-sha256"));
+                        expected
+                    });
                     state.parts.insert(number, body.to_vec());
                     if matches!(state.fault, Fault::MissingEtag) {
                         return response(200, &[], "");
                     }
-                    if matches!(state.fault, Fault::NoChecksum) {
+                    let Some(expected) = expected.filter(|_| !matches!(state.fault, Fault::NoChecksum)) else {
                         return response(200, &[("etag", &format!("\"part-{number}\""))], "");
-                    }
+                    };
                     response(
                         200,
                         &[
@@ -224,9 +244,17 @@ async fn handle(State(shared): State<Arc<Mutex<FixtureState>>>, request: Request
                         );
                     }
                     let document = std::str::from_utf8(&body).unwrap();
+                    if !checksum_mode {
+                        assert!(!document.contains("ChecksumSHA256"));
+                    }
                     let mut bytes = Vec::new();
                     for (number, part) in &state.parts {
-                        assert!(document.contains(&format!("<PartNumber>{number}</PartNumber><ETag>&quot;part-{number}&quot;</ETag><ChecksumSHA256>{}</ChecksumSHA256>", checksum(&hash(part)).unwrap())));
+                        let checksums = if checksum_mode {
+                            format!("<ChecksumSHA256>{}</ChecksumSHA256>", checksum(&hash(part)).unwrap())
+                        } else {
+                            String::new()
+                        };
+                        assert!(document.contains(&format!("<PartNumber>{number}</PartNumber><ETag>&quot;part-{number}&quot;</ETag>{checksums}</Part>")));
                         bytes.extend_from_slice(part);
                     }
                     let (content_type, digest) = state.pending.take().unwrap();
@@ -235,7 +263,7 @@ async fn handle(State(shared): State<Arc<Mutex<FixtureState>>>, request: Request
                         digest,
                         content_type,
                     });
-                    response(200, &[], "<CompleteMultipartUploadResult><Bucket>bucket</Bucket><Key>assets/blob.bin</Key><ETag>&quot;composite-1&quot;</ETag></CompleteMultipartUploadResult>")
+                    response(200, &[], format!("<CompleteMultipartUploadResult><Bucket>bucket</Bucket><Key>{}</Key><ETag>&quot;composite-1&quot;</ETag></CompleteMultipartUploadResult>", escape(&state.key)))
                 }
                 "DELETE" => {
                     state.pending = None;
@@ -248,8 +276,8 @@ async fn handle(State(shared): State<Arc<Mutex<FixtureState>>>, request: Request
         _ => panic!("unexpected provider request"),
     }
 }
-struct Fixture {
-    provider: Provider,
+pub(crate) struct Fixture {
+    pub(crate) provider: Arc<Provider>,
     shared: Arc<Mutex<FixtureState>>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -259,11 +287,19 @@ impl Drop for Fixture {
     }
 }
 impl Fixture {
-    async fn new() -> Self {
+    async fn new(checksum: bool) -> Self {
+        Self::for_object(checksum, "assets/blob.bin").await
+    }
+
+    pub(crate) async fn for_object(checksum: bool, key: &str) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}/", listener.local_addr().unwrap());
-        let provider = Provider::from_environment(configuration(endpoint), environment).unwrap();
-        let shared = Arc::new(Mutex::new(FixtureState::default()));
+        let provider = Arc::new(Provider::from_environment(configuration(endpoint), environment).unwrap());
+        let shared = Arc::new(Mutex::new(FixtureState {
+            key: key.into(),
+            checksum,
+            ..Default::default()
+        }));
         let app = Router::new().fallback(handle).with_state(shared.clone());
         let task = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
@@ -283,15 +319,20 @@ fn configuration(endpoint: String) -> Configuration {
         provider_ca_file: None,
     }
 }
-fn blob(bytes: &[u8]) -> CdnBlob {
+fn blob(bytes: &[u8], checksum: bool) -> CdnBlob {
     CdnBlob {
+        entry_id: hash(b"assets/blob.bin"),
         path: "asset.bin".into(),
         key: "assets/blob.bin".into(),
         url: "https://cdn.invalid/assets/blob.bin".into(),
         size: bytes.len() as u64,
-        sha256: hash(bytes),
+        sha256: checksum.then(|| hash(bytes)),
         content_type: "application/octet-stream".into(),
-        parts_sha256: bytes.chunks(PART_BYTES as usize).map(hash).collect(),
+        parts_sha256: if checksum && bytes.len() as u64 > PART_BYTES {
+            bytes.chunks(PART_BYTES as usize).map(hash).collect()
+        } else {
+            vec![]
+        },
     }
 }
 fn spool(bytes: &[u8]) -> File {
@@ -302,73 +343,63 @@ fn spool(bytes: &[u8]) -> File {
 }
 #[tokio::test]
 async fn single_upload_and_existing_wrong_bytes_or_metadata_need_no_readback() {
-    let fixture = Fixture::new().await;
-    let blob = blob(b"abc");
-    assert!(!fixture.provider.exists(&blob).await.unwrap());
-    fixture.provider.put(&blob, spool(b"abc")).await.unwrap();
-    assert!(fixture.provider.exists(&blob).await.unwrap());
-    fixture.shared.lock().unwrap().object = Some(Object {
-        bytes: b"wrong and truncated".to_vec(),
-        digest: "not-the-source-digest".into(),
-        content_type: "text/wrong".into(),
-    });
-    assert!(fixture.provider.exists(&blob).await.unwrap());
-    assert_eq!(fixture.shared.lock().unwrap().methods, ["HEAD", "PUT", "HEAD", "HEAD"]);
+    for checksum in [false, true] {
+        let fixture = Fixture::new(checksum).await;
+        let blob = blob(b"abc", checksum);
+        assert!(!fixture.provider.exists(&blob).await.unwrap());
+        for wrong_length in [b"ab".as_slice(), b"abcd"] {
+            assert_eq!(fixture.provider.put(&blob, spool(wrong_length)).await.unwrap_err().body.code, "integrity_failed");
+        }
+        fixture.provider.put(&blob, spool(b"abc")).await.unwrap();
+        assert!(fixture.provider.exists(&blob).await.unwrap());
+        fixture.shared.lock().unwrap().object = Some(Object {
+            bytes: b"wrong and truncated".to_vec(),
+            digest: Some("not-the-source-digest".into()),
+            content_type: "text/wrong".into(),
+        });
+        assert!(fixture.provider.exists(&blob).await.unwrap());
+        assert_eq!(fixture.shared.lock().unwrap().methods, ["HEAD", "PUT", "HEAD", "HEAD"]);
+    }
 }
 #[tokio::test]
 async fn multipart_binds_id_part_number_length_digest_and_completion() {
-    let fixture = Fixture::new().await;
     let mut bytes = vec![b'a'; PART_BYTES as usize];
     bytes.extend_from_slice(b"tail");
-    let blob = blob(&bytes);
-    let id = fixture.provider.initiate(&blob).await.unwrap();
-    assert_eq!(id, ID);
-    let mut etags = Vec::new();
-    for (index, bytes) in bytes.chunks(PART_BYTES as usize).enumerate() {
-        etags.push(
-            fixture
-                .provider
-                .part(
-                    &blob,
-                    &id,
-                    index as u32 + 1,
-                    spool(bytes),
-                    bytes.len() as u64,
-                    &blob.parts_sha256[index],
-                )
-                .await
-                .unwrap(),
-        );
+    for checksum in [false, true] {
+        let fixture = Fixture::new(checksum).await;
+        let blob = blob(&bytes, checksum);
+        let id = fixture.provider.initiate(&blob).await.unwrap();
+        assert_eq!(id, ID);
+        let mut etags = Vec::new();
+        for (index, bytes) in bytes.chunks(PART_BYTES as usize).enumerate() {
+            etags.push(fixture.provider.part(&blob, &id, index as u32 + 1, spool(bytes)).await.unwrap());
+        }
+        fixture.provider.complete(&blob, &id, &etags).await.unwrap();
+        assert!(fixture.provider.exists(&blob).await.unwrap());
+        let requests = fixture.shared.lock().unwrap().requests;
+        for (number, body) in [(0, b"tail".as_slice()), (2, b"tai"), (3, b"tail")] {
+            assert_eq!(
+                fixture.provider.part(&blob, &id, number, spool(body)).await.unwrap_err().body.code,
+                "integrity_failed"
+            );
+        }
+        if checksum {
+            assert_eq!(
+                fixture.provider.part(&blob, &id, 2, spool(b"fail")).await.unwrap_err().body.code,
+                "integrity_failed"
+            );
+        }
+        assert_eq!(fixture.shared.lock().unwrap().requests, requests);
     }
-    fixture.provider.complete(&blob, &id, &etags).await.unwrap();
-    assert!(fixture.provider.exists(&blob).await.unwrap());
-    let requests = fixture.shared.lock().unwrap().requests;
-    for (number, length, digest) in [
-        (0, 4, hash(b"tail")),
-        (2, 3, hash(b"tail")),
-        (2, 4, hash(b"wrong")),
-    ] {
-        assert_eq!(
-            fixture
-                .provider
-                .part(&blob, &id, number, spool(b"tail"), length, &digest)
-                .await
-                .unwrap_err()
-                .body
-                .code,
-            "integrity_failed"
-        );
-    }
-    assert_eq!(fixture.shared.lock().unwrap().requests, requests);
 }
 #[tokio::test]
 async fn failures_are_safe_and_do_not_follow_redirects() {
-    let fixture = Fixture::new().await;
-    let blob = blob(b"abc");
+    let fixture = Fixture::new(true).await;
+    let single = blob(b"abc", true);
     assert_eq!(
         fixture
             .provider
-            .put(&blob, spool(b"bad"))
+            .put(&single, spool(b"bad"))
             .await
             .unwrap_err()
             .body
@@ -377,21 +408,22 @@ async fn failures_are_safe_and_do_not_follow_redirects() {
     );
     assert_eq!(fixture.shared.lock().unwrap().requests, 0);
     fixture.shared.lock().unwrap().fault = Fault::Redirect;
-    let error = fixture.provider.exists(&blob).await.unwrap_err();
+    let error = fixture.provider.exists(&single).await.unwrap_err();
     assert_eq!(error.body.code, "provider_unavailable");
     assert!(!format!("{error:?}").contains("private diagnostic"));
     assert_eq!(fixture.shared.lock().unwrap().requests, 1);
+    let blob = blob(&vec![b'a'; PART_BYTES as usize + 1], true);
     fixture.shared.lock().unwrap().fault = Fault::MissingEtag;
     let id = fixture.provider.initiate(&blob).await.unwrap();
     assert_eq!(
-        fixture.provider.part(&blob, &id, 1, spool(b"abc"), 3, &blob.sha256)
+        fixture.provider.part(&blob, &id, 2, spool(b"a"))
             .await.unwrap_err().body.code,
         "integrity_failed"
     );
     fixture.shared.lock().unwrap().fault = Fault::EmbeddedError;
     let error = fixture
         .provider
-        .complete(&blob, &id, &["\"part-1\"".into()])
+        .complete(&blob, &id, &["\"part-1\"".into(), "\"part-2\"".into()])
         .await
         .unwrap_err();
     assert_eq!(error.body.code, "provider_unavailable");
@@ -414,31 +446,33 @@ async fn failures_are_safe_and_do_not_follow_redirects() {
 #[tokio::test]
 async fn successful_single_and_multipart_uploads_accept_absent_or_wrong_checksum_echo() {
     for fault in [Fault::NoChecksum, Fault::Checksum] {
-        let fixture = Fixture::new().await;
+        let fixture = Fixture::new(true).await;
         fixture.shared.lock().unwrap().fault = fault;
-        let blob = blob(b"abc");
-        fixture.provider.put(&blob, spool(b"abc")).await.unwrap();
+        let single = blob(b"abc", true);
+        fixture.provider.put(&single, spool(b"abc")).await.unwrap();
+        let blob = blob(&vec![b'a'; PART_BYTES as usize + 1], true);
         let id = fixture.provider.initiate(&blob).await.unwrap();
         let etag = fixture.provider
-            .part(&blob, &id, 1, spool(b"abc"), 3, &blob.sha256)
+            .part(&blob, &id, 2, spool(b"a"))
             .await.unwrap();
-        fixture.provider.complete(&blob, &id, &[etag]).await.unwrap();
-        assert_eq!(fixture.shared.lock().unwrap().methods, ["PUT", "POST", "PUT", "POST"]);
+        assert_eq!(etag, "\"part-2\"");
+        assert_eq!(fixture.shared.lock().unwrap().methods, ["PUT", "POST", "PUT"]);
     }
 }
 
 #[tokio::test]
 async fn head_errors_never_mean_missing_and_upload_http_errors_remain_errors() {
-    let mut fixture = Fixture::new().await;
-    let blob = blob(b"abc");
+    let mut fixture = Fixture::new(true).await;
+    let single = blob(b"abc", true);
     for status in [201, 204, 301, 302, 403, 429, 500, 503] {
         fixture.shared.lock().unwrap().fault = Fault::Status(status);
-        assert_eq!(fixture.provider.exists(&blob).await.unwrap_err().body.code, "provider_unavailable");
+        assert_eq!(fixture.provider.exists(&single).await.unwrap_err().body.code, "provider_unavailable");
     }
     assert!(fixture.shared.lock().unwrap().methods.iter().all(|method| method == "HEAD"));
     fixture.shared.lock().unwrap().fault = Fault::Status(503);
-    assert_eq!(fixture.provider.put(&blob, spool(b"abc")).await.unwrap_err().body.code, "provider_unavailable");
-    assert_eq!(fixture.provider.part(&blob, ID, 1, spool(b"abc"), 3, &blob.sha256).await.unwrap_err().body.code, "provider_unavailable");
+    assert_eq!(fixture.provider.put(&single, spool(b"abc")).await.unwrap_err().body.code, "provider_unavailable");
+    let blob = blob(&vec![b'a'; PART_BYTES as usize + 1], true);
+    assert_eq!(fixture.provider.part(&blob, ID, 2, spool(b"a")).await.unwrap_err().body.code, "provider_unavailable");
     fixture.task.abort();
     // No listening server remains: a transport error is not a missing object.
     (&mut fixture.task).await.as_ref().unwrap_err();

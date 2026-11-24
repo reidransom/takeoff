@@ -223,7 +223,7 @@ impl Provider {
 }
 #[cfg(test)]
 #[path = "provider_tests.rs"]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(test)]
 pub fn test_configuration() -> Configuration {

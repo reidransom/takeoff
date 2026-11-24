@@ -3,6 +3,7 @@ use crate::{
     provider_transfers::{checkpoint, Operation},
     upload_sessions::UploadState,
 };
+use deploy_core::transfer::PART_BYTES;
 use std::os::unix::fs::PermissionsExt;
 async fn create_value(f: &Fixture, value: &Value) -> Value {
     let response = f
@@ -157,7 +158,8 @@ async fn provider_intent_survives_restart_and_refuses_cleanup_and_capacity() {
     })
     .await;
     let mut value = request();
-    value["cdn_blobs"] = json!([{"path":"asset.bin","size":3,"sha256":format!("{:x}",Sha256::digest(b"xyz")),"content_type":"application/octet-stream","parts_sha256":[]}]);
+    value["cdn_blobs"] = json!([{"path":"asset.bin","size":PART_BYTES + 1,"content_type":"application/octet-stream"}]);
+    let reserved = (6 + PART_BYTES + 1) * 2;
     let created = create_value(&f, &value).await;
     let id = created["upload_id"].as_str().unwrap();
     let operation_id = upload_sessions::uuid();
@@ -180,7 +182,7 @@ async fn provider_intent_survives_restart_and_refuses_cleanup_and_capacity() {
     assert!(
         matches!(&record.provider[0],Operation::Initiating{operation_id:id} if id == &operation_id)
     );
-    assert_eq!(record.reserved_bytes, 18);
+    assert_eq!(record.reserved_bytes, reserved);
     drop(record);
     code(
         f.client
@@ -205,7 +207,7 @@ async fn provider_intent_survives_restart_and_refuses_cleanup_and_capacity() {
         "upload_limit",
     )
     .await;
-    assert_eq!(session.record.read().await.reserved_bytes, 18);
+    assert_eq!(session.record.read().await.reserved_bytes, reserved);
 }
 #[tokio::test]
 async fn finalizing_after_install_reconciles_same_tree_and_metadata_reservation() {
@@ -226,4 +228,77 @@ async fn finalizing_after_install_reconciles_same_tree_and_metadata_reservation(
     assert_eq!(resumed["state"], "completed");
     assert_eq!(resumed["operation_id"], held["operation_id"]);
     assert_eq!(resumed["reserved_bytes"], held["reserved_bytes"]);
+}
+
+async fn asset_part(f: &Fixture, route: &str, bytes: impl Into<reqwest::Body>) -> reqwest::Response {
+    f.client.put(f.url(route)).bearer_auth("owner-token").body(bytes).send().await.unwrap()
+}
+
+#[tokio::test]
+async fn multipart_restart_retains_mode_lengths_entry_identity_and_receipts() {
+    let mut bytes = vec![b'a'; PART_BYTES as usize];
+    bytes.extend_from_slice(b"tail");
+    let (first, last) = bytes.split_at(PART_BYTES as usize);
+    for mode in [false, true] {
+        let provider = crate::provider::tests::Fixture::for_object(mode, "example/test/assets-rev/multi.bin").await;
+        let mut f = Fixture::with_provider(Default::default(), provider.provider.clone()).await;
+        let mut value = request();
+        value["checksum"] = json!(mode);
+        value["cdn_blobs"] = json!([
+            {"path":"multi.bin","size":bytes.len(),"content_type":"application/octet-stream"},
+            {"path":"single.bin","size":4,"content_type":"application/octet-stream"},
+        ]);
+        if mode {
+            value["cdn_blobs"][0]["sha256"] = json!(format!("{:x}", Sha256::digest(&bytes)));
+            value["cdn_blobs"][0]["parts_sha256"] = json!([
+                format!("{:x}", Sha256::digest(first)),
+                format!("{:x}", Sha256::digest(last)),
+            ]);
+            value["cdn_blobs"][1]["sha256"] = json!(format!("{:x}", Sha256::digest(last)));
+        }
+        let created = create_value(&f, &value).await;
+        let id = created["upload_id"].as_str().unwrap();
+        let inventory = &created["inventory"];
+        let entry = inventory["cdn_blobs"][0]["entry_id"].as_str().unwrap();
+        let single = inventory["cdn_blobs"][1]["entry_id"].as_str().unwrap();
+        let route = format!("/{id}/assets/{entry}");
+        assert_eq!(inventory["checksum"], mode);
+        assert_eq!(inventory["cdn_blobs"][0].get("sha256").is_some(), mode);
+        assert_eq!(inventory["cdn_blobs"][0].get("parts_sha256").is_some(), mode);
+        code(
+            asset_part(&f, &format!("/{id}/assets/0/parts/1"), "").await,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_request",
+        )
+        .await;
+        for wrong_length in ["tai", "tails"] {
+            code(
+                asset_part(&f, &format!("/{id}/assets/{single}/single"), wrong_length).await,
+                StatusCode::CONFLICT,
+                "integrity_failed",
+            ).await;
+        }
+        assert_eq!(
+            asset_part(&f, &format!("{route}/parts/1"), first.to_vec()).await.status(),
+            StatusCode::NO_CONTENT,
+        );
+        f.restart().await;
+        let resumed: Value = f.client.get(f.url(&format!("/{id}")))
+            .bearer_auth("owner-token").send().await.unwrap().json().await.unwrap();
+        assert_eq!(&resumed["inventory"], inventory);
+        assert_eq!(resumed["inventory_id"], created["inventory_id"]);
+        assert_eq!(resumed["manifest_id"], created["manifest_id"]);
+        assert_eq!(resumed["provider"][0]["etags"], json!(["\"part-1\"", ""]));
+        let part = format!("{route}/parts/2");
+        for wrong_length in ["tai", "tails"] {
+            code(asset_part(&f, &part, wrong_length).await, StatusCode::CONFLICT, "integrity_failed").await;
+        }
+        if mode {
+            code(asset_part(&f, &part, "same").await, StatusCode::CONFLICT, "integrity_failed").await;
+        }
+        assert_eq!(asset_part(&f, &part, if mode { "tail" } else { "same" }).await.status(), StatusCode::NO_CONTENT);
+        assert_eq!(mutation(&f, id, &format!("assets/{entry}/complete")).await.status(), StatusCode::NO_CONTENT);
+        let session = f.boundary.sessions.get("example", id).await.unwrap();
+        assert!(matches!(session.record.read().await.provider[0], Operation::Available));
+    }
 }

@@ -60,7 +60,7 @@ revision and checksum against the matching Dash build before installation.
 Remote publication and deployment require separate authorization.
 
 
-Takeoff scans and hashes your built files, uploads missing content through
+Takeoff scans your build, hashes site files, and uploads missing content through
 takeoffd, and asks Dash to publish. It prints `published` and exits zero only
 after Dash returns a matching manifest and durable `committed` / `succeeded`
 outcome. Transfer completion alone is not success; takeoffd does not publish.
@@ -679,11 +679,11 @@ does not invoke cdnware, rewrite files, or check their outgoing links.
 takeoff push ./dist --url "$TAKEOFF_ORIGIN" --branch preview --dry-run
 ```
 
-Dry-run scans/hashes the same public/private/asset sources, then calls the
+Dry-run uses the same source inventory and honors `--checksum`, then calls the
 daemon's authenticated, read-only `POST /v1/websites/<site>/plan`. Version-one
 JSON contains `added`, `changed`, `removed` and unique `missing_bytes`.
 Dash supplies its observational selected manifest; the daemon verifies reusable
-local bytes and exact provider objects without creating sessions, reservations,
+site-file bytes and checks provider key existence without creating sessions, reservations,
 capabilities, multipart uploads or publication. Discovery errors
 fail rather than inventing missing/reused work. Historical/manual releases
 without daemon source associations compare their public manifest only.
@@ -947,13 +947,20 @@ boundaries. Full HTTP byte/MIME/privacy assertions reuse the
 shared website helpers. Actual attached execution still depends on the external
 Dash prerequisites above.
 
-Takeoff uses SHA-256 to address local source content and signs upload request
-checksums. CDN reuse is existence-only: one authenticated HEAD per unique
+Takeoff always hashes site files and fingerprints both the transfer inventory
+and the publication manifest. CDN transfer routes use stable entry IDs derived
+from authorized keys, not asset bytes or inventory position. CDN reuse is
+existence-only: one authenticated HEAD per unique
 authorized key during planning; 200 reuses it, 404 schedules an upload, and
 redirects, authorization failures, unexpected statuses and transport errors fail.
 It does not GET CDN objects or compare remote size, MIME, hashes or checksum
-response headers. Successful PUTs and multipart parts need no checksum echo;
-multipart IDs, required ETags and HTTP/XML errors still apply.
+response headers. By default, Takeoff checks CDN upload lengths without hashing
+asset or part bytes. The provider PUT and part requests still use SigV4, with
+`UNSIGNED-PAYLOAD`; multipart completion signs the receipt XML.
+`--checksum` additionally computes local whole-asset and part SHA-256 digests
+and supplies them when sending new assets. Multipart IDs, required ETags, and
+HTTP/XML errors apply in either mode. The chosen mode is stored with the
+inventory and cannot change during recovery.
 
 Accepted uploads and reuse decisions complete the transfer without a final
 readback sweep. Dash validates the namespace locally during Takeoff admission
@@ -964,7 +971,8 @@ Retained-release activation and rollback keep their public availability probes.
 Existence is not integrity: wrong, truncated, stale or incorrectly typed objects
 at the expected key are reused, and deletion after planning can break references.
 Publication success does not prove remote bytes, CDN caches or browser availability.
-There is no strict mode or bypass flag; this changes no provider authorization.
+`--checksum` does not yet verify an object reused by key. The flag changes no
+provider authorization.
 
 The first native attempt uploaded real Spaces single-PUT and 16 MiB + 1-byte
 multipart content, then failed on the former `storage_checksum_unsupported`
@@ -1022,6 +1030,7 @@ database, purge provider content or delete uncertain builds to force a cold run.
 | `--branch` | Existing Dash publication target. Overrides configured `branch`, then the current Git symbolic branch (verbatim, without slash normalization). Required outside Git or in detached HEAD unless configured. Dash requires an existing authorized target of 1–64 lowercase ASCII letters, digits, or hyphens, starting alphanumeric. Git names such as `feature/foo` need an explicit supported `--branch` override. |
 | `--cdn-prefix` | Literal source-relative prefix, not a glob. Repeat it to form a new list, replacing configured or default prefixes. The default is `["assets/"]`. Matching files go to the CDN. |
 | `--no-cdn` | Use an empty prefix list so all files stay site-local. Cannot be combined with `--cdn-prefix`. |
+| `--checksum` | Compute whole-asset and multipart SHA-256 for CDN transfers, including when scanning for `--dry-run`. Without it, CDN transfers check lengths but do not hash asset bytes. Site-file digests are always computed. |
 | `--concurrency` | Positive integer, default `4`. Bounds file/part transfer workers; provider operations remain daemon-owned. |
 | `--dry-run` | Compare against the selected Dash release and print JSON paths and missing bytes. Uploads nothing and creates no deployment. |
 
@@ -1095,9 +1104,9 @@ manifest IDs; daemon recovery needs only the original upload locator.
 - CDN assets up to 16 MiB use one upload. Larger assets use 16 MiB parts,
   with a smaller final part if needed. Retrying a failed part doesn't resend
   accepted parts.
-- The scan computes whole-file SHA-256 digests and per-part digests for
-  multipart assets. Dash supplies checksum-locked storage headers, so storage
-  rejects changed upload bytes.
+- `--checksum` records whole-asset and per-part SHA-256 digests and binds new
+  upload requests to those digests. Default CDN asset inventories omit the
+  digests; uploads still enforce lengths and require multipart receipts.
 - Identical site-file content uploads once, even at several source paths.
   Each path stays in the inventory.
 - Takeoff reuses a CDN object at its exact authorized flat key

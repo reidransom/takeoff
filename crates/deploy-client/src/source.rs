@@ -12,15 +12,16 @@ use std::{
     path::{Component, Path},
 };
 
-pub(crate) fn open(path: &Path) -> io::Result<File> {
+pub(crate) fn open(path: &Path) -> io::Result<(File, u64)> {
     let file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
-    if !file.metadata()?.is_file() {
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
         return Err(io::Error::other("source is not regular"));
     }
-    Ok(file)
+    Ok((file, metadata.len()))
 }
 fn wire_path(path: &Path) -> Result<String, PushError> {
     let mut out = String::new();
@@ -39,8 +40,11 @@ fn wire_path(path: &Path) -> Result<String, PushError> {
     validate_relative_path(&out).map_err(|e| PushError::new(path, e))?;
     Ok(out)
 }
-fn hash(mut source: File, cdn: bool) -> io::Result<(u64, String, Vec<String>)> {
-    let multipart = cdn && source.metadata()?.len() > PART_BYTES;
+fn hash(mut source: File, multipart: bool) -> io::Result<(u64, String, Vec<String>)> {
+    if !multipart {
+        let (size, digest) = deploy_core::hash_reader(source)?;
+        return Ok((size, digest, vec![]));
+    }
     let mut whole = Sha256::new();
     let mut part = Sha256::new();
     let mut parts = vec![];
@@ -53,21 +57,17 @@ fn hash(mut source: File, cdn: bool) -> io::Result<(u64, String, Vec<String>)> {
             break;
         }
         whole.update(&buffer[..n]);
-        if multipart {
-            part.update(&buffer[..n]);
-        }
+        part.update(&buffer[..n]);
         size = size
             .checked_add(n as u64)
             .ok_or_else(|| io::Error::other("size overflow"))?;
         part_bytes += n as u64;
         if part_bytes == PART_BYTES {
-            if multipart {
-                parts.push(format!("{:x}", part.finalize_reset()));
-            }
+            parts.push(format!("{:x}", part.finalize_reset()));
             part_bytes = 0;
         }
     }
-    if multipart && part_bytes > 0 {
+    if part_bytes > 0 {
         parts.push(format!("{:x}", part.finalize()));
     }
     Ok((size, format!("{:x}", whole.finalize()), parts))
@@ -95,6 +95,7 @@ pub(crate) fn scan(directory: &Path, options: &PushOptions) -> Result<UploadRequ
     let mut request = UploadRequest {
         version: 1,
         branch: options.branch.clone(),
+        checksum: options.checksum,
         files: vec![],
         cdn_blobs: vec![],
     };
@@ -117,19 +118,21 @@ pub(crate) fn scan(directory: &Path, options: &PushOptions) -> Result<UploadRequ
         // Private email input never becomes public/CDN, even for a broad CDN prefix.
         let private = path == "_emails" || path.starts_with("_emails/");
         let cdn = !private && options.cdn_prefixes.iter().any(|p| path.starts_with(p));
-        let source = open(entry.path()).map_err(|e| PushError::new(relative, e))?;
-        if !cdn
-            && source
-                .metadata()
-                .map_err(|e| PushError::new(relative, e))?
-                .len()
-                > MAX_SITE_FILE_BYTES
-        {
+        let (source, size) = open(entry.path()).map_err(|e| PushError::new(relative, e))?;
+        if !cdn && size > MAX_SITE_FILE_BYTES {
             return Err(PushError::new(relative, "file exceeds 16 MiB and is outside every --cdn-prefix; add a matching --cdn-prefix"));
         }
-        let (size, sha256, parts_sha256) =
-            hash(source, cdn).map_err(|e| PushError::new(relative, e))?;
         if cdn {
+            let (size, sha256, parts_sha256) = if options.checksum {
+                let (scanned_size, digest, parts) =
+                    hash(source, size > PART_BYTES).map_err(|e| PushError::new(relative, e))?;
+                if size != scanned_size {
+                    return Err(PushError::new(relative, "source size changed while scanning"));
+                }
+                (scanned_size, Some(digest), parts)
+            } else {
+                (size, None, vec![])
+            };
             request.cdn_blobs.push(AssetUpload {
                 content_type: mime_guess::from_path(&path)
                     .first_raw()
@@ -141,6 +144,8 @@ pub(crate) fn scan(directory: &Path, options: &PushOptions) -> Result<UploadRequ
                 parts_sha256,
             });
         } else {
+            let (size, sha256) =
+                deploy_core::hash_reader(source).map_err(|e| PushError::new(relative, e))?;
             request.files.push(UploadFile {
                 role: if private {
                     FileRole::Private
@@ -169,6 +174,7 @@ mod tests {
             site: "site".into(),
             branch: "main".into(),
             cdn_prefixes: vec!["_emails/".into()],
+            checksum: false,
             concurrency: 4,
             api_key_env: None,
             target: None,
@@ -190,6 +196,7 @@ mod tests {
             site: "site".into(),
             branch: "main".into(),
             cdn_prefixes: vec![],
+            checksum: false,
             concurrency: 1,
             api_key_env: None,
             target: None,
@@ -197,12 +204,20 @@ mod tests {
         assert!(scan(root.path(), &o).is_err());
         o.cdn_prefixes.push("asset".into());
         let r = scan(root.path(), &o).unwrap();
+        assert!(!r.checksum);
+        assert_eq!(r.cdn_blobs[0].size, MAX_SITE_FILE_BYTES + 1);
+        assert!(r.cdn_blobs[0].sha256.is_none());
+        assert!(r.cdn_blobs[0].parts_sha256.is_empty());
+        o.checksum = true;
+        let r = scan(root.path(), &o).unwrap();
+        assert!(r.checksum);
+        assert!(r.cdn_blobs[0].sha256.is_some());
         assert_eq!(r.cdn_blobs[0].parts_sha256.len(), 2);
     }
     #[test]
     fn obsolete_live_is_rejected_without_aliasing_main() {
         let root = tempfile::tempdir().unwrap();
-        let mut options = PushOptions { site: "site".into(), branch: "live".into(), cdn_prefixes: vec![], concurrency: 1, api_key_env: None, target: None };
+        let mut options = PushOptions { site: "site".into(), branch: "live".into(), cdn_prefixes: vec![], checksum: false, concurrency: 1, api_key_env: None, target: None };
         let error = scan(root.path(), &options).unwrap_err().to_string();
         assert!(error.contains("branch_unavailable") && error.contains("obsolete_branch"));
         options.branch = "main".into();

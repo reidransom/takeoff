@@ -10,7 +10,7 @@ use deploy_core::transfer::{inventory_digest, manifest_digest, prepare_inventory
 use deploy_core::{boundary::*, hash_reader};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::File,
     io::Write,
     sync::Arc,
@@ -101,6 +101,7 @@ pub struct Session {
     pub build_identity: crate::build_paths::BuildIdentity,
     pub binding: Binding,
     pub upload_id: String,
+    pub(crate) asset_indices: HashMap<String, usize>,
     pub record: RwLock<Record>,
     pub closed: watch::Sender<bool>,
     pub(crate) charge: std::sync::Mutex<(u64, bool)>,
@@ -111,6 +112,15 @@ pub struct Sessions {
     pub entries: Mutex<BTreeMap<String, Arc<Session>>>,
     pub uploads: Semaphore,
     pub limits: Limits,
+}
+
+pub(crate) fn asset_indices(inventory: &Inventory) -> HashMap<String, usize> {
+    inventory
+        .cdn_blobs
+        .iter()
+        .enumerate()
+        .map(|(index, blob)| (blob.entry_id.clone(), index))
+        .collect()
 }
 pub(crate) fn save(root: &File, record: &Record) -> std::io::Result<()> {
     let mut temporary = storage::Temporary::new(root)?;
@@ -192,6 +202,7 @@ impl Sessions {
             build_identity: record.build_identity,
             binding: record.binding.clone(),
             upload_id: record.upload_id.clone(),
+            asset_indices: asset_indices(&record.inventory),
             charge: std::sync::Mutex::new((record.reserved_bytes, record.cleanup_complete)),
             record: RwLock::new(record),
             closed,

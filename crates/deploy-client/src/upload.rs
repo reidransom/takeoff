@@ -8,7 +8,7 @@ use deploy_core::{
     boundary::{upload_manifest, FileRole, UploadFile, UploadRequest, MAX_SAFE_INTEGER},
     encode_path,
     publication::{canonical_uuid, Publication, PublicationExpectation},
-    transfer::{inventory_digest, manifest_digest, Inventory, PART_BYTES},
+    transfer::{inventory_digest, manifest_digest, multipart_count, Inventory, PART_BYTES},
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -84,6 +84,7 @@ impl View {
                 .collect();
             expected.assets.sort_unstable();
             if self.inventory.manifest != expected
+                || self.inventory.checksum != request.checksum
                 || self.inventory.cdn_blobs.len() != request.cdn_blobs.len()
             {
                 return Err(invalid());
@@ -128,6 +129,7 @@ impl View {
         Ok(())
     }
     fn validate_inventory(&self) -> Result<(), PushError> {
+        let mut ids = BTreeSet::new();
         let mut keys = BTreeSet::new();
         if !crate::responses::timestamp(&self.expires_at)
             || !matches!(
@@ -142,8 +144,20 @@ impl View {
             || self.received.iter().chain(&self.missing_files).any(|f| f.size > MAX_SAFE_INTEGER || deploy_core::validate_digest(&f.sha256).is_err() || deploy_core::validate_relative_path(&f.path).is_err())
             || self.inventory.manifest.branch != self.branch
             || self.provider.len() != self.inventory.cdn_blobs.len()
-            || self.inventory.cdn_blobs.iter().any(|b| !keys.insert(&b.key))
-            || self.provider.iter().any(|p| !valid_provider(p))
+            || self.inventory.cdn_blobs.iter().zip(&self.provider).any(|(b, p)| {
+                !keys.insert(&b.key)
+                    || !ids.insert(&b.entry_id)
+                    || b.validate_transfer(self.inventory.checksum).is_err()
+                    || !valid_provider(p)
+                    || match p["state"].as_str() {
+                        Some("single") => multipart_count(b.size) != 0,
+                        Some("initiating") => multipart_count(b.size) == 0,
+                        Some("multipart" | "completing") => p["etags"]
+                            .as_array()
+                            .is_none_or(|tags| tags.is_empty() || tags.len() as u64 != multipart_count(b.size)),
+                        _ => false,
+                    }
+            })
         {
             return Err(PushError::new("takeoffd", "invalid upload inventory"));
         }
@@ -251,7 +265,7 @@ fn push_upload(
             offset: 0,
             length: file.size,
             size: file.size,
-            digest: &file.sha256,
+            digest: Some(&file.sha256),
         });
     }
     transfer::parallel(client, endpoint, directory, &jobs, options.concurrency)?;
@@ -263,8 +277,9 @@ fn push_upload(
             continue;
         }
         uploaded += 1;
-        let route = format!("{}/assets/{i}", plan.route(""));
-        if blob.parts_sha256.is_empty() {
+        let route = format!("{}/assets/{}", plan.route(""), blob.entry_id);
+        let parts = multipart_count(blob.size) as usize;
+        if parts == 0 {
             transfer::send(
                 client,
                 endpoint,
@@ -275,27 +290,27 @@ fn push_upload(
                     offset: 0,
                     length: blob.size,
                     size: blob.size,
-                    digest: &blob.sha256,
+                    digest: blob.sha256.as_deref(),
                 },
             )?;
         } else {
-            let jobs = blob
-                .parts_sha256
-                .iter()
-                .enumerate()
-                .filter(|(n, _)| {
+            let jobs = (0..parts)
+                .filter(|n| {
                     plan.provider[i]["etags"]
                         .get(*n)
                         .and_then(Value::as_str)
                         .is_none_or(str::is_empty)
                 })
-                .map(|(n, digest)| Slice {
-                    path: &blob.path,
-                    route: format!("{route}/parts/{}", n + 1),
-                    offset: n as u64 * PART_BYTES,
-                    length: PART_BYTES.min(blob.size - n as u64 * PART_BYTES),
-                    size: blob.size,
-                    digest,
+                .map(|n| {
+                    let (length, digest) = blob.part(n).expect("validated part layout");
+                    Slice {
+                        path: &blob.path,
+                        route: format!("{route}/parts/{}", n + 1),
+                        offset: n as u64 * PART_BYTES,
+                        length,
+                        size: blob.size,
+                        digest,
+                    }
                 })
                 .collect::<Vec<_>>();
             transfer::parallel(client, endpoint, directory, &jobs, options.concurrency)?;

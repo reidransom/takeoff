@@ -169,7 +169,25 @@ impl Fixture {
                     view.clone()
                 } else if route.starts_with("PUT /v1/websites/site/uploads/") {
                     assert!(!bytes.is_empty());
+                    if route.contains("/assets/") {
+                        let blob = &view["inventory"]["cdn_blobs"][0];
+                        let entry = blob["entry_id"].as_str().unwrap();
+                        let base = format!("PUT /v1/websites/site/uploads/{UPLOAD}/assets/{entry}");
+                        let size = blob["size"].as_u64().unwrap();
+                        if size <= deploy_core::transfer::PART_BYTES {
+                            assert_eq!(route, format!("{base}/single"));
+                            assert_eq!(bytes.len() as u64, size);
+                        } else {
+                            let number: u64 = route.strip_prefix(&format!("{base}/parts/")).unwrap().parse().unwrap();
+                            assert_eq!(bytes.len() as u64, (size - (number - 1) * deploy_core::transfer::PART_BYTES).min(deploy_core::transfer::PART_BYTES));
+                        }
+                    }
                     code = if fault == "write_rejected" { 422 } else { 204 };
+                    Value::Null
+                } else if route.ends_with("/complete") {
+                    let entry = view["inventory"]["cdn_blobs"][0]["entry_id"].as_str().unwrap();
+                    assert_eq!(route, format!("POST /v1/websites/site/uploads/{UPLOAD}/assets/{entry}/complete"));
+                    code = 204;
                     Value::Null
                 } else if route.ends_with("/finalize")
                     || route == format!("GET /v1/websites/site/uploads/{UPLOAD}")
@@ -364,19 +382,51 @@ fn pending_cli_does_not_exit_before_publication_succeeds() {
 }
 #[test]
 fn dry_run_uses_authenticated_daemon_and_has_no_upload_side_effects() {
-    for fault in ["success", "hostname"] {
+    for (fault, checksum) in [("success", false), ("hostname", true)] {
         let fixture = Fixture::new(fault);
-        let output = fixture.command().arg("--dry-run").output().unwrap();
+        let mut command = fixture.command();
+        command.arg("--dry-run");
+        if checksum {
+            command.arg("--checksum");
+        }
+        let output = command.output().unwrap();
         assert!(
             output.status.success(),
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        assert_eq!(fixture.calls.lock().unwrap().len(), 1);
-        assert_eq!(
-            fixture.calls.lock().unwrap()[0].0,
-            "POST /v1/websites/site/plan"
-        );
+        let calls = fixture.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "POST /v1/websites/site/plan");
+        let request = &calls[0].1;
+        assert_eq!(request["checksum"], checksum);
+        assert_eq!(request["cdn_blobs"][0].get("sha256").is_some(), checksum);
+        assert!(request["cdn_blobs"][0].get("parts_sha256").is_none());
+        assert!(request["files"].as_array().unwrap().iter().all(|file| file["sha256"].is_string()));
+    }
+}
+
+#[test]
+fn real_cli_routes_multipart_by_entry_id_in_both_checksum_modes() {
+    for checksum in [false, true] {
+        let fixture = Fixture::new("success");
+        let path = fixture.home.path().join("_site/assets/file.bin");
+        std::fs::OpenOptions::new().write(true).open(path).unwrap()
+            .set_len(deploy_core::transfer::PART_BYTES + 1).unwrap();
+        let mut command = fixture.command_for(Some("push"));
+        if checksum {
+            command.arg("--checksum");
+        }
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let calls = fixture.calls.lock().unwrap();
+        let request = &calls.iter().find(|(route, _)| route == "POST /v1/websites/site/uploads").unwrap().1;
+        assert_eq!(request["checksum"], checksum);
+        assert_eq!(request["cdn_blobs"][0].get("sha256").is_some(), checksum);
+        assert_eq!(request["cdn_blobs"][0].get("parts_sha256").is_some(), checksum);
+        for suffix in ["/parts/1", "/parts/2", "/complete"] {
+            assert!(calls.iter().any(|(route, _)| route.contains("/assets/") && route.ends_with(suffix)));
+        }
     }
 }
 #[test]

@@ -40,6 +40,9 @@ pub(super) struct PushArgs {
     /// Compare through takeoffd without creating an upload or publication
     #[arg(long)]
     pub dry_run: bool,
+    /// Compute CDN asset and multipart SHA-256 checksums
+    #[arg(long)]
+    pub checksum: bool,
     /// Required credential environment variable (overrides the selected target)
     #[arg(long)]
     pub api_key_env: Option<String>,
@@ -307,6 +310,7 @@ impl PushArgs {
                 site: connection.site,
                 branch: connection.branch,
                 cdn_prefixes,
+                checksum: self.checksum,
                 concurrency: self.concurrency as usize,
                 api_key_env: connection.api_key_env,
                 target: connection.target,

@@ -44,6 +44,16 @@ fn add_assets(entries: &mut BTreeMap<String, Value>, inventory: &Inventory) {
         );
     }
 }
+
+fn changed(previous: &Value, current: &Value) -> bool {
+    if previous[0] == "asset" && current[0] == "asset" {
+        previous[1] != current[1]
+            || previous[3] != current[3]
+            || (!previous[2].is_null() && !current[2].is_null() && previous[2] != current[2])
+    } else {
+        previous != current
+    }
+}
 pub async fn inspect(
     State(state): State<Arc<Boundary>>,
     Path(website): Path<String>,
@@ -118,7 +128,7 @@ pub async fn inspect(
         }
     }
     Ok(Json(
-        json!({"version":1,"added":current.keys().filter(|p| !prior.contains_key(*p)).collect::<Vec<_>>(),"changed":current.keys().filter(|p| prior.get(*p).is_some_and(|old| old != &current[*p])).collect::<Vec<_>>(),"removed":prior.keys().filter(|p| !current.contains_key(*p)).collect::<Vec<_>>(),"missing_bytes":missing_bytes}),
+        json!({"version":1,"added":current.keys().filter(|p| !prior.contains_key(*p)).collect::<Vec<_>>(),"changed":current.iter().filter(|(path, entry)| prior.get(*path).is_some_and(|old| changed(old, entry))).map(|(path, _)| path).collect::<Vec<_>>(),"removed":prior.keys().filter(|p| !current.contains_key(*p)).collect::<Vec<_>>(),"missing_bytes":missing_bytes}),
     ))
 }
 async fn previous(
