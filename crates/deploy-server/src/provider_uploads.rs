@@ -5,9 +5,6 @@ use std::{fmt::Write as _, fs::File};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
 
-// SigV4 still signs the request; default-mode asset bytes are not hashed.
-const UNSIGNED_PAYLOAD: &str = "UNSIGNED-PAYLOAD";
-
 impl Provider {
     fn metadata(blob: &CdnBlob) -> Result<HeaderMap> {
         let mut headers = HeaderMap::new();
@@ -29,67 +26,38 @@ impl Provider {
     fn error_code(bytes: &[u8]) -> Option<String> {
         xml(bytes, "Error").ok()?.remove("Code")
     }
-    async fn file_body(file: File, size: u64, digest: Option<&str>) -> Result<Body> {
+    async fn file_body(file: File, size: u64) -> Result<Body> {
         let metadata = file.metadata().map_err(|_| integrity())?;
         if !metadata.is_file() || metadata.len() != size {
             return Err(integrity());
         }
         let mut file = tokio::fs::File::from_std(file);
         file.rewind().await.map_err(|_| integrity())?;
-        if let Some(digest) = digest {
-            let mut state = Sha256::new();
-            let mut buffer = [0u8; 65536];
-            let mut remaining = size;
-            while remaining != 0 {
-                let limit = remaining.min(buffer.len() as u64) as usize;
-                let count = file
-                    .read(&mut buffer[..limit])
-                    .await
-                    .map_err(|_| integrity())?;
-                if count == 0 {
-                    return Err(integrity());
-                }
-                state.update(&buffer[..count]);
-                remaining -= count as u64;
-            }
-            if hex(&state.finalize()) != digest {
-                return Err(integrity());
-            }
-            file.rewind().await.map_err(|_| integrity())?;
-        }
         Ok(Body::wrap_stream(ReaderStream::with_capacity(
             file.take(size),
             65536,
         )))
     }
-    fn payload<'a>(headers: &mut HeaderMap, digest: Option<&'a str>) -> Result<&'a str> {
+    fn checksum_header(headers: &mut HeaderMap, digest: Option<&str>, payload: &str) -> Result<()> {
         if let Some(digest) = digest {
+            if digest != payload {
+                return Err(integrity());
+            }
             let expected = checksum(digest).ok_or_else(integrity)?;
             header(headers, "x-amz-checksum-sha256", &expected)?;
-            Ok(digest)
-        } else {
-            Ok(UNSIGNED_PAYLOAD)
         }
+        Ok(())
     }
-    pub async fn put(&self, blob: &CdnBlob, file: File) -> Result<CreateOutcome> {
-        let digest = blob.sha256.as_deref();
+    pub async fn put(&self, blob: &CdnBlob, file: File, payload: &str) -> Result<()> {
         let mut headers = Self::metadata(blob)?;
-        header(&mut headers, "if-none-match", "*")?;
         header(&mut headers, "content-length", &blob.size.to_string())?;
-        let payload = Self::payload(&mut headers, digest)?;
-        let body = Self::file_body(file, blob.size, digest).await?;
+        Self::checksum_header(&mut headers, blob.sha256.as_deref(), payload)?;
+        let body = Self::file_body(file, blob.size).await?;
         let response = self
             .send(Method::PUT, blob, &[], headers, payload, body)
             .await?;
         match response.status() {
-            StatusCode::OK => Ok(CreateOutcome::Created),
-            StatusCode::PRECONDITION_FAILED => Ok(CreateOutcome::Contended),
-            StatusCode::CONFLICT => {
-                match Self::error_code(&Self::xml_body(response).await?).as_deref() {
-                    Some("ConditionalRequestConflict") => Ok(CreateOutcome::Contended),
-                    _ => Err(unavailable()),
-                }
-            }
+            StatusCode::OK => Ok(()),
             _ => Err(unavailable()),
         }
     }
@@ -132,14 +100,15 @@ impl Provider {
         upload_id: &str,
         number: u32,
         file: File,
+        payload: &str,
     ) -> Result<String> {
         Self::upload_id(upload_id)?;
         let index = number.checked_sub(1).ok_or_else(integrity)? as usize;
         let (size, digest) = blob.part(index).ok_or_else(integrity)?;
         let mut headers = HeaderMap::new();
         header(&mut headers, "content-length", &size.to_string())?;
-        let payload = Self::payload(&mut headers, digest)?;
-        let body = Self::file_body(file, size, digest).await?;
+        Self::checksum_header(&mut headers, digest, payload)?;
+        let body = Self::file_body(file, size).await?;
         let response = self
             .send(
                 Method::PUT,
@@ -178,7 +147,7 @@ impl Provider {
         blob: &CdnBlob,
         id: &str,
         etags: &[String],
-    ) -> Result<CreateOutcome> {
+    ) -> Result<Completion> {
         Self::upload_id(id)?;
         if etags.is_empty()
             || etags.len() as u64 != multipart_count(blob.size)
@@ -201,7 +170,6 @@ impl Provider {
         }
         document.push_str("</CompleteMultipartUpload>");
         let mut headers = HeaderMap::new();
-        header(&mut headers, "if-none-match", "*")?;
         header(&mut headers, "content-type", "application/xml")?;
         let response = self
             .send(
@@ -214,20 +182,15 @@ impl Provider {
             )
             .await?;
         let status = response.status();
-        if status == StatusCode::PRECONDITION_FAILED {
-            return Ok(CreateOutcome::Contended);
-        }
-        if !matches!(status, StatusCode::OK | StatusCode::CONFLICT | StatusCode::NOT_FOUND) {
+        if !matches!(status, StatusCode::OK | StatusCode::NOT_FOUND) {
             return Err(unavailable());
         }
         let bytes = Self::xml_body(response).await?;
         let result = match (status, xml(&bytes, "CompleteMultipartUploadResult")) {
             (StatusCode::OK, Ok(result)) => result,
             _ => return match (status, Self::error_code(&bytes).as_deref()) {
-                (StatusCode::CONFLICT | StatusCode::OK, Some("ConditionalRequestConflict"))
-                | (StatusCode::OK, Some("PreconditionFailed")) => Ok(CreateOutcome::Contended),
                 (StatusCode::NOT_FOUND | StatusCode::OK, Some("NoSuchUpload")) => {
-                    Ok(CreateOutcome::UploadGone)
+                    Ok(Completion::UploadGone)
                 }
                 _ => Err(unavailable()),
             },
@@ -240,7 +203,7 @@ impl Provider {
         {
             return Err(integrity());
         }
-        Ok(CreateOutcome::Created)
+        Ok(Completion::Completed)
     }
     pub async fn abort(&self, blob: &CdnBlob, id: &str) -> Result<()> {
         Self::upload_id(id)?;

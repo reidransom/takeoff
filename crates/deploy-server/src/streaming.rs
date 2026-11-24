@@ -16,7 +16,7 @@ pub async fn receive_for_session(
     size: u64,
     digest: Option<&str>,
     destination: &File,
-) -> Result<storage::Temporary> {
+) -> Result<(storage::Temporary, String)> {
     session.open(record)?;
     tokio::select! {
         biased;
@@ -33,10 +33,10 @@ async fn receive(
     size: u64,
     digest: Option<&str>,
     destination: &File,
-) -> Result<storage::Temporary> {
+) -> Result<(storage::Temporary, String)> {
     let mut temporary = storage::Temporary::new(destination).map_err(Error::storage)?;
     let mut count = 0u64;
-    let mut hash = digest.map(|_| Sha256::new());
+    let mut hash = Sha256::new();
     while let Some(frame) = body.frame().await {
         let frame = frame.map_err(|_| integrity())?;
         if let Ok(bytes) = frame.into_data() {
@@ -46,16 +46,15 @@ async fn receive(
                 return Err(integrity());
             }
             count += bytes.len() as u64;
-            if let Some(hash) = &mut hash {
-                hash.update(&bytes);
-            }
+            hash.update(&bytes);
             temporary.file.write_all(&bytes).map_err(Error::storage)?;
         }
     }
-    if count != size || hash.zip(digest).is_some_and(|(hash, digest)| format!("{:x}", hash.finalize()) != digest) {
+    let hash = format!("{:x}", hash.finalize());
+    if count != size || digest.is_some_and(|digest| digest != hash) {
         return Err(integrity());
     }
-    Ok(temporary)
+    Ok((temporary, hash))
 }
 fn integrity() -> Error {
     Error::new(

@@ -1,7 +1,7 @@
 use crate::{
     authenticated_uploads::Boundary,
     boundary_error::{Error, Result},
-    provider::CreateOutcome,
+    provider::Completion,
     storage, streaming,
     upload_sessions::{self, Record, Session},
 };
@@ -128,15 +128,11 @@ pub async fn single(
         return Ok(StatusCode::NO_CONTENT);
     }
     let spool = storage::subdirectory(&session.root, "spool").map_err(Error::storage)?;
-    let temp = streaming::receive_for_session(
+    let (temp, payload) = streaming::receive_for_session(
         &session, &record, body, blob.size, blob.sha256.as_deref(), &spool,
     )
     .await?;
-    // Only an unplanned or interrupted PUT needs another existence decision.
-    let needs_existence_check = matches!(record.provider[i], Operation::Single { .. })
-        || matches!(record.provider[i], Operation::Pending)
-            && !record.planned_provider_keys.contains(&blob.key);
-    if needs_existence_check && state.provider.reusable(&blob).await? {
+    if state.provider.reusable(&blob).await? {
         checkpoint(&session, &mut record, i, Operation::Available)?;
         return Ok(StatusCode::NO_CONTENT);
     }
@@ -152,8 +148,8 @@ pub async fn single(
         Operation::Single { .. } => {}
         _ => return Err(Error::conflict("provider_unresolved")),
     }
-    let outcome = state.provider.put(&blob, temp.file).await?;
-    if outcome != CreateOutcome::Created || blob.sha256.is_some() {
+    state.provider.put(&blob, temp.file, &payload).await?;
+    if blob.sha256.is_some() {
         state.provider.require_reusable(&blob).await?;
     }
     checkpoint(&session, &mut record, i, Operation::Available)?;
@@ -181,9 +177,10 @@ pub async fn part(
         return Ok(StatusCode::NO_CONTENT);
     }
     let spool = storage::subdirectory(&session.root, "spool").map_err(Error::storage)?;
-    let temp = streaming::receive_for_session(&session, &record, body, size, part_digest, &spool).await?;
+    let (temp, payload) =
+        streaming::receive_for_session(&session, &record, body, size, part_digest, &spool).await?;
     if matches!(record.provider[i], Operation::Pending) {
-        if !record.planned_provider_keys.contains(&blob.key) && state.provider.reusable(&blob).await? {
+        if state.provider.reusable(&blob).await? {
             checkpoint(&session, &mut record, i, Operation::Available)?;
             return Ok(StatusCode::NO_CONTENT);
         }
@@ -218,7 +215,7 @@ pub async fn part(
     };
     etags[part_index] = state
         .provider
-        .part(&blob, &upload_id, number, temp.file)
+        .part(&blob, &upload_id, number, temp.file, &payload)
         .await?;
     checkpoint(
         &session,
@@ -251,17 +248,6 @@ pub async fn complete(
     if matches!(record.provider[i], Operation::Initiating { .. }) {
         return Err(Error::conflict("provider_unresolved"));
     }
-    if matches!(record.provider[i], Operation::Completing { .. })
-        && state.provider.reusable(&blob).await?
-    {
-        if let Operation::Completing { upload_id, .. } =
-            &record.provider[i]
-        {
-            state.provider.abort(&blob, upload_id).await?;
-        }
-        checkpoint(&session, &mut record, i, Operation::Available)?;
-        return Ok(StatusCode::NO_CONTENT);
-    }
     let (operation_id, upload_id, etags) = match record.provider[i].clone() {
         Operation::Multipart {
             operation_id,
@@ -278,6 +264,13 @@ pub async fn complete(
     if etags.iter().any(String::is_empty) {
         return Err(Error::conflict("transfer_incomplete"));
     }
+    // A different session may have published the key since planning or part
+    // upload, or our own completion may have succeeded without a response.
+    if state.provider.reusable(&blob).await? {
+        state.provider.abort(&blob, &upload_id).await?;
+        checkpoint(&session, &mut record, i, Operation::Available)?;
+        return Ok(StatusCode::NO_CONTENT);
+    }
     checkpoint(
         &session,
         &mut record,
@@ -289,16 +282,13 @@ pub async fn complete(
         },
     )?;
     let outcome = state.provider.complete(&blob, &upload_id, &etags).await?;
-    if outcome != CreateOutcome::Created {
-        // S3 may invalidate the upload ID on conflict. Release the losing
-        // parts before checking the key and allow restaging if no winner remains.
-        if outcome == CreateOutcome::Contended {
-            state.provider.abort(&blob, &upload_id).await?;
-        }
+    if outcome == Completion::UploadGone {
+        // Completion may have consumed the upload ID without a response.
+        // If the key still cannot be reused, allow the parts to be restaged.
         checkpoint(&session, &mut record, i, Operation::Pending)?;
         record.planned_provider_keys.remove(&blob.key);
     }
-    if outcome != CreateOutcome::Created || blob.sha256.is_some() {
+    if outcome == Completion::UploadGone || blob.sha256.is_some() {
         state.provider.require_reusable(&blob).await?;
     }
     checkpoint(&session, &mut record, i, Operation::Available)?;
@@ -320,7 +310,7 @@ pub async fn cleanup(state: &Boundary, session: &Session) -> Result<()> {
             }
             Operation::Single { .. } => {
                 // There are no staged parts to release, and an object a
-                // bounded conditional PUT may have created is not ours to delete.
+                // PUT may have created is not ours to delete.
                 checkpoint(session, &mut record, i, Operation::Aborted)?;
             }
             Operation::Initiating { .. } => return Err(Error::conflict("provider_unresolved")),

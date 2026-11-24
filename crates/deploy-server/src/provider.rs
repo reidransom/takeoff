@@ -37,9 +37,8 @@ pub struct Provider {
 }
 
 #[derive(Debug, Eq, PartialEq)]
-pub enum CreateOutcome {
-    Created,
-    Contended,
+pub enum Completion {
+    Completed,
     UploadGone,
 }
 

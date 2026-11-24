@@ -960,23 +960,19 @@ cargo test --locked -p deploy-server authenticated_uploads::tests::transfer_test
 ```
 
 The C3 test compares prepared basenames, decoded object keys, and escaped public
-URLs with cdnware's manifest and rewritten references. The fixture observes two
-conditional PUT attempts for the raced stylesheet (one creation and one reuse),
-one PUT for the escaped SVG, and only HEADs during warm publish and default
-dry-run. The scanner emits no default asset digests even when the bytes change
+URLs with cdnware's manifest and rewritten references. Both stylesheet uploads
+were planned as missing, but only the first writes: the second reuses it after
+a fresh HEAD. The escaped SVG gets one PUT; warm publish and default dry-run
+only HEAD. The scanner emits no default asset digests even when the bytes change
 under the same basename. Checksum planning and dry-run reject the changed SVG
 after HEAD and streamed GET of the original. Companion cases cover part receipts,
-multipart completion conflicts, and restart in both verification modes.
+reuse before multipart completion, and recovery after interruption.
 
 ### Coordinated cutover
 
-Confirm that DigitalOcean Spaces supports atomic `If-None-Match: *` on
-`PutObject` and `CompleteMultipartUpload`, and Authorization-header SigV4
-`UNSIGNED-PAYLOAD` without asset checksums on PUT and `UploadPart`, before
-releasing. The [Spaces API reference](https://docs.digitalocean.com/reference/api/spaces/)
-does not establish these capabilities. Demonstrate that a losing write
-cannot replace the winning bytes on both conditional write paths. The local
-fixture proves what Takeoff sends, not how Spaces handles those requests.
+Takeoff uses standard Authorization-header SigV4 payload signing and ordinary
+S3 writes. The local provider fixture checks the requests Takeoff sends; it
+does not validate live Spaces behavior.
 
 Pause new publications and drain old upload/publication sessions using the
 old artifacts. Resolve pending or unknown outcomes by their original IDs
@@ -997,15 +993,17 @@ from authorized keys, not asset bytes or inventory position. By default CDN
 reuse is existence-only: an authenticated HEAD per authorized key; 200 reuses
 it, 404 schedules an upload, and redirects, authorization failures, unexpected
 statuses and transport errors fail. Default mode does not compare remote
-size, MIME, or bytes; it checks upload lengths without hashing CDN asset or part
-bytes. Provider PUT and part requests still use SigV4 with `UNSIGNED-PAYLOAD`;
-multipart completion signs the receipt XML.
+size, MIME, or bytes. When it receives an upload, takeoffd checks its length
+and computes SHA-256 while spooling the body for standard SigV4 payload signing.
+Multipart completion signs the receipt XML.
 
-Single PUT and multipart completion conditionally create missing keys;
-an existing-key race cannot overwrite a winner. `--checksum` computes whole-asset
-and part SHA-256, verifies new transfers and parts, and verifies reused objects
-(including race winners) against a trusted full-object SHA-256 or streamed
-readback. It fails if identity is mismatched or cannot be verified. Multipart IDs,
+Before a single PUT, multipart initiation, or multipart completion, takeoffd
+HEADs the key again and reuses an eligible existing object. The check and write
+are not atomic: if both writers see a missing key, a later write can replace an
+earlier one. `--checksum` computes whole-asset and part SHA-256 on the client,
+verifies new transfers and parts, and verifies reused objects against a trusted
+full-object SHA-256 or streamed readback. It fails if identity is mismatched or
+cannot be verified. Multipart IDs,
 required ETags and HTTP/XML errors apply in either mode. The chosen mode is
 persisted with the inventory and cannot change during recovery.
 
@@ -1018,7 +1016,7 @@ Retained-release activation and rollback keep their public availability probes.
 Default reuse accepts wrong, truncated, stale or incorrectly typed objects at
 the expected key. Short revision-name collisions across builds therefore
 silently reuse the existing object by default; use `--checksum` to detect byte
-mismatches without overwriting. Deletion after planning can still break
+mismatches when checking an existing object. Deletion after planning can still break
 references. Publication success is not a CDN cache or browser availability check.
 The flag changes no provider authorization.
 
@@ -1058,7 +1056,7 @@ database, purge provider content or delete uncertain builds to force a cold run.
 | `--branch` | Existing Dash publication target. Overrides configured `branch`, then the current Git symbolic branch (verbatim, without slash normalization). Required outside Git or in detached HEAD unless configured. Dash requires an existing authorized target of 1–64 lowercase ASCII letters, digits, or hyphens, starting alphanumeric. Git names such as `feature/foo` need an explicit supported `--branch` override. |
 | `--cdn-prefix` | Literal source-relative prefix, not a glob. Repeat it to form a new list, replacing configured or default prefixes. The default is `["assets/"]`. Matching files go to the CDN. |
 | `--no-cdn` | Use an empty prefix list so all files stay site-local. Cannot be combined with `--cdn-prefix`. |
-| `--checksum` | Compute whole-asset and multipart SHA-256 for CDN transfers and verify reused bytes, including during `--dry-run`. Without it, CDN transfers check lengths but do not hash asset bytes. Site-file digests are always computed. |
+| `--checksum` | Compute whole-asset and multipart SHA-256 on the client and verify CDN asset bytes, including reuse during `--dry-run`. Site-file digests and daemon-side SigV4 payload hashes are computed regardless. |
 | `--concurrency` | Positive integer, default `4`. Bounds file/part transfer workers; provider operations remain daemon-owned. |
 | `--dry-run` | Compare against the selected Dash release and print JSON paths and missing bytes. Uploads nothing and creates no deployment. |
 
@@ -1134,7 +1132,7 @@ manifest IDs; daemon recovery needs only the original upload locator.
   accepted parts.
 - `--checksum` records whole-asset and per-part SHA-256 digests and binds new
   upload requests to those digests. Default CDN asset inventories omit the
-  digests; uploads still enforce lengths and require multipart receipts.
+  digests; takeoffd still enforces lengths, signs payloads and requires multipart receipts.
 - Identical site-file content uploads once, even at several source paths.
   Each path stays in the inventory.
 - By default Takeoff reuses a CDN object at its exact authorized flat key
@@ -1512,9 +1510,10 @@ Never delete uncertain completed builds instead of recovering their original IDs
 The runbook includes stopped-writer conflict resolution, migration interruption
 and complete matching-backup restore; a schema-only reversal is not rollback.
 
-The loopback provider validates bytes/checksum headers, not SigV4, cloud policy,
-real provider permissions or CDN compatibility. Local completion does not claim
-live deployment, cloud acceptance or physical power-loss durability.
+The provider unit-test fixture checks SigV4 and payload hashes. The loopback
+provider used for local acceptance checks bytes and checksum headers, not cloud
+policy, real provider permissions or CDN compatibility. Local completion does
+not claim live deployment, cloud acceptance or physical power-loss durability.
 
 ## Help
 

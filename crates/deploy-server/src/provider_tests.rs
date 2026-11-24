@@ -96,11 +96,7 @@ async fn handle(State(objects): State<Objects>, request: Request) -> AxumRespons
         );
     }
     let checksum_mode = state.checksum;
-    let payload = if parts.method == Method::PUT && !checksum_mode {
-        "UNSIGNED-PAYLOAD".into()
-    } else {
-        hash(&body)
-    };
+    let payload = hash(&body);
     assert_eq!(parts.headers["x-amz-content-sha256"], payload);
     if !checksum_mode {
         for name in ["x-amz-meta-sha256", "x-amz-checksum-sha256", "x-amz-checksum-algorithm", "content-md5"] {
@@ -127,14 +123,7 @@ async fn handle(State(objects): State<Objects>, request: Request) -> AxumRespons
         .unwrap();
     assert_eq!(headers["authorization"], parts.headers["authorization"]);
     let query = url.query_pairs().into_owned().collect::<BTreeMap<_, _>>();
-    let conditional = (parts.method == Method::PUT && !query.contains_key("uploadId"))
-        || (parts.method == Method::POST && query.contains_key("uploadId"));
-    if conditional {
-        assert_eq!(parts.headers["if-none-match"], "*");
-        assert!(signed.split(';').any(|name| name == "if-none-match"));
-    } else {
-        assert!(!parts.headers.contains_key("if-none-match"));
-    }
+    assert!(!parts.headers.contains_key("if-none-match"));
     state.requests += 1;
     if matches!(state.fault, Fault::Redirect) {
         return response(
@@ -148,7 +137,9 @@ async fn handle(State(objects): State<Objects>, request: Request) -> AxumRespons
         return response(status, &[], "private provider diagnostic");
     }
     if let Fault::CreateError(status, code) = state.fault {
-        if conditional {
+        if (parts.method == Method::PUT && !query.contains_key("uploadId"))
+            || (parts.method == Method::POST && query.contains_key("uploadId"))
+        {
             return response(status, &[], format!("<Error><Code>{code}</Code></Error>"));
         }
     }
@@ -184,9 +175,6 @@ async fn handle(State(objects): State<Objects>, request: Request) -> AxumRespons
             assert!(signed.split(';').any(|name| name == "x-amz-acl"));
             assert_eq!(parts.headers["x-amz-acl"], "public-read");
             assert!(signed.contains("content-type"));
-            if state.object.is_some() {
-                return response(412, &[], "<Error><Code>PreconditionFailed</Code></Error>");
-            }
             let expected = checksum_mode.then(|| {
                 let expected = checksum(&payload).unwrap();
                 assert_eq!(parts.headers["x-amz-checksum-sha256"], expected);
@@ -271,9 +259,6 @@ async fn handle(State(objects): State<Objects>, request: Request) -> AxumRespons
                     )
                 }
                 "POST" => {
-                    if state.object.is_some() {
-                        return response(412, &[], "<Error><Code>PreconditionFailed</Code></Error>");
-                    }
                     if state.pending.is_none() {
                         return response(404, &[], "<Error><Code>NoSuchUpload</Code></Error>");
                     }
@@ -399,6 +384,12 @@ impl Fixture {
     pub(crate) fn set_fault(&self, fault: Fault) {
         self.shared.lock().unwrap().fault = fault;
     }
+
+    pub(crate) fn expire_upload(&self) {
+        let mut state = self.shared.lock().unwrap();
+        state.pending = None;
+        state.parts.clear();
+    }
 }
 fn configuration(endpoint: String) -> Configuration {
     Configuration {
@@ -431,26 +422,26 @@ fn spool(bytes: &[u8]) -> File {
     file
 }
 #[tokio::test]
-async fn single_upload_checks_length_and_never_replaces_an_existing_key() {
+async fn single_upload_checks_length_and_signs_payload() {
     let fixture = Fixture::new(false).await;
     let blob = blob(b"abc", false);
     assert!(!fixture.provider.reusable(&blob).await.unwrap());
     for wrong_length in [b"ab".as_slice(), b"abcd"] {
-        assert_eq!(fixture.provider.put(&blob, spool(wrong_length)).await.unwrap_err().body.code, "integrity_failed");
+        assert_eq!(fixture.provider.put(&blob, spool(wrong_length), &hash(wrong_length)).await.unwrap_err().body.code, "integrity_failed");
     }
-    assert_eq!(fixture.provider.put(&blob, spool(b"abc")).await.unwrap(), CreateOutcome::Created);
+    fixture.provider.put(&blob, spool(b"abc"), &hash(b"abc")).await.unwrap();
+    assert!(fixture.object_is(b"abc"));
     fixture.seed(b"different bytes and length");
-    assert_eq!(fixture.provider.put(&blob, spool(b"abc")).await.unwrap(), CreateOutcome::Contended);
     assert!(fixture.provider.reusable(&blob).await.unwrap());
     assert!(fixture.object_is(b"different bytes and length"));
-    assert_eq!(fixture.methods(), ["HEAD", "PUT", "PUT", "HEAD"]);
+    assert_eq!(fixture.methods(), ["HEAD", "PUT", "HEAD"]);
 }
 
 #[tokio::test]
 async fn checksum_reuse_requires_a_trusted_full_digest_or_matching_stream() {
     let fixture = Fixture::new(true).await;
     let blob = blob(b"abc", true);
-    assert_eq!(fixture.provider.put(&blob, spool(b"abc")).await.unwrap(), CreateOutcome::Created);
+    fixture.provider.put(&blob, spool(b"abc"), &hash(b"abc")).await.unwrap();
     assert!(fixture.provider.reusable(&blob).await.unwrap());
     assert_eq!(fixture.methods(), ["PUT", "HEAD"]);
 
@@ -497,20 +488,20 @@ async fn multipart_binds_id_part_number_length_digest_and_completion() {
         assert_eq!(id, ID);
         let mut etags = Vec::new();
         for (index, bytes) in bytes.chunks(PART_BYTES as usize).enumerate() {
-            etags.push(fixture.provider.part(&blob, &id, index as u32 + 1, spool(bytes)).await.unwrap());
+            etags.push(fixture.provider.part(&blob, &id, index as u32 + 1, spool(bytes), &hash(bytes)).await.unwrap());
         }
-        assert_eq!(fixture.provider.complete(&blob, &id, &etags).await.unwrap(), CreateOutcome::Created);
+        assert_eq!(fixture.provider.complete(&blob, &id, &etags).await.unwrap(), Completion::Completed);
         assert!(fixture.provider.reusable(&blob).await.unwrap());
         let requests = fixture.shared.lock().unwrap().requests;
         for (number, body) in [(0, b"tail".as_slice()), (2, b"tai"), (3, b"tail")] {
             assert_eq!(
-                fixture.provider.part(&blob, &id, number, spool(body)).await.unwrap_err().body.code,
+                fixture.provider.part(&blob, &id, number, spool(body), &hash(body)).await.unwrap_err().body.code,
                 "integrity_failed"
             );
         }
         if checksum {
             assert_eq!(
-                fixture.provider.part(&blob, &id, 2, spool(b"fail")).await.unwrap_err().body.code,
+                fixture.provider.part(&blob, &id, 2, spool(b"fail"), &hash(b"fail")).await.unwrap_err().body.code,
                 "integrity_failed"
             );
         }
@@ -524,7 +515,7 @@ async fn failures_are_safe_and_do_not_follow_redirects() {
     assert_eq!(
         fixture
             .provider
-            .put(&single, spool(b"bad"))
+            .put(&single, spool(b"bad"), &hash(b"bad"))
             .await
             .unwrap_err()
             .body
@@ -541,7 +532,7 @@ async fn failures_are_safe_and_do_not_follow_redirects() {
     fixture.shared.lock().unwrap().fault = Fault::MissingEtag;
     let id = fixture.provider.initiate(&blob).await.unwrap();
     assert_eq!(
-        fixture.provider.part(&blob, &id, 2, spool(b"a"))
+        fixture.provider.part(&blob, &id, 2, spool(b"a"), &hash(b"a"))
             .await.unwrap_err().body.code,
         "integrity_failed"
     );
@@ -574,39 +565,30 @@ async fn checksum_parts_require_agreement_with_any_provider_checksum_echo() {
     let blob = blob(&vec![b'a'; PART_BYTES as usize + 1], true);
     let id = fixture.provider.initiate(&blob).await.unwrap();
     fixture.set_fault(Fault::Checksum);
-    assert_eq!(fixture.provider.part(&blob, &id, 2, spool(b"a")).await.unwrap_err().body.code, "integrity_failed");
+    assert_eq!(fixture.provider.part(&blob, &id, 2, spool(b"a"), &hash(b"a")).await.unwrap_err().body.code, "integrity_failed");
     fixture.set_fault(Fault::NoChecksum);
-    assert_eq!(fixture.provider.part(&blob, &id, 2, spool(b"a")).await.unwrap(), "\"part-2\"");
+    assert_eq!(fixture.provider.part(&blob, &id, 2, spool(b"a"), &hash(b"a")).await.unwrap(), "\"part-2\"");
 }
 
 #[tokio::test]
-async fn conditional_conflicts_are_distinct_from_other_provider_errors() {
+async fn write_errors_are_not_reuse_and_only_missing_upload_can_be_reconciled() {
     let fixture = Fixture::new(false).await;
     let single = blob(b"abc", false);
     let multi = blob(&vec![b'a'; PART_BYTES as usize + 1], false);
     let etags = ["\"part-1\"".into(), "\"part-2\"".into()];
-    for (status, code, contended) in [
-        (412, "PreconditionFailed", true),
-        (409, "ConditionalRequestConflict", true),
-        (409, "OperationAborted", false),
-        (503, "ConditionalRequestConflict", false),
+    for (status, code) in [
+        (412, "PreconditionFailed"),
+        (409, "ConditionalRequestConflict"),
+        (503, "NoSuchUpload"),
     ] {
         fixture.set_fault(Fault::CreateError(status, code));
-        for result in [
-            fixture.provider.put(&single, spool(b"abc")).await,
-            fixture.provider.complete(&multi, ID, &etags).await,
-        ] {
-            if contended {
-                assert_eq!(result.unwrap(), CreateOutcome::Contended);
-            } else {
-                assert_eq!(result.unwrap_err().body.code, "provider_unavailable");
-            }
-        }
+        assert_eq!(fixture.provider.put(&single, spool(b"abc"), &hash(b"abc")).await.unwrap_err().body.code, "provider_unavailable");
+        assert_eq!(fixture.provider.complete(&multi, ID, &etags).await.unwrap_err().body.code, "provider_unavailable");
     }
     fixture.set_fault(Fault::CreateError(200, "PreconditionFailed"));
-    assert_eq!(fixture.provider.complete(&multi, ID, &etags).await.unwrap(), CreateOutcome::Contended);
+    assert_eq!(fixture.provider.complete(&multi, ID, &etags).await.unwrap_err().body.code, "provider_unavailable");
     fixture.set_fault(Fault::None);
-    assert_eq!(fixture.provider.complete(&multi, ID, &etags).await.unwrap(), CreateOutcome::UploadGone);
+    assert_eq!(fixture.provider.complete(&multi, ID, &etags).await.unwrap(), Completion::UploadGone);
 }
 
 #[tokio::test]
@@ -619,9 +601,9 @@ async fn head_errors_never_mean_missing_and_upload_http_errors_remain_errors() {
     }
     assert!(fixture.shared.lock().unwrap().methods.iter().all(|method| method == "HEAD"));
     fixture.shared.lock().unwrap().fault = Fault::Status(503);
-    assert_eq!(fixture.provider.put(&single, spool(b"abc")).await.unwrap_err().body.code, "provider_unavailable");
+    assert_eq!(fixture.provider.put(&single, spool(b"abc"), &hash(b"abc")).await.unwrap_err().body.code, "provider_unavailable");
     let blob = blob(&vec![b'a'; PART_BYTES as usize + 1], true);
-    assert_eq!(fixture.provider.part(&blob, ID, 2, spool(b"a")).await.unwrap_err().body.code, "provider_unavailable");
+    assert_eq!(fixture.provider.part(&blob, ID, 2, spool(b"a"), &hash(b"a")).await.unwrap_err().body.code, "provider_unavailable");
     fixture.task.abort();
     // No listening server remains: a transport error is not a missing object.
     (&mut fixture.task).await.as_ref().unwrap_err();

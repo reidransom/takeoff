@@ -277,7 +277,7 @@ async fn write(
         .find(|f| f.path == path && f.role == role)
         .ok_or_else(Error::invalid)?;
     let payload = session.build()?;
-    let temporary = streaming::receive_for_session(
+    let (temporary, _) = streaming::receive_for_session(
         &session,
         &record,
         body,

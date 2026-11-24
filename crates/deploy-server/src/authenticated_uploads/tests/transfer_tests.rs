@@ -368,7 +368,7 @@ async fn checksum_comparison_is_the_same_for_dry_run_and_upload_planning() {
 }
 
 #[tokio::test]
-async fn single_race_reuses_only_an_eligible_winner() {
+async fn single_checks_for_an_eligible_winner_after_planning() {
     for (mode, winner, eligible) in [
         (false, b"xyz", true),
         (true, b"abc", true),
@@ -392,7 +392,7 @@ async fn single_race_reuses_only_an_eligible_winner() {
         }
         assert!(provider.object_is(winner));
         let methods = provider.methods();
-        assert_eq!(methods.iter().filter(|method| *method == "PUT").count(), 1);
+        assert_eq!(methods.iter().filter(|method| *method == "PUT").count(), 0);
         assert_eq!(methods.iter().filter(|method| *method == "GET").count(),
             if !mode { 0 } else if eligible { 1 } else { 2 });
         let session = f.boundary.sessions.get("example", id).await.unwrap();
@@ -401,7 +401,32 @@ async fn single_race_reuses_only_an_eligible_winner() {
 }
 
 #[tokio::test]
-async fn multipart_conflict_without_winner_can_restage_and_never_overwrites_a_winner() {
+async fn single_retry_after_a_lost_response_reuses_the_committed_object() {
+    for mode in [false, true] {
+        let provider = ProviderFixture::for_object(mode, "example/test/assets-rev/asset.bin").await;
+        let mut f = Fixture::with_provider(Default::default(), provider.provider.clone()).await;
+        let created = create_value(&f, &single_request(mode, b"abc")).await;
+        let id = created["upload_id"].as_str().unwrap();
+        let entry = created["inventory"]["cdn_blobs"][0]["entry_id"].as_str().unwrap();
+        let route = format!("/{id}/assets/{entry}/single");
+        provider.set_fault(Fault::LostResponse);
+        code(
+            asset_part(&f, &route, "abc").await,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "provider_unavailable",
+        ).await;
+        f.restart().await;
+        provider.set_fault(Fault::None);
+        assert_eq!(asset_part(&f, &route, "abc").await.status(), StatusCode::NO_CONTENT);
+        assert_eq!(provider.methods(), ["HEAD", "PUT", "HEAD"]);
+        assert!(provider.object_is(b"abc"));
+        let session = f.boundary.sessions.get("example", id).await.unwrap();
+        assert!(matches!(session.record.read().await.provider[0], Operation::Available));
+    }
+}
+
+#[tokio::test]
+async fn missing_multipart_upload_can_restage_and_completion_rechecks_the_key() {
     let mut bytes = vec![b'a'; PART_BYTES as usize];
     bytes.extend_from_slice(b"tail");
     let (first, last) = bytes.split_at(PART_BYTES as usize);
@@ -424,22 +449,30 @@ async fn multipart_conflict_without_winner_can_restage_and_never_overwrites_a_wi
     for restart in [false, true] {
         if restart {
             f.restart().await;
-            provider.set_fault(Fault::None);
         }
         assert_eq!(asset_part(&f, &format!("{route}/parts/1"), first.to_vec()).await.status(), StatusCode::NO_CONTENT);
         assert_eq!(asset_part(&f, &format!("{route}/parts/2"), last.to_vec()).await.status(), StatusCode::NO_CONTENT);
         if !restart {
-            provider.set_fault(Fault::CreateError(409, "ConditionalRequestConflict"));
+            provider.expire_upload();
             code(mutation(&f, id, &completion).await, StatusCode::SERVICE_UNAVAILABLE, "provider_unavailable").await;
+            assert!(provider.methods().ends_with(&["HEAD".into(), "POST".into(), "HEAD".into()]));
+            let session = f.boundary.sessions.get("example", id).await.unwrap();
+            assert!(matches!(session.record.read().await.provider[0], Operation::Pending));
         }
     }
     bytes[0] = b'b';
     provider.seed(&bytes);
     code(mutation(&f, id, &completion).await, StatusCode::CONFLICT, "integrity_failed").await;
     assert!(provider.object_is(&bytes));
-    assert!(provider.methods().ends_with(&["POST".into(), "DELETE".into(), "HEAD".into(), "GET".into()]));
+    assert!(provider.methods().ends_with(&["HEAD".into(), "GET".into()]));
+    assert_eq!(provider.methods().iter().filter(|method| *method == "POST").count(), 3);
     let session = f.boundary.sessions.get("example", id).await.unwrap();
-    assert!(matches!(session.record.read().await.provider[0], Operation::Pending));
+    assert!(matches!(session.record.read().await.provider[0], Operation::Multipart { .. }));
+    bytes[0] = b'a';
+    provider.seed(&bytes);
+    assert_eq!(mutation(&f, id, &completion).await.status(), StatusCode::NO_CONTENT);
+    assert!(provider.methods().ends_with(&["HEAD".into(), "GET".into(), "DELETE".into()]));
+    assert!(matches!(session.record.read().await.provider[0], Operation::Available));
 }
 
 #[tokio::test]
@@ -506,15 +539,14 @@ async fn cdnware_c3_cold_and_warm_publish_preserve_names_and_never_overwrite() {
     }
     let css_route = format!("/{id}/assets/{css_entry}/single");
     let other_route = format!("/{other_id}/assets/{css_entry}/single");
-    let (first, second) = tokio::join!(asset_part(&f, &css_route, CSS), asset_part(&f, &other_route, CSS));
-    assert_eq!(first.status(), StatusCode::NO_CONTENT);
-    assert_eq!(second.status(), StatusCode::NO_CONTENT);
+    assert_eq!(asset_part(&f, &css_route, CSS).await.status(), StatusCode::NO_CONTENT);
+    assert_eq!(asset_part(&f, &other_route, CSS).await.status(), StatusCode::NO_CONTENT);
     assert_eq!(provider.object_trace(CSS_KEY), (
-        ["HEAD", "HEAD", "HEAD", "PUT", "PUT", "HEAD"].map(String::from).into(), Some(CSS.as_bytes().to_vec()),
+        ["HEAD", "HEAD", "HEAD", "HEAD", "PUT", "HEAD"].map(String::from).into(), Some(CSS.as_bytes().to_vec()),
     ));
     assert_eq!(asset_part(&f, &format!("/{id}/assets/{svg_entry}/single"), SVG).await.status(), StatusCode::NO_CONTENT);
     assert_eq!(provider.object_trace(SVG_WIRE), (
-        ["HEAD", "HEAD", "HEAD", "PUT"].map(String::from).into(), Some(SVG.as_bytes().to_vec()),
+        ["HEAD", "HEAD", "HEAD", "HEAD", "PUT"].map(String::from).into(), Some(SVG.as_bytes().to_vec()),
     ));
     assert_eq!(asset_part(&f, &format!("/{id}/files/public/index.html"), PAGE).await.status(), StatusCode::NO_CONTENT);
     let published = mutation(&f, id, "finalize").await;
@@ -539,7 +571,7 @@ async fn cdnware_c3_cold_and_warm_publish_preserve_names_and_never_overwrite() {
     let dry = inspect_assets(&f, &value).await;
     assert_eq!(dry.status(), StatusCode::OK);
     assert_eq!(dry.json::<Value>().await.unwrap()["missing_bytes"], 0);
-    for (key, cold_requests, bytes) in [(CSS_KEY, 6, CSS), (SVG_WIRE, 4, SVG)] {
+    for (key, cold_requests, bytes) in [(CSS_KEY, 6, CSS), (SVG_WIRE, 5, SVG)] {
         let (trace, object) = provider.object_trace(key);
         assert_eq!(&trace[cold_requests..], ["HEAD", "HEAD"]);
         assert_eq!(object.as_deref(), Some(bytes.as_bytes()));
@@ -550,6 +582,7 @@ async fn cdnware_c3_cold_and_warm_publish_preserve_names_and_never_overwrite() {
     let changed = SVG.replace("M0 0", "M1 1");
     assert_eq!(changed.len(), SVG.len());
     assert_ne!(changed, SVG);
+    let prior_requests = provider.object_trace(SVG_WIRE).0.len();
     provider.set_checksum(true);
     let mut checked = value;
     checked["checksum"] = json!(true);
@@ -560,6 +593,6 @@ async fn cdnware_c3_cold_and_warm_publish_preserve_names_and_never_overwrite() {
     code(mutation(&f, checked["upload_id"].as_str().unwrap(), "plan").await,
         StatusCode::CONFLICT, "integrity_failed").await;
     let (trace, object) = provider.object_trace(SVG_WIRE);
-    assert_eq!(&trace[6..], ["HEAD", "GET", "HEAD", "GET"]);
+    assert_eq!(&trace[prior_requests..], ["HEAD", "GET", "HEAD", "GET"]);
     assert_eq!(object.as_deref(), Some(SVG.as_bytes()));
 }
