@@ -25,3 +25,7 @@ sample-project/.scratch/
   `01-sample-task.md`.
 - Each task must be testable and fit within a single context window.
 - Keep ticket files local; `.scratch/` is ignored by Git.
+
+# Rules
+
+* Do not bump protocol version without explicit permission

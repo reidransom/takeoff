@@ -95,20 +95,48 @@ Don't combine `--no-cdn` with `--cdn-prefix`, or `--directory` with a positional
 directory. You can also use `takeoff push`; put its options after `push`.
 Don't mix root deployment options with a subcommand.
 
-Save overrides in `./project.toml`, outside built output. For example:
+## Multiple deployment targets
+
+Define named environments in `./project.toml`, outside built output:
 
 ```toml
 [takeoff.default]
+url = "https://prod.example.com/"
+site = "my-project"
 branch = "live"
+
 [takeoff.dev]
+url = "https://dev.example.com/"
+site = "my-project"
 branch = "preview"
-api_key_env = "TAKEOFF_DEV_TOKEN"
+api_key_env = "DEV_API_TOKEN"
 ```
 
-Tables accept `url`, `site`, `branch`, `directory`, `cdn_prefixes` (`[]` disables CDN),
-and `api_key_env`: a required token variable name, with no CLI flag or fallback.
-Omit it to use `DASH_API_TOKEN`, then credential `api_key`. Missing non-default
-environments and obsolete `[tool.takeoff]` fail; see [USAGE.md](USAGE.md#command-options).
+`takeoff` selects `default`; `--target dev` selects `dev`. Each environment is
+independent: omitted settings use builtins, not values from `default`.
+The website and publication branch must already exist and be enabled in Dash.
+
+```bash
+takeoff --dry-run                # Preview default/prod.
+takeoff                         # Publish default/prod.
+takeoff --target dev --dry-run   # Preview dev.
+takeoff --target dev             # Publish dev.
+takeoff releases --target dev    # Inspect dev releases.
+```
+
+Set `DEV_API_TOKEN` to the dev instance's API key before using `dev`.
+Configured `api_key_env` variables are required: missing, empty, or invalid
+values fail without fallback. Without `api_key_env`, Takeoff uses
+`DASH_API_TOKEN`, then `api_key` from the credentials file. Keep secrets out
+of `project.toml` and built output; store only the variable name there.
+
+`--target` selects the environment; `--branch` selects the publication branch
+within that environment. CLI flags override its settings. Omit `branch` to
+use the current Git branch; outside Git or in detached HEAD, set it explicitly.
+
+Tables accept `url`, `site`, `branch`, `directory`, `cdn_prefixes` (`[]` disables
+CDN), and `api_key_env`. Missing non-default environments and obsolete
+`[tool.takeoff]` fail; see [USAGE.md](USAGE.md#command-options) for branch limits.
 
 A successful push prints `published`. Later pushes upload only missing content.
 Files you remove disappear from the new release. Everything in the output
