@@ -129,17 +129,28 @@ pub fn status(
         outcome,
     ))
 }
+
+pub struct RecoveryRequest<'a> {
+    pub branch: &'a str,
+    pub operation_id: &'a str,
+    pub deploy_id: &'a str,
+    pub manifest_id: &'a str,
+}
+
 /// Explicit recovery only; no scan, creation, generation rebase or replacement ID.
 pub fn recover(
     url: &str,
     site: &str,
-    branch: &str,
-    id: &str,
-    deploy_id: &str,
-    manifest_id: &str,
+    request: &RecoveryRequest<'_>,
     api_key_env: Option<&str>,
     target: Option<&str>,
 ) -> Result<OperationResult, PushError> {
+    let RecoveryRequest {
+        branch,
+        operation_id: id,
+        deploy_id,
+        manifest_id,
+    } = *request;
     identifier(id)?;
     identifier(deploy_id)?;
     validate_digest(manifest_id).map_err(|e| PushError::new("Dash", e))?;

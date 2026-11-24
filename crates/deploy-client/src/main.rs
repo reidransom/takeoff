@@ -182,10 +182,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 print_json(&operations::recover(
                     &c.url,
                     &c.site,
-                    &c.branch,
-                    &publication.to_string(),
-                    &args.deploy.expect("required deploy").to_string(),
-                    args.manifest.as_deref().expect("required manifest"),
+                    &operations::RecoveryRequest {
+                        branch: &c.branch,
+                        operation_id: &publication.to_string(),
+                        deploy_id: &args.deploy.expect("required deploy").to_string(),
+                        manifest_id: args.manifest.as_deref().expect("required manifest"),
+                    },
                     c.api_key_env.as_deref(),
                     c.target.as_deref(),
                 )?)?;

@@ -147,14 +147,12 @@ pub async fn single(
     };
     let temp = streaming::receive_for_session(&session, &record, body, &entry, &spool).await?;
     // Only an unplanned or interrupted PUT needs another existence decision.
-    if matches!(record.provider[i], Operation::Single { .. })
+    let needs_existence_check = matches!(record.provider[i], Operation::Single { .. })
         || matches!(record.provider[i], Operation::Pending)
-            && !record.planned_provider_keys.contains(&blob.key)
-    {
-        if state.provider.exists(&blob).await? {
-            checkpoint(&session, &mut record, i, Operation::Available)?;
-            return Ok(StatusCode::NO_CONTENT);
-        }
+            && !record.planned_provider_keys.contains(&blob.key);
+    if needs_existence_check && state.provider.exists(&blob).await? {
+        checkpoint(&session, &mut record, i, Operation::Available)?;
+        return Ok(StatusCode::NO_CONTENT);
     }
     match &record.provider[i] {
         Operation::Pending => checkpoint(
