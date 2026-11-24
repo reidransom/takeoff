@@ -947,6 +947,34 @@ boundaries. Full HTTP byte/MIME/privacy assertions reuse the
 shared website helpers. Actual attached execution still depends on the external
 Dash prerequisites above.
 
+The checked-in cdnware C3 snapshot and loopback provider exercise the transfer
+cutover without cloud credentials:
+
+```sh
+cargo test --locked -p deploy-client source::tests
+cargo test --locked -p deploy-server authenticated_uploads::tests::transfer_tests
+```
+
+The C3 test compares prepared basenames, decoded object keys, and escaped public
+URLs with cdnware's manifest and rewritten references. The fixture observes two
+conditional PUT attempts for the raced stylesheet (one creation and one reuse),
+one PUT for the escaped SVG, and only HEADs during warm publish and default
+dry-run. The scanner emits no default asset digests even when the bytes change
+under the same basename. Checksum planning and dry-run reject the changed SVG
+after HEAD and streamed GET of the original. Companion cases cover part receipts,
+multipart completion conflicts, and restart in both verification modes.
+
+These tests confirm Takeoff's requests, not DigitalOcean Spaces behavior. The
+[Spaces API reference](https://docs.digitalocean.com/reference/api/spaces/)
+lists `If-None-Match` for object reads but not for `PutObject` or
+`CompleteMultipartUpload`, and describes `x-amz-content-sha256` as a required
+payload hash for SigV4. It does not establish support for atomic conditional
+create on either write or Authorization-header `UNSIGNED-PAYLOAD` without asset
+checksums on PUT and `UploadPart`. Historical Spaces uploads do not prove these
+semantics. Confirm them against the supported provider before release, including
+that a losing write cannot replace the winning bytes. No provider operation
+was performed in the local proof.
+
 Takeoff always hashes site files and fingerprints both the transfer inventory
 and the publication manifest. CDN transfer routes use stable entry IDs derived
 from authorized keys, not asset bytes or inventory position. CDN reuse is

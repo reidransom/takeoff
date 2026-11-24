@@ -14,6 +14,7 @@ use tokio::task::JoinHandle;
 
 const SECRET: &str = "synthetic-service-secret-longer-than-32-characters";
 struct Policy {
+    storage_policy: Mutex<Option<Value>>,
     denied: AtomicBool,
     generation: AtomicU64,
     fault: Mutex<Option<(StatusCode, String)>>,
@@ -88,7 +89,10 @@ async fn authorize(
     } else {
         1
     };
-    Json(json!({"version":1,"user_id":user_id,"website_id":if site == "example" {3}else{4},"website":site,"branch":body["branch"],"action":body["action"],"deploy_id":body["deploy_id"],"expected_generation":policy.generation.load(Ordering::SeqCst),"token_expires_at":"2026-11-12T21:02:03.123456Z","storage_policy":{"environment":"test","cdn_base_url":format!("http://127.0.0.1:9/{site}/test/assets-rev/")}})).into_response()
+    let storage_policy = policy.storage_policy.lock().unwrap().clone().unwrap_or_else(|| {
+        json!({"environment":"test","cdn_base_url":format!("http://127.0.0.1:9/{site}/test/assets-rev/")})
+    });
+    Json(json!({"version":1,"user_id":user_id,"website_id":if site == "example" {3}else{4},"website":site,"branch":body["branch"],"action":body["action"],"deploy_id":body["deploy_id"],"expected_generation":policy.generation.load(Ordering::SeqCst),"token_expires_at":"2026-11-12T21:02:03.123456Z","storage_policy":storage_policy})).into_response()
 }
 async fn publication(State(policy): State<Arc<Policy>>, headers: HeaderMap) -> Response {
     assert_eq!(headers["x-website-protocol-version"], "1");
@@ -166,6 +170,7 @@ impl Fixture {
     async fn with_provider(limits: crate::limits::Limits, provider: Arc<crate::provider::Provider>) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let policy = Arc::new(Policy {
+            storage_policy: Mutex::new(None),
             denied: AtomicBool::new(false),
             generation: AtomicU64::new(0),
             fault: Mutex::new(None),

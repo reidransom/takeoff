@@ -441,3 +441,125 @@ async fn multipart_conflict_without_winner_can_restage_and_never_overwrites_a_wi
     let session = f.boundary.sessions.get("example", id).await.unwrap();
     assert!(matches!(session.record.read().await.provider[0], Operation::Pending));
 }
+
+#[tokio::test]
+async fn cdnware_c3_cold_and_warm_publish_preserve_names_and_never_overwrite() {
+    // Byte-for-byte snapshot of cdnware C3's production output and manifest.
+    const PAGE: &str = include_str!("../../../tests/fixtures/cdnware-c3/prod/index.html");
+    const CSS: &str = include_str!("../../../tests/fixtures/cdnware-c3/prod/published-local/app.3cf756ee.css");
+    const SVG: &str = include_str!("../../../tests/fixtures/cdnware-c3/prod/published-local/é 100%+#.67f58366.svg");
+    const CSS_KEY: &str = "example/prod/public/app.3cf756ee.css";
+    const SVG_KEY: &str = "example/prod/public/é 100%+#.67f58366.svg";
+    const SVG_WIRE: &str = "example/prod/public/%C3%A9%20100%25%2B%23.67f58366.svg";
+    let manifest: Value = serde_json::from_str(include_str!("../../../tests/fixtures/cdnware-c3/prod.json")).unwrap();
+    let css_url = &manifest["/assets/css/nested/app.css"];
+    let svg_url = &manifest["/assets/img/é 100%+#.svg"];
+    assert!(PAGE.contains(css_url.as_str().unwrap()));
+    assert!(CSS.contains(&format!("{}#part", svg_url.as_str().unwrap())));
+
+    let provider = ProviderFixture::for_objects(false, &[(CSS_KEY, CSS_KEY), (SVG_KEY, SVG_WIRE)]).await;
+    let f = Fixture::with_provider(Default::default(), provider.provider.clone()).await;
+    f.policy.publish_success.store(true, Ordering::SeqCst);
+    *f.policy.storage_policy.lock().unwrap() = Some(json!({
+        "environment":"prod","cdn_base_url":"https://cdn.invalid/example/prod/public/"
+    }));
+    let value = json!({
+        "version":1,"branch":"main",
+        "files":[{"role":"public","path":"index.html","size":PAGE.len(),"sha256":format!("{:x}", Sha256::digest(PAGE))}],
+        "cdn_blobs":[
+            {"path":"published-local/app.3cf756ee.css","size":CSS.len(),"content_type":"text/css"},
+            {"path":"published-local/é 100%+#.67f58366.svg","size":SVG.len(),"content_type":"image/svg+xml"}
+        ]
+    });
+    let dry = inspect_assets(&f, &value).await;
+    assert_eq!(dry.status(), StatusCode::OK);
+    assert_eq!(dry.json::<Value>().await.unwrap()["missing_bytes"], PAGE.len() + CSS.len() + SVG.len());
+    assert!(f.boundary.sessions.entries.lock().await.is_empty());
+    for key in [CSS_KEY, SVG_WIRE] {
+        assert_eq!(provider.object_trace(key), (vec!["HEAD".into()], None));
+    }
+
+    let cold = create_value(&f, &value).await;
+    let contender = create_value(&f, &value).await;
+    let id = cold["upload_id"].as_str().unwrap();
+    let other_id = contender["upload_id"].as_str().unwrap();
+    assert_eq!(cold["inventory"]["checksum"], false);
+    for (blob, key, url) in [
+        (&cold["inventory"]["cdn_blobs"][0], CSS_KEY, css_url),
+        (&cold["inventory"]["cdn_blobs"][1], SVG_KEY, svg_url),
+    ] {
+        assert_eq!(blob["key"], key);
+        assert_eq!(&blob["url"], url);
+        assert!(blob.get("sha256").is_none());
+        assert!(blob.get("parts_sha256").is_none());
+    }
+    let css_entry = cold["inventory"]["cdn_blobs"][0]["entry_id"].as_str().unwrap();
+    let svg_entry = cold["inventory"]["cdn_blobs"][1]["entry_id"].as_str().unwrap();
+    assert_eq!(contender["inventory"]["cdn_blobs"][0]["entry_id"], css_entry);
+    for upload_id in [id, other_id] {
+        let plan = mutation(&f, upload_id, "plan").await;
+        assert_eq!(plan.status(), StatusCode::OK);
+        let plan: Value = plan.json().await.unwrap();
+        assert_eq!(plan["missing_files"].as_array().unwrap().len(), 1);
+        assert_eq!(plan["provider"][0]["state"], "pending");
+        assert_eq!(plan["provider"][1]["state"], "pending");
+    }
+    let css_route = format!("/{id}/assets/{css_entry}/single");
+    let other_route = format!("/{other_id}/assets/{css_entry}/single");
+    let (first, second) = tokio::join!(asset_part(&f, &css_route, CSS), asset_part(&f, &other_route, CSS));
+    assert_eq!(first.status(), StatusCode::NO_CONTENT);
+    assert_eq!(second.status(), StatusCode::NO_CONTENT);
+    assert_eq!(provider.object_trace(CSS_KEY), (
+        ["HEAD", "HEAD", "HEAD", "PUT", "PUT", "HEAD"].map(String::from).into(), Some(CSS.as_bytes().to_vec()),
+    ));
+    assert_eq!(asset_part(&f, &format!("/{id}/assets/{svg_entry}/single"), SVG).await.status(), StatusCode::NO_CONTENT);
+    assert_eq!(provider.object_trace(SVG_WIRE), (
+        ["HEAD", "HEAD", "HEAD", "PUT"].map(String::from).into(), Some(SVG.as_bytes().to_vec()),
+    ));
+    assert_eq!(asset_part(&f, &format!("/{id}/files/public/index.html"), PAGE).await.status(), StatusCode::NO_CONTENT);
+    let published = mutation(&f, id, "finalize").await;
+    assert_eq!(published.status(), StatusCode::OK);
+    let published: Value = published.json().await.unwrap();
+    assert_eq!(published["publication"]["state"], "committed");
+    assert_eq!(published["publication"]["manifest"]["assets"], json!([svg_url, css_url]));
+
+    let warm = create_value(&f, &value).await;
+    let warm_id = warm["upload_id"].as_str().unwrap();
+    let plan = mutation(&f, warm_id, "plan").await;
+    assert_eq!(plan.status(), StatusCode::OK);
+    let plan: Value = plan.json().await.unwrap();
+    assert_eq!(plan["missing_files"], json!([]));
+    for entry in plan["provider"].as_array().unwrap() {
+        assert_eq!(entry["state"], "verified");
+    }
+    let published = mutation(&f, warm_id, "finalize").await;
+    assert_eq!(published.status(), StatusCode::OK);
+    assert_eq!(published.json::<Value>().await.unwrap()["publication"]["state"], "committed");
+
+    let dry = inspect_assets(&f, &value).await;
+    assert_eq!(dry.status(), StatusCode::OK);
+    assert_eq!(dry.json::<Value>().await.unwrap()["missing_bytes"], 0);
+    for (key, cold_requests, bytes) in [(CSS_KEY, 6, CSS), (SVG_WIRE, 4, SVG)] {
+        let (trace, object) = provider.object_trace(key);
+        assert_eq!(&trace[cold_requests..], ["HEAD", "HEAD"]);
+        assert_eq!(object.as_deref(), Some(bytes.as_bytes()));
+    }
+
+    // Same-size different bytes produce the identical default request and are
+    // skipped above. Checksum mode carries the changed digest and rejects it.
+    let changed = SVG.replace("M0 0", "M1 1");
+    assert_eq!(changed.len(), SVG.len());
+    assert_ne!(changed, SVG);
+    provider.set_checksum(true);
+    let mut checked = value;
+    checked["checksum"] = json!(true);
+    checked["cdn_blobs"][0]["sha256"] = json!(format!("{:x}", Sha256::digest(CSS)));
+    checked["cdn_blobs"][1]["sha256"] = json!(format!("{:x}", Sha256::digest(changed)));
+    code(inspect_assets(&f, &checked).await, StatusCode::CONFLICT, "integrity_failed").await;
+    let checked = create_value(&f, &checked).await;
+    code(mutation(&f, checked["upload_id"].as_str().unwrap(), "plan").await,
+        StatusCode::CONFLICT, "integrity_failed").await;
+    let (trace, object) = provider.object_trace(SVG_WIRE);
+    assert_eq!(&trace[6..], ["HEAD", "GET", "HEAD", "GET"]);
+    assert_eq!(object.as_deref(), Some(SVG.as_bytes()));
+}

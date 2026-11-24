@@ -223,4 +223,48 @@ mod tests {
         options.branch = "main".into();
         assert_eq!(scan(root.path(), &options).unwrap().branch, "main");
     }
+
+    #[test]
+    fn cdnware_c3_default_scan_ignores_a_same_name_same_length_change() {
+        const FIXTURE: &str = "../deploy-server/tests/fixtures/cdnware-c3/prod";
+        const SVG: &str = "published-local/é 100%+#.67f58366.svg";
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join(FIXTURE);
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("published-local")).unwrap();
+        for name in ["index.html", "published-local/app.3cf756ee.css", SVG] {
+            std::fs::copy(fixture.join(name), root.path().join(name)).unwrap();
+        }
+        let mut options = PushOptions {
+            site: "example".into(),
+            branch: "main".into(),
+            cdn_prefixes: vec!["published-local/".into()],
+            checksum: false,
+            concurrency: 1,
+            api_key_env: None,
+            target: None,
+        };
+        let unsigned = scan(root.path(), &options).unwrap();
+        assert_eq!(unsigned.files.len(), 1);
+        assert_eq!(unsigned.cdn_blobs.len(), 2);
+        assert!(unsigned.cdn_blobs.iter().all(|asset|
+            asset.sha256.is_none() && asset.parts_sha256.is_empty()));
+        options.checksum = true;
+        let original = scan(root.path(), &options).unwrap();
+
+        let path = root.path().join(SVG);
+        let svg = std::fs::read_to_string(&path).unwrap();
+        let changed = svg.replace("M0 0", "M1 1");
+        assert_ne!(changed, svg);
+        std::fs::write(path, changed.as_bytes()).unwrap();
+        let checked = scan(root.path(), &options).unwrap();
+        let digest = format!("{:x}", Sha256::digest(changed));
+        assert_eq!(checked.cdn_blobs[1].path, SVG);
+        assert_eq!(checked.cdn_blobs[1].sha256.as_deref(), Some(digest.as_str()));
+        assert_ne!(checked.cdn_blobs[1].sha256, original.cdn_blobs[1].sha256);
+        options.checksum = false;
+        assert_eq!(
+            serde_json::to_value(scan(root.path(), &options).unwrap()).unwrap(),
+            serde_json::to_value(unsigned).unwrap(),
+        );
+    }
 }

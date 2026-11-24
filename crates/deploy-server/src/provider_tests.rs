@@ -57,7 +57,9 @@ fn response(status: u16, headers: &[(&str, &str)], body: impl Into<AxumBody>) ->
     }
     builder.body(body.into()).unwrap()
 }
-async fn handle(State(shared): State<Arc<Mutex<FixtureState>>>, request: Request) -> AxumResponse {
+type Objects = Arc<BTreeMap<String, Arc<Mutex<FixtureState>>>>;
+
+async fn handle(State(objects): State<Objects>, request: Request) -> AxumResponse {
     let (parts, body) = request.into_parts();
     let body = to_bytes(body, PART_BYTES as usize + 65536).await.unwrap();
     let url = Url::parse(&format!(
@@ -66,8 +68,10 @@ async fn handle(State(shared): State<Arc<Mutex<FixtureState>>>, request: Request
         parts.uri
     ))
     .unwrap();
-    let mut state = shared.lock().unwrap();
-    assert_eq!(url.path(), format!("/bucket/{}", state.key));
+    let wire_key = url.path().strip_prefix("/bucket/").unwrap();
+    let mut state = objects.get(wire_key)
+        .unwrap_or_else(|| panic!("unexpected provider key: {wire_key}"))
+        .lock().unwrap();
     assert!(!url.as_str().contains(ACCESS));
     assert!(!url.as_str().contains(SECRET));
     assert!(!parts.headers.contains_key("cookie"));
@@ -323,6 +327,7 @@ async fn handle(State(shared): State<Arc<Mutex<FixtureState>>>, request: Request
 pub(crate) struct Fixture {
     pub(crate) provider: Arc<Provider>,
     shared: Arc<Mutex<FixtureState>>,
+    objects: Objects,
     task: tokio::task::JoinHandle<()>,
 }
 impl Drop for Fixture {
@@ -336,21 +341,29 @@ impl Fixture {
     }
 
     pub(crate) async fn for_object(checksum: bool, key: &str) -> Self {
+        Self::for_objects(checksum, &[(key, key)]).await
+    }
+
+    pub(crate) async fn for_objects(checksum: bool, keys: &[(&str, &str)]) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}/", listener.local_addr().unwrap());
         let provider = Arc::new(Provider::from_environment(configuration(endpoint), environment).unwrap());
-        let shared = Arc::new(Mutex::new(FixtureState {
-            key: key.into(),
-            checksum,
-            ..Default::default()
-        }));
-        let app = Router::new().fallback(handle).with_state(shared.clone());
+        let objects = Arc::new(keys.iter().map(|&(key, wire_key)| {
+            (wire_key.to_owned(), Arc::new(Mutex::new(FixtureState {
+                key: key.into(),
+                checksum,
+                ..Default::default()
+            })))
+        }).collect::<BTreeMap<_, _>>());
+        let shared = objects[keys[0].1].clone();
+        let app = Router::new().fallback(handle).with_state(objects.clone());
         let task = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
         Self {
             provider,
             shared,
+            objects,
             task,
         }
     }
@@ -370,6 +383,17 @@ impl Fixture {
 
     pub(crate) fn methods(&self) -> Vec<String> {
         self.shared.lock().unwrap().methods.clone()
+    }
+
+    pub(crate) fn object_trace(&self, wire_key: &str) -> (Vec<String>, Option<Vec<u8>>) {
+        let state = self.objects[wire_key].lock().unwrap();
+        (state.methods.clone(), state.object.as_ref().map(|object| object.bytes.clone()))
+    }
+
+    pub(crate) fn set_checksum(&self, checksum: bool) {
+        for state in self.objects.values() {
+            state.lock().unwrap().checksum = checksum;
+        }
     }
 
     pub(crate) fn set_fault(&self, fault: Fault) {
