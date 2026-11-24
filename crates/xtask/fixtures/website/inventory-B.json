@@ -11,27 +11,22 @@
       "sha256": "5064de7d1553eb60bd777bba8d10b2ff390408a5c991bbf57fe01417b5e837dd",
       "size": 16777216
     },
-    "assets/cdn/aliases/small.bin": {
-      "route": "cdn",
-      "sha256": "2c8fee7bde4fc9cc2f7622be78b61bb180bfb638e7a3c439f8c24dd612bb10b9",
-      "size": 1024
-    },
     "assets/cdn/exact-16m.bin": {
       "route": "cdn",
       "sha256": "7b5dfde28009c7bab1dcf847bd903cb0acc4bf8cf0d8446c504ae138e994855e",
       "size": 16777216
     },
-    "assets/cdn/multipart.bin": {
+    "assets/cdn/multipart-B.bin": {
       "route": "cdn",
       "sha256": "59d30028496064d5e676b3aa34e722185650aa58d3d2d125f0866179563b0f16",
       "size": 16777217
     },
-    "assets/cdn/renamed-small.bin": {
+    "assets/cdn/renamed-small-B.bin": {
       "route": "cdn",
       "sha256": "2c8fee7bde4fc9cc2f7622be78b61bb180bfb638e7a3c439f8c24dd612bb10b9",
       "size": 1024
     },
-    "assets/cdn/small.bin": {
+    "assets/cdn/small-B.bin": {
       "route": "cdn",
       "sha256": "2c8fee7bde4fc9cc2f7622be78b61bb180bfb638e7a3c439f8c24dd612bb10b9",
       "size": 1024
@@ -93,8 +88,8 @@
     },
     "downloads.html": {
       "route": "site",
-      "sha256": "53f13c07f275299e5c73f8c3d29091312b354ed46b59d08c5ed37d9a4dbf02de",
-      "size": 2806
+      "sha256": "1e3303983d2b052775924083e0f27dfcce932eb0ee8a4a30cd5be5ee3630b25e",
+      "size": 2618
     },
     "favicon.svg": {
       "route": "site",

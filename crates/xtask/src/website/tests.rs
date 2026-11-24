@@ -31,7 +31,10 @@ fn exact_revision_bytes_inventories_and_canonical_json() {
             expected["files"],
             "{revision}"
         );
-        assert_eq!(files.len(), 24);
+        assert_eq!(files.len(), 23);
+        let mark = if revision == "A" { "A" } else { "B" };
+        let multipart = format!("assets/cdn/multipart-{mark}.bin");
+        let label = format!("takeoff-multipart-{mark}");
         for (path, label, size) in [
             (
                 "assets/boundaries/site-exact-16m.bin",
@@ -39,15 +42,7 @@ fn exact_revision_bytes_inventories_and_canonical_json() {
                 LIMIT,
             ),
             ("assets/cdn/exact-16m.bin", "takeoff-cdn-boundary", LIMIT),
-            (
-                "assets/cdn/multipart.bin",
-                if revision == "A" {
-                    "takeoff-multipart-A"
-                } else {
-                    "takeoff-multipart-B"
-                },
-                LIMIT + 1,
-            ),
+            (multipart.as_str(), label.as_str(), LIMIT + 1),
         ] {
             let block = format!("{label}\n").into_bytes();
             let bytes = &files[path];
@@ -57,12 +52,8 @@ fn exact_revision_bytes_inventories_and_canonical_json() {
             }
         }
         assert_eq!(
-            actual["assets/cdn/small.bin"],
-            actual["assets/cdn/aliases/small.bin"]
-        );
-        assert_eq!(
-            actual["assets/cdn/small.bin"],
-            actual["assets/cdn/renamed-small.bin"]
+            actual[&format!("assets/cdn/small-{mark}.bin")],
+            actual[&format!("assets/cdn/renamed-small-{mark}.bin")]
         );
         assert_eq!(actual["assets/site/empty.txt"]["size"], 0);
         let duplicate = if revision == "rename" {
@@ -215,18 +206,14 @@ fn generated_tree_replacement_transitions_and_rename_reuse() {
                 .collect();
             assert_eq!(
                 changed,
-                BTreeSet::from([
-                    "index.html",
-                    "assets/site/data.json",
-                    "downloads.html",
-                    "assets/cdn/small.bin",
-                    "assets/cdn/aliases/small.bin",
-                    "assets/cdn/renamed-small.bin",
-                    "assets/cdn/multipart.bin"
-                ])
+                BTreeSet::from(["index.html", "assets/site/data.json", "downloads.html"])
             );
             assert!(!result.contains_key("obsolete.html"));
             assert!(result.contains_key("new.html"));
+            for basename in ["small", "renamed-small", "multipart"] {
+                assert!(!result.contains_key(&format!("assets/cdn/{basename}-A.bin")));
+                assert!(result.contains_key(&format!("assets/cdn/{basename}-B.bin")));
+            }
         }
         if revision == "rename" {
             assert_eq!(
@@ -259,7 +246,7 @@ fn pristine_checkout_adoption_requires_every_small_file_and_all_or_no_binaries()
             reference_inventory(revision)
         );
     }
-    fs::remove_file(root.join("assets/cdn/small.bin")).unwrap();
+    fs::remove_file(root.join("assets/cdn/small-B.bin")).unwrap();
     assert!(generate(&root, "A", &output).is_err());
     fs::remove_dir_all(&root).unwrap();
     small_tree(&root, "A");
@@ -351,7 +338,7 @@ fn rejects_destination_inventory_and_nested_symlinks_including_dangling_ancestor
         .is_symlink());
 }
 #[test]
-fn shared_assertions_check_mime_hashes_and_canonical_aliases() {
+fn shared_assertions_check_mime_hashes_and_prepared_basenames() {
     let expected = reference_inventory("A");
     let bytes = b"Identical site bytes, distinct paths.\n";
     check_bytes(
@@ -375,10 +362,17 @@ fn shared_assertions_check_mime_hashes_and_canonical_aliases() {
         "text/plain"
     )
     .is_err());
-    let assets:Vec<_>=expected.iter().filter(|(_,item)|item["route"]=="cdn").map(|(path,item)|json!({"path":path,"key":format!("{}-{}",item["sha256"].as_str().unwrap(),Path::new(path).file_name().unwrap().to_string_lossy()),"url":"http://127.0.0.1/canonical"})).collect();
+    let assets: Vec<_> = expected
+        .iter()
+        .filter(|(_, item)| item["route"] == "cdn")
+        .map(|(path, _)| {
+            let basename = path.rsplit('/').next().unwrap();
+            json!({"path":path,"key":format!("namespace/{basename}"),"url":format!("http://127.0.0.1/assets/{}", encode(basename))})
+        })
+        .collect();
     check_assets(&expected, &assets).unwrap();
     let mut broken = assets.clone();
     broken[0]["key"] = json!("different");
     assert!(check_assets(&expected, &broken).is_err());
-    assert!(check_assets(&expected, &assets[..4]).is_err());
+    assert!(check_assets(&expected, &assets[..3]).is_err());
 }

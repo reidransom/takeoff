@@ -15,14 +15,14 @@ fn state() -> State {
 }
 
 #[test]
-fn dry_comparison_counts_content_identity_and_basename_not_paths() {
+fn dry_comparison_counts_site_content_and_cdn_basenames() {
     let a = inventory(&contents("A").unwrap());
     let b = inventory(&contents("B").unwrap());
     let rename = inventory(&contents("rename").unwrap());
     let mut known = Known::default();
     let (site, cdn) = known.missing(&a);
     assert_eq!(site.len(), 18);
-    assert_eq!(site.values().sum::<u64>(), 16_786_522);
+    assert_eq!(site.values().sum::<u64>(), 16_786_334);
     assert_eq!(cdn.len(), 4);
     assert_eq!(cdn.values().sum::<u64>(), 33_556_481);
     known.retain(&a);
@@ -30,8 +30,11 @@ fn dry_comparison_counts_content_identity_and_basename_not_paths() {
         known.comparison(&a, &a),
         json!({"version":1,"added":[],"removed":[],"changed":[],"missing_bytes":0})
     );
+    let mut same_key = a.clone();
+    same_key.get_mut("assets/cdn/small-A.bin").unwrap()["sha256"] = json!("different");
+    assert!(known.missing(&same_key).1.is_empty());
     let comparison = known.comparison(&a, &b);
-    assert_eq!(comparison["missing_bytes"], 16_784_104u64);
+    assert_eq!(comparison["missing_bytes"], 16_783_916u64);
     assert!(comparison["added"]
         .as_array()
         .unwrap()
@@ -42,12 +45,12 @@ fn dry_comparison_counts_content_identity_and_basename_not_paths() {
         .contains(&json!("obsolete.html")));
     let (site, cdn) = known.missing(&b);
     assert_eq!(site.len(), 4);
-    assert_eq!(site.values().sum::<u64>(), 4_839);
+    assert_eq!(site.values().sum::<u64>(), 4_651);
     assert_eq!(cdn.values().sum::<u64>(), 16_779_265);
     known.retain(&b);
     let (site, cdn) = known.missing(&rename);
     assert_eq!(site.len(), 1);
-    assert_eq!(site.values().sum::<u64>(), 2_818);
+    assert_eq!(site.values().sum::<u64>(), 2_630);
     assert!(site.contains_key(rename["downloads.html"]["sha256"].as_str().unwrap()));
     assert!(cdn.is_empty());
     assert!(known.site.contains(
@@ -118,8 +121,8 @@ fn rollback_rejects_uploads_history_mutations_and_generation_races() {
 #[test]
 fn measured_trace_rejects_discovery_upload_diagnostic_confusion() {
     let cdn = BTreeMap::from([
-        (("small.bin".into(), "a".into()), 1),
-        (("multipart.bin".into(), "b".into()), LIMIT as u64 + 1),
+        ("small.bin".into(), 1),
+        ("multipart.bin".into(), LIMIT as u64 + 1),
     ]);
     let http = vec![json!({"route":"cdn"}), json!({"route":"site"})];
     let trace = json!({"single_PUT":1,"multipart_create":1,"multipart_part":2,"multipart_complete":1,
@@ -179,12 +182,8 @@ fn publication_checks_real_envelopes_and_rejects_private_leaks_and_wrong_account
     let assets: Vec<_> = expected
         .iter()
         .filter(|(_, v)| v["route"] == "cdn")
-        .map(|(path, v)| {
-            let key = format!(
-                "{}-{}",
-                v["sha256"].as_str().unwrap(),
-                Path::new(path).file_name().unwrap().to_str().unwrap()
-            );
+        .map(|(path, _)| {
+            let key = format!("assets/{}", path.rsplit('/').next().unwrap());
             json!({"path":path,"key":key,"url":format!("https://cdn.invalid/{key}")})
         })
         .collect();

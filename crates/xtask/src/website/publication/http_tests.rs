@@ -27,11 +27,7 @@ impl Edge {
         let mut assets = Vec::new();
         for (path, data) in source {
             if path.starts_with(CDN_PREFIX) {
-                let key = format!(
-                    "canonical/{}-{}",
-                    digest(&data),
-                    Path::new(&path).file_name().unwrap().to_str().unwrap()
-                );
+                let key = format!("canonical/{}", path.rsplit('/').next().unwrap());
                 assets
                     .push(json!({"path":path,"key":key,"url":format!("{origin}/{}",encode(&key))}));
                 served.insert(
@@ -120,7 +116,7 @@ fn real_http_checks_public_private_removed_index_canonical_bytes_and_header_isol
     headers.insert("x-site-only", "private-site-marker".parse().unwrap());
     headers.insert("authorization", "Bearer private-token".parse().unwrap());
     let checked = check_http(&client, &edge.origin, &headers, &expected, &edge.assets).unwrap();
-    assert_eq!(checked.iter().filter(|r| r["route"] == "cdn").count(), 5);
+    assert_eq!(checked.iter().filter(|r| r["route"] == "cdn").count(), 4);
     for path in [
         "project.toml",
         "public/index.html",

@@ -35,7 +35,7 @@ fn unquote(path: &str) -> String {
 }
 
 #[test]
-fn published_http_checks_aliases_mime_encoded_paths_privacy_and_digest() {
+fn published_http_checks_canonical_assets_mime_encoded_paths_privacy_and_digest() {
     let (descriptor, expected, _, _) = super::observation();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -144,7 +144,7 @@ fn published_http_checks_aliases_mime_encoded_paths_privacy_and_digest() {
         reqwest::header::HeaderValue::from_static("Bearer site-only"),
     );
     let checked = check_http(&client, &origin, &headers, &expected, &assets).unwrap();
-    assert_eq!(checked.iter().filter(|r| r["route"] == "cdn").count(), 5);
+    assert_eq!(checked.iter().filter(|r| r["route"] == "cdn").count(), 4);
     assert!(checked
         .iter()
         .any(|r| r["path"] == "assets/site/names/café 100%.txt" && r["status"] == 200));

@@ -66,8 +66,9 @@ after Dash returns a matching manifest and durable `committed` / `succeeded`
 outcome. Transfer completion alone is not success; takeoffd does not publish.
 
 The final line identifies the site, branch, committed release, authoritative
-live URL, and distinct CDN objects uploaded versus reused. Reuse means exact-key
-HEAD existence, not remote integrity verification. The URL comes from existing
+live URL, and distinct CDN objects uploaded versus reused. By default reuse
+means exact-key HEAD existence, not remote integrity verification; use
+`takeoff push --checksum` to verify asset bytes. The live URL comes from existing
 authenticated website metadata before any upload is created; it is not inferred
 from a hostname or checked by extra CDN requests. Takeoff publishes prepared
 bytes unchanged: it never runs a builder, cdnware, or an HTML alignment pass.
@@ -77,8 +78,8 @@ New CDN objects are created with a signed `x-amz-acl: public-read` header on
 single-object PUT and multipart initiation. This grants anonymous asset delivery
 while retaining the owner's full control; private website inputs do not use this
 CDN upload path. The provider account must permit this object ACL.
-Existing exact-key objects remain HEAD-only reuse: Takeoff neither inspects nor
-repairs their ACLs. An existing private object can therefore be reused successfully
+Takeoff does not inspect or repair the ACLs of reused objects.
+An existing private object can therefore be reused successfully
 while its public URL returns 403. Correcting that object's permissions is a
 separately authorized operator action, not a deployment probe or automatic repair.
 
@@ -96,8 +97,9 @@ first, then select the cdnware executable with `CDNWARE_BIN`. The harness uses
 offline Jigyll/cdnware preparation, disposable TestConfig storage/database and
 local Caddy/provider services in a loopback-only network namespace. It measures
 the full unchanged publication interval separately from legitimate browser
-GETs, and isolates the deliberately accepted wrong-existing-byte case. It does
-not restart development services or publish a real website.
+GETs, isolates the deliberately accepted wrong-existing-byte case, and rolls
+back to a retained release with its original pre-cutover CDN URL. It does not
+restart development services or publish a real website.
 
 `cargo build --workspace` builds the client at `target/debug/takeoff` and the
 private transfer service at `target/debug/takeoffd`. Use the Cargo package
@@ -683,17 +685,18 @@ Dry-run uses the same source inventory and honors `--checksum`, then calls the
 daemon's authenticated, read-only `POST /v1/websites/<site>/plan`. Version-one
 JSON contains `added`, `changed`, `removed` and unique `missing_bytes`.
 Dash supplies its observational selected manifest; the daemon verifies reusable
-site-file bytes and checks provider key existence without creating sessions, reservations,
-capabilities, multipart uploads or publication. Discovery errors
-fail rather than inventing missing/reused work. Historical/manual releases
-without daemon source associations compare their public manifest only.
+site-file bytes and checks CDN keys using the same reuse policy as a real push,
+without creating sessions, reservations, capabilities, multipart uploads or
+publication. Discovery errors fail rather than inventing missing/reused work.
+Historical/manual releases without daemon source associations compare their
+public manifest only.
 
 A push allocates new upload/operation IDs, plans actual missing work, transfers,
 then waits for publication. Repeat sync reuses verified daemon payload until
-its original TTL and verified provider objects without forcing byte writes.
+its original TTL and reuses existing CDN keys without forcing byte writes.
 The cache stays fully quota-charged and scoped to principal/site/branch/policy;
-expiry/abort frees it only after safe cleanup. Zero uploads still involves
-hashing, authentication and HTTP verification.
+expiry/abort frees it only after safe cleanup. Zero uploads still involves site
+file hashing, authentication and HTTP verification.
 
 See [Inspect and recover publication](#inspect-and-recover-publication) for
 same-ID observation/recovery. The obsolete `commit --deployment` command and
@@ -722,14 +725,14 @@ Dash, owned PostgreSQL, Caddy and a loopback provider fixture. It does not
 implement SigV4 or prove cloud permissions/signing compatibility.
 
 
-The historical Python revision-A run had 24 source files totaling 50,344,065 bytes.
-Its 19 site paths totaled 16,786,560 bytes and used 18 unique blobs, uploading
-16,786,522 bytes. Five CDN source paths resolved to four keys, with three
-single PUTs and one multipart object split into 16,777,216 bytes and 1 byte.
+Revision A has 23 source files totaling 50,342,853 bytes. Its 19 site paths
+total 16,786,372 bytes and use 18 unique blobs totaling 16,786,334 bytes.
+Four CDN source paths resolve to four keys, with three single PUTs and one
+multipart object split into 16,777,216 bytes and 1 byte.
 
-The repeat uploaded no blobs or parts and planned no missing blobs or CDN
-uploads. Stored inodes and modification times stayed unchanged. All 19 HTTP
-paths and `/` returned the expected bytes, including nested pages, the
+The repeat must upload no blobs or parts and plan no missing blobs or CDN
+uploads. Stored inodes and modification times must stay unchanged. All 19 HTTP
+paths and `/` must return the expected bytes, including nested pages, the
 percent-encoded UTF-8 name, and the size-limit file.
 
 
@@ -759,13 +762,14 @@ cargo run --locked -p xtask -- website-generate --revision A \
 ```
 
 Revision B changes the index, ordinary JSON, and small and multipart CDN
-files. It adds `new.html`, removes `obsolete.html`, and updates the download
-table's hashes. Revision `rename` starts from B and renames a duplicate site
-file without changing its bytes.
+files, giving changed CDN bytes new prepared basenames. It adds `new.html`,
+removes `obsolete.html`, and updates the download table's hashes.
+Revision `rename` starts from B and renames a duplicate site file without
+changing its bytes.
 
-Each external inventory records all source paths, sizes, SHA-256 digests,
-and routes. CDN files with the same bytes and basename share a key, even at
-different source paths. A different basename needs a different key.
+Each external fixture inventory records source paths, sizes, SHA-256 digests,
+and routes so the harness can verify bytes. The identical small CDN files
+have different prepared basenames and keys; a duplicate CDN basename is invalid.
 
 The generator refuses modified or unowned trees and symlinks in the
 destination or its ancestors. It can fill in missing binaries in a pristine
@@ -964,31 +968,46 @@ under the same basename. Checksum planning and dry-run reject the changed SVG
 after HEAD and streamed GET of the original. Companion cases cover part receipts,
 multipart completion conflicts, and restart in both verification modes.
 
-These tests confirm Takeoff's requests, not DigitalOcean Spaces behavior. The
-[Spaces API reference](https://docs.digitalocean.com/reference/api/spaces/)
-lists `If-None-Match` for object reads but not for `PutObject` or
-`CompleteMultipartUpload`, and describes `x-amz-content-sha256` as a required
-payload hash for SigV4. It does not establish support for atomic conditional
-create on either write or Authorization-header `UNSIGNED-PAYLOAD` without asset
-checksums on PUT and `UploadPart`. Historical Spaces uploads do not prove these
-semantics. Confirm them against the supported provider before release, including
-that a losing write cannot replace the winning bytes. No provider operation
-was performed in the local proof.
+### Coordinated cutover
+
+Confirm that DigitalOcean Spaces supports atomic `If-None-Match: *` on
+`PutObject` and `CompleteMultipartUpload`, and Authorization-header SigV4
+`UNSIGNED-PAYLOAD` without asset checksums on PUT and `UploadPart`, before
+releasing. The [Spaces API reference](https://docs.digitalocean.com/reference/api/spaces/)
+does not establish these capabilities. Demonstrate that a losing write
+cannot replace the winning bytes on both conditional write paths. The local
+fixture proves what Takeoff sends, not how Spaces handles those requests.
+
+Pause new publications and drain old upload/publication sessions using the
+old artifacts. Resolve pending or unknown outcomes by their original IDs
+before switching; an HTTP shutdown drain is not a session drain. Switch
+cdnware, Takeoff (client and daemon), and Dash together, using matching artifacts
+and the new prepared output for new publications. Do not mix old and new
+artifacts or resume old transfer sessions with the new daemon. No compatibility
+flag, rollout gate, or migration of existing deployments or objects is needed.
+Leave retained deployments and objects untouched so rollback still uses the
+sealed URLs. Remote capability testing, deployment and publication require
+separate authorization.
+
+### CDN transfer and reuse
 
 Takeoff always hashes site files and fingerprints both the transfer inventory
 and the publication manifest. CDN transfer routes use stable entry IDs derived
-from authorized keys, not asset bytes or inventory position. CDN reuse is
-existence-only: one authenticated HEAD per unique
-authorized key during planning; 200 reuses it, 404 schedules an upload, and
-redirects, authorization failures, unexpected statuses and transport errors fail.
-It does not GET CDN objects or compare remote size, MIME, hashes or checksum
-response headers. By default, Takeoff checks CDN upload lengths without hashing
-asset or part bytes. The provider PUT and part requests still use SigV4, with
-`UNSIGNED-PAYLOAD`; multipart completion signs the receipt XML.
-`--checksum` additionally computes local whole-asset and part SHA-256 digests
-and supplies them when sending new assets. Multipart IDs, required ETags, and
-HTTP/XML errors apply in either mode. The chosen mode is stored with the
-inventory and cannot change during recovery.
+from authorized keys, not asset bytes or inventory position. By default CDN
+reuse is existence-only: an authenticated HEAD per authorized key; 200 reuses
+it, 404 schedules an upload, and redirects, authorization failures, unexpected
+statuses and transport errors fail. Default mode does not compare remote
+size, MIME, or bytes; it checks upload lengths without hashing CDN asset or part
+bytes. Provider PUT and part requests still use SigV4 with `UNSIGNED-PAYLOAD`;
+multipart completion signs the receipt XML.
+
+Single PUT and multipart completion conditionally create missing keys;
+an existing-key race cannot overwrite a winner. `--checksum` computes whole-asset
+and part SHA-256, verifies new transfers and parts, and verifies reused objects
+(including race winners) against a trusted full-object SHA-256 or streamed
+readback. It fails if identity is mismatched or cannot be verified. Multipart IDs,
+required ETags and HTTP/XML errors apply in either mode. The chosen mode is
+persisted with the inventory and cannot change during recovery.
 
 Accepted uploads and reuse decisions complete the transfer without a final
 readback sweep. Dash validates the namespace locally during Takeoff admission
@@ -996,31 +1015,12 @@ and activation, without probing CDN assets again. Interrupted PUT/completion
 operations may HEAD again to discover an earlier committed object.
 Retained-release activation and rollback keep their public availability probes.
 
-Existence is not integrity: wrong, truncated, stale or incorrectly typed objects
-at the expected key are reused, and deletion after planning can break references.
-Publication success does not prove remote bytes, CDN caches or browser availability.
-`--checksum` does not yet verify an object reused by key. The flag changes no
-provider authorization.
-
-The first native attempt uploaded real Spaces single-PUT and 16 MiB + 1-byte
-multipart content, then failed on the former `storage_checksum_unsupported`
-requirement. Spaces omitted `ChecksumSHA256` on authenticated checksum-enabled
-HEAD and GET requests. Three completed objects had the expected SHA-256,
-length, and MIME through authenticated GET and canonical CDN GET. The fourth
-key was absent when the client stopped. That old checksum requirement no
-longer applies. The failed run still does not count as a passing lifecycle.
-
-The failed deployment was `dfc4ca82-7440-4d68-bc81-e35b21c51b42`. Task04's
-scrubbed native, summary, and provider diagnostic evidence is in
-`.scratch/attached-dev/`.
-
-With the current metadata checks, two Spaces-backed native runs passed A,
-repeat A, dry-run B, B, rename, and rollback to retained A, including site and
-CDN byte checks. The first advanced generations 2 through 6. The second,
-warm run advanced 7 through 11 and planned no uploads on any push. Evidence
-is in `.scratch/attached-dev/evidence-metadata-native-{02,03}.json`.
-The cloud-free lifecycle, 65 regressions, and 30 negative cases also passed,
-with no normal whole-object verification GETs.
+Default reuse accepts wrong, truncated, stale or incorrectly typed objects at
+the expected key. Short revision-name collisions across builds therefore
+silently reuse the existing object by default; use `--checksum` to detect byte
+mismatches without overwriting. Deletion after planning can still break
+references. Publication success is not a CDN cache or browser availability check.
+The flag changes no provider authorization.
 
 For recovery, inspect with `takeoff status --upload <upload-id>` against the
 daemon origin, or `status --publication <operation-id>` against Dash. Explicit
@@ -1058,7 +1058,7 @@ database, purge provider content or delete uncertain builds to force a cold run.
 | `--branch` | Existing Dash publication target. Overrides configured `branch`, then the current Git symbolic branch (verbatim, without slash normalization). Required outside Git or in detached HEAD unless configured. Dash requires an existing authorized target of 1–64 lowercase ASCII letters, digits, or hyphens, starting alphanumeric. Git names such as `feature/foo` need an explicit supported `--branch` override. |
 | `--cdn-prefix` | Literal source-relative prefix, not a glob. Repeat it to form a new list, replacing configured or default prefixes. The default is `["assets/"]`. Matching files go to the CDN. |
 | `--no-cdn` | Use an empty prefix list so all files stay site-local. Cannot be combined with `--cdn-prefix`. |
-| `--checksum` | Compute whole-asset and multipart SHA-256 for CDN transfers, including when scanning for `--dry-run`. Without it, CDN transfers check lengths but do not hash asset bytes. Site-file digests are always computed. |
+| `--checksum` | Compute whole-asset and multipart SHA-256 for CDN transfers and verify reused bytes, including during `--dry-run`. Without it, CDN transfers check lengths but do not hash asset bytes. Site-file digests are always computed. |
 | `--concurrency` | Positive integer, default `4`. Bounds file/part transfer workers; provider operations remain daemon-owned. |
 | `--dry-run` | Compare against the selected Dash release and print JSON paths and missing bytes. Uploads nothing and creates no deployment. |
 
@@ -1137,10 +1137,10 @@ manifest IDs; daemon recovery needs only the original upload locator.
   digests; uploads still enforce lengths and require multipart receipts.
 - Identical site-file content uploads once, even at several source paths.
   Each path stays in the inventory.
-- Takeoff reuses a CDN object at its exact authorized flat key
+- By default Takeoff reuses a CDN object at its exact authorized flat key
   using HEAD existence alone, without downloading it or comparing metadata.
-  Incorrect existing bytes or MIME are intentionally not detected. The same
-  bytes under different filenames may need separate uploads.
+  `--checksum` verifies bytes, not MIME. The same bytes under different
+  prepared basenames may need separate uploads.
 
 The success summary counts:
 
@@ -1187,8 +1187,8 @@ Safe publication `code`, `stage`, `message`, `details` and identity survive
 unchanged. Native/private diagnostics do not.
 
 Byte writes retry the same daemon route at most three times, with 250/500 ms
-backoff. Source size/digests are rechecked before streaming. Authentication and
-other HTTP 4xx/local source errors do not retry. Control calls have 30-second
+backoff. Source lengths and any required digests are rechecked before streaming.
+Authentication and other HTTP 4xx/local source errors do not retry. Control calls have 30-second
 deadlines; creation/completion/publication mutations do not silently allocate
 another identity or restart a provider upload. The daemon owns provider ETags,
 checksums, multipart completion and ambiguity reconciliation.
@@ -1196,7 +1196,8 @@ checksums, multipart completion and ambiguity reconciliation.
 Public/private missing files and multipart slices use bounded workers. Single
 assets are streamed through takeoffd, not signed provider URLs. Previously
 successful parts are not resent. Keep sources stable for the whole operation;
-daemon checksum verification also catches mutation racing the local check.
+daemon digest verification catches byte mutation for site files and
+checksum-mode CDN transfers.
 
 For a definite prepublication transfer error, fix the cause before a new push.
 For ambiguous publication, use the printed status/recover command first,

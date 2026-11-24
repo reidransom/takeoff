@@ -10,7 +10,7 @@ mod tests;
 
 pub type Snapshot = BTreeMap<String, Value>;
 pub type SiteWork = BTreeMap<String, u64>;
-pub type CdnWork = BTreeMap<(String, String), u64>;
+pub type CdnWork = BTreeMap<String, u64>;
 
 /// Capture real sealed bytes and filesystem identity; reject links and special files.
 pub fn snapshot(root: &Path) -> Result<Snapshot> {
@@ -67,34 +67,23 @@ fn files(rows: &[Value]) -> Result<Inventory> {
 #[derive(Default)]
 pub struct Known {
     site: BTreeSet<String>,
-    cdn: BTreeSet<(String, String)>,
+    cdn: BTreeSet<String>,
 }
 impl Known {
     pub fn missing(&self, expected: &Inventory) -> (SiteWork, CdnWork) {
         let mut site = BTreeMap::new();
         let mut cdn = BTreeMap::new();
         for (path, entry) in expected {
-            let sha = entry["sha256"]
-                .as_str()
-                .expect("generated inventory hash")
-                .to_owned();
+            let sha = entry["sha256"].as_str().expect("generated inventory hash");
             let size = entry["size"].as_u64().expect("generated inventory size");
             if entry["route"] == "site" {
-                if !self.site.contains(&sha) {
-                    site.insert(sha, size);
+                if !self.site.contains(sha) {
+                    site.insert(sha.to_owned(), size);
                 }
             } else {
-                let key = (
-                    Path::new(path)
-                        .file_name()
-                        .unwrap()
-                        .to_str()
-                        .unwrap()
-                        .to_owned(),
-                    sha,
-                );
-                if !self.cdn.contains(&key) {
-                    cdn.insert(key, size);
+                let key = path.rsplit('/').next().unwrap();
+                if !self.cdn.contains(key) {
+                    cdn.insert(key.to_owned(), size);
                 }
             }
         }
@@ -109,19 +98,11 @@ impl Known {
     }
     pub fn retain(&mut self, expected: &Inventory) {
         for (path, entry) in expected {
-            let sha = entry["sha256"].as_str().unwrap().to_owned();
+            let sha = entry["sha256"].as_str().unwrap();
             if entry["route"] == "site" {
-                self.site.insert(sha);
+                self.site.insert(sha.to_owned());
             } else {
-                self.cdn.insert((
-                    Path::new(path)
-                        .file_name()
-                        .unwrap()
-                        .to_str()
-                        .unwrap()
-                        .into(),
-                    sha,
-                ));
+                self.cdn.insert(path.rsplit('/').next().unwrap().to_owned());
             }
         }
     }
@@ -162,7 +143,7 @@ impl State {
 /// The Dash-owned runtime supplies measured requests, never planned byte estimates.
 pub fn check_trace(
     trace: &Value,
-    cdn: &BTreeMap<(String, String), u64>,
+    cdn: &CdnWork,
     http: &[Value],
     rollback: bool,
 ) -> Result<()> {
@@ -354,20 +335,11 @@ pub fn check_publication(
         require(
             assets.iter().any(|asset| {
                 asset["key"] == object["key"]
-                    && cdn.contains_key(&(
-                        Path::new(asset["path"].as_str().unwrap())
-                            .file_name()
-                            .unwrap()
-                            .to_str()
-                            .unwrap()
-                            .to_owned(),
-                        expected[asset["path"].as_str().unwrap()]["sha256"]
-                            .as_str()
-                            .unwrap()
-                            .to_owned(),
-                    ))
+                    && asset["path"].as_str().is_some_and(|path| {
+                        cdn.contains_key(path.rsplit('/').next().unwrap())
+                    })
             }),
-            "CDN upload is not missing canonical content",
+            "CDN upload is not for a missing canonical key",
         )?;
     }
     require(

@@ -651,17 +651,13 @@ impl AttachedRun {
                                     encode(prefix)
                                 );
                                 s.strip_prefix(&base).is_some_and(|tail| {
-                                    tail.get(..64).is_some_and(|sha| {
-                                        sha.as_bytes().iter().all(u8::is_ascii_hexdigit)
-                                    }) && tail.get(64..).is_some_and(|name| {
-                                        [
-                                            "-small.bin",
-                                            "-renamed-small.bin",
-                                            "-exact-16m.bin",
-                                            "-multipart.bin",
-                                        ]
-                                        .contains(&name)
-                                    })
+                                    [
+                                        "small-A.bin", "small-B.bin",
+                                        "renamed-small-A.bin", "renamed-small-B.bin",
+                                        "exact-16m.bin",
+                                        "multipart-A.bin", "multipart-B.bin",
+                                    ]
+                                    .contains(&tail)
                                 })
                             });
                     json!(if safe_origin || canonical {

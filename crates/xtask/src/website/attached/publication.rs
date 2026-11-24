@@ -5,7 +5,7 @@ pub(super) fn canonical_assets(descriptor: &Value, expected: &Inventory) -> Resu
     expected.iter().filter(|(_, entry)| entry["route"] == "cdn").map(|(path, entry)| {
         let basename = Path::new(path).file_name().and_then(|name| name.to_str())
             .ok_or("invalid canonical asset basename")?;
-        let key = format!("{}{}-{basename}", text(&descriptor["provider"], "prefix")?, text(entry, "sha256")?);
+        let key = format!("{}{basename}", text(&descriptor["provider"], "prefix")?);
         let url = format!("{}/{}", text(&descriptor["provider"], "cdn_origin")?, encode(&key));
         Ok(json!({"path":path,"key":key,"url":url,"size":entry["size"],"sha256":entry["sha256"]}))
     }).collect()

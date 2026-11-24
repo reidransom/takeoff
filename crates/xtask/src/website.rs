@@ -90,37 +90,32 @@ pub fn contents(revision: &str) -> Result<Files> {
     let mut files = Files::new();
     for (path, label, size) in [
         (
-            "assets/boundaries/site-exact-16m.bin",
+            "assets/boundaries/site-exact-16m.bin".to_owned(),
             "takeoff-site-boundary".to_owned(),
             LIMIT,
         ),
         (
-            "assets/cdn/exact-16m.bin",
+            "assets/cdn/exact-16m.bin".to_owned(),
             "takeoff-cdn-boundary".to_owned(),
             LIMIT,
         ),
         (
-            "assets/cdn/multipart.bin",
+            format!("assets/cdn/multipart-{mark}.bin"),
             format!("takeoff-multipart-{mark}"),
             LIMIT + 1,
         ),
         (
-            "assets/cdn/small.bin",
+            format!("assets/cdn/small-{mark}.bin"),
             format!("takeoff-cdn-small-{mark}"),
             1024,
         ),
         (
-            "assets/cdn/aliases/small.bin",
-            format!("takeoff-cdn-small-{mark}"),
-            1024,
-        ),
-        (
-            "assets/cdn/renamed-small.bin",
+            format!("assets/cdn/renamed-small-{mark}.bin"),
             format!("takeoff-cdn-small-{mark}"),
             1024,
         ),
     ] {
-        files.insert(path.into(), payload(&label, size));
+        files.insert(path, payload(&label, size));
     }
     for (path, data) in [
         ("assets/site/empty.txt", ""),
@@ -178,7 +173,7 @@ pub fn contents(revision: &str) -> Result<Files> {
             )
         })
         .collect();
-    files.insert("downloads.html".into(), page("Downloads and content boundaries", &format!("<h2>Ordinary site downloads</h2><table><tr><th>File</th><th>Bytes</th></tr>{rows}</table><h2>CDN inventory (not source-path links)</h2><p>Use the canonical URLs returned by the deployment manifest. The two small.bin paths share bytes and basename; renamed-small.bin shares bytes but has a different basename/key. Multipart uploads send whole parts, not binary deltas.</p><div class=\"table-scroll\"><table><tr><th>Source path</th><th>Bytes</th><th>SHA-256</th></tr>{cdn_rows}</table></div>"), "A", false));
+    files.insert("downloads.html".into(), page("Downloads and content boundaries", &format!("<h2>Ordinary site downloads</h2><table><tr><th>File</th><th>Bytes</th></tr>{rows}</table><h2>CDN inventory (not source-path links)</h2><p>Use the canonical URLs returned by the deployment manifest. The two small assets share bytes but have distinct prepared basenames and keys. Multipart uploads send whole parts, not binary deltas.</p><div class=\"table-scroll\"><table><tr><th>Source path</th><th>Bytes</th><th>SHA-256</th></tr>{cdn_rows}</table></div>"), "A", false));
     if changed {
         files.insert(
             "new.html".into(),
@@ -543,26 +538,23 @@ pub fn check_assets(expected: &Inventory, assets: &[Value]) -> Result<()> {
         .map(|(p, _)| p.as_str())
         .collect();
     require(
-        assets.len() == 5 && paths == wanted,
+        assets.len() == wanted.len() && paths == wanted,
         "CDN associations mismatch",
     )?;
-    let by_path: BTreeMap<_, _> = assets
-        .iter()
-        .map(|a| (a["path"].as_str().unwrap(), a))
-        .collect();
-    require(
-        by_path["assets/cdn/small.bin"]["key"] == by_path["assets/cdn/aliases/small.bin"]["key"]
-            && by_path["assets/cdn/small.bin"]["key"]
-                != by_path["assets/cdn/renamed-small.bin"]["key"],
-        "CDN alias key mismatch",
-    )?;
-    require(
-        assets
-            .iter()
-            .map(|a| a["key"].to_string())
-            .collect::<BTreeSet<_>>()
-            .len()
-            == 4,
-        "expected four CDN keys",
-    )
+    let mut keys = BTreeSet::new();
+    let mut urls = BTreeSet::new();
+    for asset in assets {
+        let path = asset["path"].as_str().ok_or("asset path missing")?;
+        let basename = path.rsplit('/').next().unwrap();
+        let key = asset["key"].as_str().ok_or("asset key missing")?;
+        let url = asset["url"].as_str().ok_or("asset URL missing")?;
+        require(
+            key.rsplit('/').next() == Some(basename)
+                && url.rsplit('/').next() == Some(encode(basename).as_str())
+                && keys.insert(key)
+                && urls.insert(url),
+            "CDN keys and URLs must preserve distinct prepared basenames",
+        )?;
+    }
+    Ok(())
 }
