@@ -13,18 +13,9 @@ impl Provider {
         let mut headers = HeaderMap::new();
         header(&mut headers, "x-amz-acl", "public-read")?;
         header(&mut headers, "content-type", &blob.content_type)?;
-        if let Some(digest) = &blob.sha256 {
-            header(&mut headers, "x-amz-meta-sha256", digest)?;
-        }
         Ok(headers)
     }
-    async fn xml_response(
-        mut response: Response,
-        root: &str,
-    ) -> Result<std::collections::BTreeMap<String, String>> {
-        if !response.status().is_success() {
-            return Err(unavailable());
-        }
+    async fn xml_body(mut response: Response) -> Result<Vec<u8>> {
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(|_| unavailable())? {
             if chunk.len() > 65536usize.saturating_sub(bytes.len()) {
@@ -32,7 +23,11 @@ impl Provider {
             }
             bytes.extend_from_slice(&chunk);
         }
-        xml(&bytes, root).map_err(|_| unavailable())
+        Ok(bytes)
+    }
+
+    fn error_code(bytes: &[u8]) -> Option<String> {
+        xml(bytes, "Error").ok()?.remove("Code")
     }
     async fn file_body(file: File, size: u64, digest: Option<&str>) -> Result<Body> {
         let metadata = file.metadata().map_err(|_| integrity())?;
@@ -76,19 +71,27 @@ impl Provider {
             Ok(UNSIGNED_PAYLOAD)
         }
     }
-    pub async fn put(&self, blob: &CdnBlob, file: File) -> Result<()> {
+    pub async fn put(&self, blob: &CdnBlob, file: File) -> Result<CreateOutcome> {
         let digest = blob.sha256.as_deref();
         let mut headers = Self::metadata(blob)?;
+        header(&mut headers, "if-none-match", "*")?;
         header(&mut headers, "content-length", &blob.size.to_string())?;
         let payload = Self::payload(&mut headers, digest)?;
         let body = Self::file_body(file, blob.size, digest).await?;
         let response = self
             .send(Method::PUT, blob, &[], headers, payload, body)
             .await?;
-        if !response.status().is_success() {
-            return Err(unavailable());
+        match response.status() {
+            StatusCode::OK => Ok(CreateOutcome::Created),
+            StatusCode::PRECONDITION_FAILED => Ok(CreateOutcome::Contended),
+            StatusCode::CONFLICT => {
+                match Self::error_code(&Self::xml_body(response).await?).as_deref() {
+                    Some("ConditionalRequestConflict") => Ok(CreateOutcome::Contended),
+                    _ => Err(unavailable()),
+                }
+            }
+            _ => Err(unavailable()),
         }
-        Ok(())
     }
     pub async fn initiate(&self, blob: &CdnBlob) -> Result<String> {
         let mut headers = Self::metadata(blob)?;
@@ -105,7 +108,11 @@ impl Provider {
                 Body::from(""),
             )
             .await?;
-        let result = Self::xml_response(response, "InitiateMultipartUploadResult").await?;
+        if !response.status().is_success() {
+            return Err(unavailable());
+        }
+        let result = xml(&Self::xml_body(response).await?, "InitiateMultipartUploadResult")
+            .map_err(|_| unavailable())?;
         if result.get("Key").is_some_and(|key| key != &blob.key)
             || result
                 .get("Bucket")
@@ -146,6 +153,15 @@ impl Provider {
         if !response.status().is_success() {
             return Err(unavailable());
         }
+        if let Some(digest) = digest {
+            let headers = response.headers();
+            if headers.contains_key("x-amz-checksum-sha256") {
+                let expected = checksum(digest).ok_or_else(integrity)?;
+                if single_header(headers, "x-amz-checksum-sha256") != Some(&expected) {
+                    return Err(integrity());
+                }
+            }
+        }
         let value = response
             .headers()
             .get("etag")
@@ -157,7 +173,12 @@ impl Provider {
         }
         Ok(value.into())
     }
-    pub async fn complete(&self, blob: &CdnBlob, id: &str, etags: &[String]) -> Result<()> {
+    pub async fn complete(
+        &self,
+        blob: &CdnBlob,
+        id: &str,
+        etags: &[String],
+    ) -> Result<CreateOutcome> {
         Self::upload_id(id)?;
         if etags.is_empty()
             || etags.len() as u64 != multipart_count(blob.size)
@@ -180,6 +201,7 @@ impl Provider {
         }
         document.push_str("</CompleteMultipartUpload>");
         let mut headers = HeaderMap::new();
+        header(&mut headers, "if-none-match", "*")?;
         header(&mut headers, "content-type", "application/xml")?;
         let response = self
             .send(
@@ -191,7 +213,25 @@ impl Provider {
                 Body::from(document),
             )
             .await?;
-        let result = Self::xml_response(response, "CompleteMultipartUploadResult").await?;
+        let status = response.status();
+        if status == StatusCode::PRECONDITION_FAILED {
+            return Ok(CreateOutcome::Contended);
+        }
+        if !matches!(status, StatusCode::OK | StatusCode::CONFLICT | StatusCode::NOT_FOUND) {
+            return Err(unavailable());
+        }
+        let bytes = Self::xml_body(response).await?;
+        let result = match (status, xml(&bytes, "CompleteMultipartUploadResult")) {
+            (StatusCode::OK, Ok(result)) => result,
+            _ => return match (status, Self::error_code(&bytes).as_deref()) {
+                (StatusCode::CONFLICT | StatusCode::OK, Some("ConditionalRequestConflict"))
+                | (StatusCode::OK, Some("PreconditionFailed")) => Ok(CreateOutcome::Contended),
+                (StatusCode::NOT_FOUND | StatusCode::OK, Some("NoSuchUpload")) => {
+                    Ok(CreateOutcome::UploadGone)
+                }
+                _ => Err(unavailable()),
+            },
+        };
         if result.get("ETag").is_none_or(|value| !etag(value))
             || result.get("Key").is_some_and(|key| key != &blob.key)
             || result
@@ -200,11 +240,11 @@ impl Provider {
         {
             return Err(integrity());
         }
-        Ok(())
+        Ok(CreateOutcome::Created)
     }
     pub async fn abort(&self, blob: &CdnBlob, id: &str) -> Result<()> {
         Self::upload_id(id)?;
-        let mut response = self
+        let response = self
             .send(
                 Method::DELETE,
                 blob,
@@ -217,22 +257,10 @@ impl Provider {
         if response.status().is_success() {
             return Ok(());
         }
-        if response.status() == StatusCode::NOT_FOUND {
-            let mut bytes = Vec::new();
-            while let Some(chunk) = response.chunk().await.map_err(|_| unavailable())? {
-                if chunk.len() > 65536usize.saturating_sub(bytes.len()) {
-                    return Err(unavailable());
-                }
-                bytes.extend_from_slice(&chunk);
-            }
-            if xml(&bytes, "Error")
-                .ok()
-                .and_then(|mut fields| fields.remove("Code"))
-                .as_deref()
-                == Some("NoSuchUpload")
-            {
-                return Ok(());
-            }
+        if response.status() == StatusCode::NOT_FOUND
+            && Self::error_code(&Self::xml_body(response).await?).as_deref() == Some("NoSuchUpload")
+        {
+            return Ok(());
         }
         Err(unavailable())
     }

@@ -1,5 +1,6 @@
 use super::*;
 use crate::{
+    provider::tests::{Fault, Fixture as ProviderFixture},
     provider_transfers::{checkpoint, Operation},
     upload_sessions::UploadState,
 };
@@ -297,8 +298,146 @@ async fn multipart_restart_retains_mode_lengths_entry_identity_and_receipts() {
             code(asset_part(&f, &part, "same").await, StatusCode::CONFLICT, "integrity_failed").await;
         }
         assert_eq!(asset_part(&f, &part, if mode { "tail" } else { "same" }).await.status(), StatusCode::NO_CONTENT);
-        assert_eq!(mutation(&f, id, &format!("assets/{entry}/complete")).await.status(), StatusCode::NO_CONTENT);
+        let completion = format!("assets/{entry}/complete");
+        provider.set_fault(Fault::LostResponse);
+        code(mutation(&f, id, &completion).await, StatusCode::SERVICE_UNAVAILABLE, "provider_unavailable").await;
+        f.restart().await;
+        provider.set_fault(Fault::None);
+        let before = provider.methods().len();
+        assert_eq!(mutation(&f, id, &completion).await.status(), StatusCode::NO_CONTENT);
+        assert_eq!(&provider.methods()[before..], if mode { &["HEAD", "GET", "DELETE"][..] } else { &["HEAD", "DELETE"] });
         let session = f.boundary.sessions.get("example", id).await.unwrap();
         assert!(matches!(session.record.read().await.provider[0], Operation::Available));
     }
+}
+
+fn single_request(checksum: bool, bytes: &[u8]) -> Value {
+    let mut value = request();
+    value["checksum"] = json!(checksum);
+    value["cdn_blobs"] = json!([
+        {"path":"asset.bin","size":bytes.len(),"content_type":"application/octet-stream"}
+    ]);
+    if checksum {
+        value["cdn_blobs"][0]["sha256"] = json!(format!("{:x}", Sha256::digest(bytes)));
+    }
+    value
+}
+
+async fn inspect_assets(f: &Fixture, value: &Value) -> reqwest::Response {
+    f.client.post(format!("{}/v1/websites/example/plan", f.origin))
+        .bearer_auth("owner-token").json(value).send().await.unwrap()
+}
+
+#[tokio::test]
+async fn checksum_comparison_is_the_same_for_dry_run_and_upload_planning() {
+    for (mode, bytes, result) in [
+        (false, None, "pending"),
+        (false, Some(b"xyz"), "verified"),
+        (true, None, "pending"),
+        (true, Some(b"abc"), "verified"),
+        (true, Some(b"xyz"), "integrity_failed"),
+    ] {
+        let provider = ProviderFixture::for_object(mode, "example/test/assets-rev/asset.bin").await;
+        let f = Fixture::with_provider(Default::default(), provider.provider.clone()).await;
+        let value = single_request(mode, b"abc");
+        if let Some(bytes) = bytes {
+            provider.seed(bytes);
+        }
+        let dry_run = inspect_assets(&f, &value).await;
+        assert!(f.boundary.sessions.entries.lock().await.is_empty());
+        let created = create_value(&f, &value).await;
+        let planned = mutation(&f, created["upload_id"].as_str().unwrap(), "plan").await;
+        if result == "integrity_failed" {
+            for response in [dry_run, planned] {
+                code(response, StatusCode::CONFLICT, result).await;
+            }
+        } else {
+            assert_eq!(dry_run.status(), StatusCode::OK);
+            let inspection: Value = dry_run.json().await.unwrap();
+            assert_eq!(inspection["missing_bytes"], if bytes.is_some() { 6 } else { 9 });
+            assert_eq!(planned.status(), StatusCode::OK);
+            let plan: Value = planned.json().await.unwrap();
+            assert_eq!(plan["provider"][0]["state"], result);
+        }
+        assert_eq!(provider.methods(), if mode && bytes.is_some() {
+            &["HEAD", "GET", "HEAD", "GET"][..]
+        } else {
+            &["HEAD", "HEAD"]
+        });
+    }
+}
+
+#[tokio::test]
+async fn single_race_reuses_only_an_eligible_winner() {
+    for (mode, winner, eligible) in [
+        (false, b"xyz", true),
+        (true, b"abc", true),
+        (true, b"xyz", false),
+    ] {
+        let provider = ProviderFixture::for_object(mode, "example/test/assets-rev/asset.bin").await;
+        let mut f = Fixture::with_provider(Default::default(), provider.provider.clone()).await;
+        let created = create_value(&f, &single_request(mode, b"abc")).await;
+        let id = created["upload_id"].as_str().unwrap();
+        let entry = created["inventory"]["cdn_blobs"][0]["entry_id"].as_str().unwrap();
+        let route = format!("/{id}/assets/{entry}/single");
+        assert_eq!(mutation(&f, id, "plan").await.status(), StatusCode::OK);
+        provider.seed(winner);
+        let response = asset_part(&f, &route, "abc").await;
+        if eligible {
+            assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        } else {
+            code(response, StatusCode::CONFLICT, "integrity_failed").await;
+            f.restart().await;
+            code(asset_part(&f, &route, "abc").await, StatusCode::CONFLICT, "integrity_failed").await;
+        }
+        assert!(provider.object_is(winner));
+        let methods = provider.methods();
+        assert_eq!(methods.iter().filter(|method| *method == "PUT").count(), 1);
+        assert_eq!(methods.iter().filter(|method| *method == "GET").count(),
+            if !mode { 0 } else if eligible { 1 } else { 2 });
+        let session = f.boundary.sessions.get("example", id).await.unwrap();
+        assert_eq!(matches!(session.record.read().await.provider[0], Operation::Available), eligible);
+    }
+}
+
+#[tokio::test]
+async fn multipart_conflict_without_winner_can_restage_and_never_overwrites_a_winner() {
+    let mut bytes = vec![b'a'; PART_BYTES as usize];
+    bytes.extend_from_slice(b"tail");
+    let (first, last) = bytes.split_at(PART_BYTES as usize);
+    let provider = ProviderFixture::for_object(true, "example/test/assets-rev/multi.bin").await;
+    let mut f = Fixture::with_provider(Default::default(), provider.provider.clone()).await;
+    let mut value = request();
+    value["checksum"] = json!(true);
+    value["cdn_blobs"] = json!([{
+        "path":"multi.bin",
+        "size":bytes.len(),
+        "content_type":"application/octet-stream",
+        "sha256":format!("{:x}", Sha256::digest(&bytes)),
+        "parts_sha256":[format!("{:x}", Sha256::digest(first)), format!("{:x}", Sha256::digest(last))]
+    }]);
+    let created = create_value(&f, &value).await;
+    let id = created["upload_id"].as_str().unwrap();
+    let entry = created["inventory"]["cdn_blobs"][0]["entry_id"].as_str().unwrap();
+    let route = format!("/{id}/assets/{entry}");
+    let completion = format!("assets/{entry}/complete");
+    for restart in [false, true] {
+        if restart {
+            f.restart().await;
+            provider.set_fault(Fault::None);
+        }
+        assert_eq!(asset_part(&f, &format!("{route}/parts/1"), first.to_vec()).await.status(), StatusCode::NO_CONTENT);
+        assert_eq!(asset_part(&f, &format!("{route}/parts/2"), last.to_vec()).await.status(), StatusCode::NO_CONTENT);
+        if !restart {
+            provider.set_fault(Fault::CreateError(409, "ConditionalRequestConflict"));
+            code(mutation(&f, id, &completion).await, StatusCode::SERVICE_UNAVAILABLE, "provider_unavailable").await;
+        }
+    }
+    bytes[0] = b'b';
+    provider.seed(&bytes);
+    code(mutation(&f, id, &completion).await, StatusCode::CONFLICT, "integrity_failed").await;
+    assert!(provider.object_is(&bytes));
+    assert!(provider.methods().ends_with(&["POST".into(), "DELETE".into(), "HEAD".into(), "GET".into()]));
+    let session = f.boundary.sessions.get("example", id).await.unwrap();
+    assert!(matches!(session.record.read().await.provider[0], Operation::Pending));
 }

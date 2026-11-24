@@ -123,7 +123,7 @@ pub async fn inspect(
         }
     }
     for blob in &inventory.cdn_blobs {
-        if !state.provider.exists(blob).await? {
+        if !state.provider.reusable(blob).await? {
             missing_bytes += blob.size;
         }
     }

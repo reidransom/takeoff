@@ -1,6 +1,7 @@
 use crate::{
     authenticated_uploads::Boundary,
     boundary_error::{Error, Result},
+    provider::CreateOutcome,
     storage, streaming,
     upload_sessions::{self, Record, Session},
 };
@@ -135,7 +136,7 @@ pub async fn single(
     let needs_existence_check = matches!(record.provider[i], Operation::Single { .. })
         || matches!(record.provider[i], Operation::Pending)
             && !record.planned_provider_keys.contains(&blob.key);
-    if needs_existence_check && state.provider.exists(&blob).await? {
+    if needs_existence_check && state.provider.reusable(&blob).await? {
         checkpoint(&session, &mut record, i, Operation::Available)?;
         return Ok(StatusCode::NO_CONTENT);
     }
@@ -151,7 +152,10 @@ pub async fn single(
         Operation::Single { .. } => {}
         _ => return Err(Error::conflict("provider_unresolved")),
     }
-    state.provider.put(&blob, temp.file).await?;
+    let outcome = state.provider.put(&blob, temp.file).await?;
+    if outcome != CreateOutcome::Created || blob.sha256.is_some() {
+        state.provider.require_reusable(&blob).await?;
+    }
     checkpoint(&session, &mut record, i, Operation::Available)?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -173,9 +177,16 @@ pub async fn part(
     let blob = record.inventory.cdn_blobs[i].clone();
     let part_index = number.checked_sub(1).ok_or_else(Error::invalid)? as usize;
     let (size, part_digest) = blob.part(part_index).ok_or_else(Error::invalid)?;
+    if matches!(record.provider[i], Operation::Available) {
+        return Ok(StatusCode::NO_CONTENT);
+    }
     let spool = storage::subdirectory(&session.root, "spool").map_err(Error::storage)?;
     let temp = streaming::receive_for_session(&session, &record, body, size, part_digest, &spool).await?;
     if matches!(record.provider[i], Operation::Pending) {
+        if !record.planned_provider_keys.contains(&blob.key) && state.provider.reusable(&blob).await? {
+            checkpoint(&session, &mut record, i, Operation::Available)?;
+            return Ok(StatusCode::NO_CONTENT);
+        }
         let operation_id = upload_sessions::uuid();
         checkpoint(
             &session,
@@ -241,9 +252,9 @@ pub async fn complete(
         return Err(Error::conflict("provider_unresolved"));
     }
     if matches!(record.provider[i], Operation::Completing { .. })
-        && state.provider.exists(&blob).await?
+        && state.provider.reusable(&blob).await?
     {
-        if let Operation::Multipart { upload_id, .. } | Operation::Completing { upload_id, .. } =
+        if let Operation::Completing { upload_id, .. } =
             &record.provider[i]
         {
             state.provider.abort(&blob, upload_id).await?;
@@ -277,7 +288,19 @@ pub async fn complete(
             etags: etags.clone(),
         },
     )?;
-    state.provider.complete(&blob, &upload_id, &etags).await?;
+    let outcome = state.provider.complete(&blob, &upload_id, &etags).await?;
+    if outcome != CreateOutcome::Created {
+        // S3 may invalidate the upload ID on conflict. Release the losing
+        // parts before checking the key and allow restaging if no winner remains.
+        if outcome == CreateOutcome::Contended {
+            state.provider.abort(&blob, &upload_id).await?;
+        }
+        checkpoint(&session, &mut record, i, Operation::Pending)?;
+        record.planned_provider_keys.remove(&blob.key);
+    }
+    if outcome != CreateOutcome::Created || blob.sha256.is_some() {
+        state.provider.require_reusable(&blob).await?;
+    }
     checkpoint(&session, &mut record, i, Operation::Available)?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -296,16 +319,9 @@ pub async fn cleanup(state: &Boundary, session: &Session) -> Result<()> {
                 checkpoint(session, &mut record, i, Operation::Aborted)?;
             }
             Operation::Single { .. } => {
-                // A bounded single PUT may have completed after its response was lost.
-                // Its content-addressed object is not a cleanup target.
-                if !state
-                    .provider
-                    .exists(&record.inventory.cdn_blobs[i])
-                    .await?
-                {
-                    return Err(Error::conflict("provider_unresolved"));
-                }
-                checkpoint(session, &mut record, i, Operation::Available)?;
+                // There are no staged parts to release, and an object a
+                // bounded conditional PUT may have created is not ours to delete.
+                checkpoint(session, &mut record, i, Operation::Aborted)?;
             }
             Operation::Initiating { .. } => return Err(Error::conflict("provider_unresolved")),
             _ => {}

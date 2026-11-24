@@ -83,7 +83,7 @@ pub async fn plan(
         }
         let available = state
             .provider
-            .exists(&record.inventory.cdn_blobs[i])
+            .reusable(&record.inventory.cdn_blobs[i])
             .await?;
         let key = record.inventory.cdn_blobs[i].key.clone();
         if available {

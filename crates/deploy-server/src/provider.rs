@@ -35,6 +35,14 @@ pub struct Provider {
     bucket: String,
     signing: Signing,
 }
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum CreateOutcome {
+    Created,
+    Contended,
+    UploadGone,
+}
+
 fn unavailable() -> Error {
     Error::new(
         StatusCode::SERVICE_UNAVAILABLE,
@@ -201,13 +209,18 @@ impl Provider {
             .await
             .map_err(|_| unavailable())
     }
-    pub async fn exists(&self, blob: &CdnBlob) -> Result<bool> {
+    /// Decide whether this key can be reused, without writing to the provider.
+    pub async fn reusable(&self, blob: &CdnBlob) -> Result<bool> {
+        let mut headers = HeaderMap::new();
+        if blob.sha256.is_some() {
+            header(&mut headers, "x-amz-checksum-mode", "ENABLED")?;
+        }
         let response = self
             .send(
                 Method::HEAD,
                 blob,
                 &[],
-                HeaderMap::new(),
+                headers,
                 &hash(b""),
                 Body::from(""),
             )
@@ -218,8 +231,76 @@ impl Provider {
         if response.status() != StatusCode::OK {
             return Err(unavailable());
         }
+        let Some(digest) = blob.sha256.as_deref() else {
+            return Ok(true);
+        };
+        let length = single_header(response.headers(), "content-length")
+            .and_then(|value| value.parse::<u64>().ok());
+        if length.is_some_and(|length| length != blob.size) {
+            return Err(integrity());
+        }
+        // User metadata and composite multipart checksums do not prove the
+        // full-object digest. Only accept a provider checksum typed as such.
+        if length.is_some()
+            && single_header(response.headers(), "x-amz-checksum-type") == Some("FULL_OBJECT")
+        {
+            if let Some(actual) = single_header(response.headers(), "x-amz-checksum-sha256")
+                .filter(|value| is_sha256_checksum(value))
+            {
+                let expected = checksum(digest).ok_or_else(integrity)?;
+                return if actual == expected { Ok(true) } else { Err(integrity()) };
+            }
+        }
+        self.verify_readback(blob, digest).await?;
         Ok(true)
     }
+
+    async fn verify_readback(&self, blob: &CdnBlob, digest: &str) -> Result<()> {
+        let mut response = self
+            .send(Method::GET, blob, &[], HeaderMap::new(), &hash(b""), Body::from(""))
+            .await?;
+        match response.status() {
+            StatusCode::OK => {}
+            StatusCode::NOT_FOUND => return Err(integrity()),
+            _ => return Err(unavailable()),
+        }
+        if response.content_length().is_some_and(|length| length != blob.size) {
+            return Err(integrity());
+        }
+        let mut remaining = blob.size;
+        let mut state = Sha256::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| unavailable())? {
+            remaining = remaining.checked_sub(chunk.len() as u64).ok_or_else(integrity)?;
+            state.update(&chunk);
+        }
+        if remaining != 0 || hex(&state.finalize()) != digest {
+            return Err(integrity());
+        }
+        Ok(())
+    }
+
+    pub async fn require_reusable(&self, blob: &CdnBlob) -> Result<()> {
+        if self.reusable(blob).await? {
+            Ok(())
+        } else {
+            Err(unavailable())
+        }
+    }
+}
+
+fn single_header<'a>(headers: &'a HeaderMap, name: &'static str) -> Option<&'a str> {
+    let values = headers.get_all(name);
+    let mut values = values.iter();
+    let value = values.next()?.to_str().ok()?;
+    values.next().is_none().then_some(value)
+}
+
+fn is_sha256_checksum(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() == 44
+        && bytes[43] == b'='
+        && b"AEIMQUYcgkosw048".contains(&bytes[42])
+        && bytes[..42].iter().all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
 }
 #[cfg(test)]
 #[path = "provider_tests.rs"]
