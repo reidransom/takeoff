@@ -330,6 +330,37 @@ async fn code(response: reqwest::Response, status: StatusCode, code: &str) {
     );
 }
 #[tokio::test]
+async fn authenticated_rejections_keep_timings_but_invalid_credentials_do_not() {
+    let f = Fixture::new(Default::default()).await;
+    let created = f.create().await;
+    let id = created["upload_id"].as_str().unwrap();
+    let finalize = f.url(&format!("/{id}/finalize"));
+    let rejected = f
+        .client
+        .post(&finalize)
+        .bearer_auth("owner-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), StatusCode::CONFLICT);
+    let timing = rejected.headers()["server-timing"].to_str().unwrap();
+    for phase in ["auth", "seal", "total"] {
+        assert!(timing.contains(&format!("{phase};dur=")), "{timing}");
+    }
+    code(rejected, StatusCode::CONFLICT, "transfer_incomplete").await;
+
+    let unauthorized = f
+        .client
+        .post(&finalize)
+        .bearer_auth("invalid")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+    assert!(!unauthorized.headers().contains_key("server-timing"));
+}
+
+#[tokio::test]
 async fn mixed_upload_restarts_without_credentials_and_reauthorizes_every_write() {
     let mut f = Fixture::new(Default::default()).await;
     let created = f.create().await;

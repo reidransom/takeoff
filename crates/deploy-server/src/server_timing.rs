@@ -1,9 +1,14 @@
 //! Coarse RFC 9110 Server-Timing emission and strict Dash metric forwarding.
 use axum::{
+    extract::Request,
     http::{HeaderName, HeaderValue},
-    response::{IntoResponse, Response},
+    middleware::Next,
+    response::Response,
 };
-use std::time::{Duration, Instant};
+use std::{
+    cell::RefCell,
+    time::{Duration, Instant},
+};
 
 const MAX_FORWARDED_METRICS: usize = 32;
 const MAX_HEADER_BYTES: usize = 8192;
@@ -11,6 +16,7 @@ const MAX_DURATION_MS: f64 = 86_400_000.0;
 
 pub struct ServerTiming {
     started: Instant,
+    authenticated: bool,
     entries: Vec<(String, f64)>,
 }
 
@@ -18,6 +24,7 @@ impl ServerTiming {
     pub fn new() -> Self {
         Self {
             started: Instant::now(),
+            authenticated: false,
             entries: Vec::new(),
         }
     }
@@ -66,13 +73,57 @@ impl ServerTiming {
             .expect("validated ASCII tokens and finite decimals form a valid HeaderValue")
     }
 
-    pub fn into_response(self, response: impl IntoResponse) -> Response {
-        let mut response = response.into_response();
+    fn attach(self, response: &mut Response) {
         response
             .headers_mut()
             .insert(HeaderName::from_static("server-timing"), self.header_value());
-        response
     }
+}
+
+tokio::task_local! {
+    static REQUEST_TIMING: RefCell<Option<ServerTiming>>;
+}
+
+pub(crate) async fn trace(request: Request, next: Next) -> Response {
+    REQUEST_TIMING
+        .scope(RefCell::new(Some(ServerTiming::new())), async {
+            let mut response = next.run(request).await;
+            REQUEST_TIMING.with(|timing| {
+                if let Some(timing) = timing.take().filter(|timing| timing.authenticated) {
+                    timing.attach(&mut response);
+                }
+            });
+            response
+        })
+        .await
+}
+
+fn update(f: impl FnOnce(&mut ServerTiming)) {
+    let _ = REQUEST_TIMING.try_with(|timing| {
+        if let Some(timing) = timing.borrow_mut().as_mut() {
+            f(timing);
+        }
+    });
+}
+
+pub(crate) fn authenticated() {
+    update(|timing| timing.authenticated = true);
+}
+
+pub(crate) fn record(name: &str, elapsed: Duration) {
+    update(|timing| timing.record(name, elapsed));
+}
+
+pub(crate) fn merge(worker: ServerTiming) {
+    update(|timing| {
+        for (name, ms) in worker.entries {
+            if let Some((_, existing)) = timing.entries.iter_mut().find(|(key, _)| *key == name) {
+                *existing += ms;
+            } else {
+                timing.entries.push((name, ms));
+            }
+        }
+    });
 }
 
 fn valid_token(token: &str) -> bool {

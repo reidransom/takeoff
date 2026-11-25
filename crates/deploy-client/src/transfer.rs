@@ -1,4 +1,7 @@
-use crate::{endpoint::Endpoint, source, PushError};
+use crate::{
+    endpoint::{self, Endpoint},
+    source, PushError,
+};
 use reqwest::{
     blocking::{Body, Client},
     StatusCode,
@@ -45,6 +48,7 @@ fn once(
     endpoint: &Endpoint<'_>,
     directory: &Path,
     slice: &Slice<'_>,
+    phase: Option<&str>,
 ) -> Result<(), PushError> {
     let path = directory.join(slice.path);
     let (mut file, size) = source::open(&path).map_err(|e| PushError::new(slice.path, e))?;
@@ -96,6 +100,7 @@ fn once(
         ))
         .send()
         .map_err(|e| PushError::new(slice.path, e.without_url()))?;
+    endpoint::report_timing(response.headers(), phase);
     if response.status() != StatusCode::NO_CONTENT {
         let status = response.status();
         return Err(PushError::new(slice.path, HttpFailure(status, crate::endpoint::response_error(response))));
@@ -127,9 +132,10 @@ pub(crate) fn send(
     endpoint: &Endpoint<'_>,
     directory: &Path,
     slice: &Slice<'_>,
+    phase: Option<&str>,
 ) -> Result<(), PushError> {
     for attempt in 0..3 {
-        match once(client, endpoint, directory, slice) {
+        match once(client, endpoint, directory, slice, phase) {
             Err(e) if attempt < 2 && retryable(&e) => {
                 std::thread::sleep(std::time::Duration::from_millis(250 << attempt))
             }
@@ -144,6 +150,7 @@ pub(crate) fn parallel(
     directory: &Path,
     jobs: &[Slice<'_>],
     concurrency: usize,
+    phase: Option<&str>,
 ) -> Result<(), PushError> {
     let queue = Mutex::new((0usize, None));
     std::thread::scope(|scope| {
@@ -160,7 +167,7 @@ pub(crate) fn parallel(
                     q.0 += 1;
                     index
                 };
-                if let Err(error) = send(client, endpoint, directory, &jobs[index]) {
+                if let Err(error) = send(client, endpoint, directory, &jobs[index], phase) {
                     queue.lock().unwrap().1.get_or_insert(error);
                 }
             }));

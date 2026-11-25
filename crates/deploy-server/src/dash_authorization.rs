@@ -131,6 +131,7 @@ impl Dash {
                 _ => Error::unavailable(),
             });
         }
+        crate::server_timing::authenticated();
         Self::protocol(headers)?;
         let value: serde_json::Value = strict_json(&bytes).map_err(|_| Error::unavailable())?;
         if value["slug"].as_str() != Some(website)
@@ -155,7 +156,10 @@ impl Dash {
             .header("authorization", credential)
             .send().await.map_err(|_| Error::unavailable())?;
         match response.status() {
-            StatusCode::OK => Ok(()),
+            StatusCode::OK => {
+                crate::server_timing::authenticated();
+                Ok(())
+            }
             StatusCode::UNAUTHORIZED => Err(invalid_token()),
             _ => Err(Error::unavailable()),
         }
@@ -252,6 +256,7 @@ impl Dash {
         }
         let decision: Authorization = strict_json(&bytes).map_err(|_| Error::unavailable())?;
         self.validate(&decision, &request, website)?;
+        crate::server_timing::authenticated();
         Self::protocol(headers)?;
         if branch == "live" {
             return Err(Error::obsolete_branch());

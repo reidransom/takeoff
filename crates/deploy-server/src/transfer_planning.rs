@@ -4,14 +4,14 @@ use crate::{
     dash_authorization::Dash,
     provider::Provider,
     provider_transfers::Operation,
-    server_timing::ServerTiming,
+    server_timing,
     storage,
     upload_sessions::{self, Binding, UploadState},
 };
 use axum::{
     extract::{Path, State},
     http::HeaderMap,
-    response::Response,
+    response::{IntoResponse, Response},
     Json,
 };
 use deploy_core::{
@@ -80,14 +80,13 @@ pub async fn plan(
     Path((website, id)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Result<Response> {
-    let mut timing = ServerTiming::new();
     let auth_started = Instant::now();
     Dash::client_header(&headers)?;
     let session = state.session(&headers, &website, &id).await?;
     state
         .authorize_bound(&headers, &session, Action::Upload)
         .await?;
-    timing.record("auth", auth_started.elapsed());
+    server_timing::record("auth", auth_started.elapsed());
     let storage_started = Instant::now();
     let wanted = session.record.read().await.request.files.clone();
     let sources = sources(&state, &session.binding, &wanted, &session.upload_id).await?;
@@ -150,14 +149,14 @@ pub async fn plan(
         })
         .map(|(i, blob)| (i, blob.clone()))
         .collect();
-    timing.record("storage", storage_started.elapsed());
+    server_timing::record("storage", storage_started.elapsed());
 
     if pending_probes.is_empty() {
         let view_started = Instant::now();
         let received = verified_files(&record.request.files, &verified);
         let body = crate::authenticated_uploads::view_with_received(&record, received);
-        timing.record("storage", view_started.elapsed());
-        return Ok(timing.into_response(Json(body)));
+        server_timing::record("storage", view_started.elapsed());
+        return Ok(Json(body).into_response());
     }
 
     drop(payload);
@@ -168,7 +167,7 @@ pub async fn plan(
         _ = session.stopped(expires_at) => return Err(Error::expired()),
         result = probe_reusable(&state.provider, pending_probes) => result?,
     };
-    timing.record("provider", provider_started.elapsed());
+    server_timing::record("provider", provider_started.elapsed());
 
     let post_started = Instant::now();
     let mut record = session.record.write().await;
@@ -201,8 +200,8 @@ pub async fn plan(
     }
     let received = verified_files(&record.request.files, &verified);
     let body = crate::authenticated_uploads::view_with_received(&record, received);
-    timing.record("storage", post_started.elapsed());
-    Ok(timing.into_response(Json(body)))
+    server_timing::record("storage", post_started.elapsed());
+    Ok(Json(body).into_response())
 }
 
 fn verified_files(files: &[UploadFile], verified: &[bool]) -> Vec<UploadFile> {

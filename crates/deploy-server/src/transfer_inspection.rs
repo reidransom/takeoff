@@ -3,7 +3,7 @@ use crate::{
     authenticated_uploads::Boundary,
     boundary_error::{Error, Result},
     dash_authorization::Dash,
-    server_timing::ServerTiming,
+    server_timing,
     transfer_planning::{probe_reusable, sources},
     upload_sessions::Binding,
 };
@@ -11,7 +11,7 @@ use axum::{
     body::Bytes,
     extract::{Path, State},
     http::HeaderMap,
-    response::Response,
+    response::{IntoResponse, Response},
     Json,
 };
 use deploy_core::{
@@ -63,7 +63,6 @@ pub async fn inspect(
     headers: HeaderMap,
     bytes: std::result::Result<Bytes, axum::extract::rejection::BytesRejection>,
 ) -> Result<Response> {
-    let mut timing = ServerTiming::new();
     let auth_started = Instant::now();
     let credential = Dash::client_header(&headers)?;
     let (mut request, a, _, id) = state
@@ -93,7 +92,7 @@ pub async fn inspect(
         .map_err(|_| Error::unavailable())?;
     let status = response.status();
     let bytes = crate::dash_callbacks::bounded_response_bytes(response).await?;
-    timing.record("auth", auth_started.elapsed());
+    server_timing::record("auth", auth_started.elapsed());
     if status != reqwest::StatusCode::OK {
         return Err(crate::dash_authorization::safe_denial(status, &bytes)
             .unwrap_or_else(Error::unavailable));
@@ -118,7 +117,7 @@ pub async fn inspect(
     let mut current = entries(&inventory.manifest);
     add_assets(&mut current, &inventory);
     let reusable = sources(&state, &binding, &request.files, "").await?;
-    timing.record("storage", storage_started.elapsed());
+    server_timing::record("storage", storage_started.elapsed());
     let mut seen = BTreeSet::new();
     let mut missing_bytes = 0u64;
     for file in &request.files {
@@ -143,11 +142,12 @@ pub async fn inspect(
         }
     }
     if !inventory.cdn_blobs.is_empty() {
-        timing.record("provider", provider_started.elapsed());
+        server_timing::record("provider", provider_started.elapsed());
     }
-    Ok(timing.into_response(Json(
+    Ok(Json(
         json!({"version":1,"added":current.keys().filter(|p| !prior.contains_key(*p)).collect::<Vec<_>>(),"changed":current.iter().filter(|(path, entry)| prior.get(*path).is_some_and(|old| changed(old, entry))).map(|(path, _)| path).collect::<Vec<_>>(),"removed":prior.keys().filter(|p| !current.contains_key(*p)).collect::<Vec<_>>(),"missing_bytes":missing_bytes}),
-    )))
+    )
+    .into_response())
 }
 async fn previous(
     state: &Boundary,

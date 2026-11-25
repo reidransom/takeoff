@@ -4,13 +4,13 @@ use crate::{
     authenticated_uploads::{view, Boundary},
     boundary_error::{Error, Result},
     dash_authorization::Dash,
-    server_timing::ServerTiming,
+    server_timing::{self, ServerTiming},
     upload_sessions::{self, Record, Session, UploadState},
 };
 use axum::{
     extract::{Path, State},
     http::HeaderMap,
-    response::Response,
+    response::{IntoResponse, Response},
     Json,
 };
 use deploy_core::boundary::Action;
@@ -135,7 +135,6 @@ pub async fn finalize(
     Path((website, id)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Result<Response> {
-    let mut timing = ServerTiming::new();
     let auth_started = Instant::now();
     Dash::client_header(&headers)?;
     let session = state.session(&headers, &website, &id).await?;
@@ -151,49 +150,56 @@ pub async fn finalize(
             },
         )
         .await?;
-    timing.record("auth", auth_started.elapsed());
+    server_timing::record("auth", auth_started.elapsed());
     // Finite in-flight work outlives client disconnect, including its live header;
     // it is neither a stored credential nor an unattended mutation retry.
-    tokio::spawn(async move {
-        let seal_started = Instant::now();
-        crate::build_completion::finalize(&state, &session).await?;
-        timing.record("seal", seal_started.elapsed());
-        let (publication, retry_after) = submit(&state, &headers, &session, &mut timing).await?;
-        let pending = publication.get("result").and_then(Value::as_str) == Some("pending");
-        let storage_started = Instant::now();
-        let record = session.record.read().await;
-        let mut response = view(&session, &record)?;
-        timing.record("storage", storage_started.elapsed());
-        response["publication"] = publication;
-        Ok(attach_retry_after(
-            timing.into_response(Json(response)),
-            pending,
-            retry_after,
-        ))
+    let (result, timing) = tokio::spawn(async move {
+        let mut timing = ServerTiming::new();
+        let result = async {
+            let seal_started = Instant::now();
+            let sealed = crate::build_completion::finalize(&state, &session).await;
+            timing.record("seal", seal_started.elapsed());
+            sealed?;
+            let (publication, retry_after) = submit(&state, &headers, &session, &mut timing).await?;
+            let pending = publication.get("result").and_then(Value::as_str) == Some("pending");
+            let storage_started = Instant::now();
+            let record = session.record.read().await;
+            let mut response = view(&session, &record)?;
+            timing.record("storage", storage_started.elapsed());
+            response["publication"] = publication;
+            Ok(attach_retry_after(
+                Json(response).into_response(),
+                pending,
+                retry_after,
+            ))
+        }
+        .await;
+        (result, timing)
     })
     .await
-    .map_err(Error::storage)?
+    .map_err(Error::storage)?;
+    server_timing::merge(timing);
+    result
 }
 pub async fn recover(
     State(state): State<Arc<Boundary>>,
     Path((website, id)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Result<Response> {
-    let mut timing = ServerTiming::new();
     let auth_started = Instant::now();
     Dash::client_header(&headers)?;
     let session = state.session(&headers, &website, &id).await?;
     state
         .authorize_bound(&headers, &session, Action::Recover)
         .await?;
-    timing.record("auth", auth_started.elapsed());
+    server_timing::record("auth", auth_started.elapsed());
     let record = session.record.read().await.clone();
     if record.state != UploadState::Completed || !record.submission_started {
         return Err(Error::conflict("publication_not_submitted"));
     }
     let publish_started = Instant::now();
     let recovered = state.dash.recover(&headers, &record).await;
-    timing.record("dash_publish", publish_started.elapsed());
+    server_timing::record("dash_publish", publish_started.elapsed());
     let (publication, retry_after) = match recovered {
         Ok(recovered) => (
             serde_json::to_value(recovered.publication).map_err(Error::storage)?,
@@ -205,14 +211,14 @@ pub async fn recover(
             }
             let storage_started = Instant::now();
             let mut response = view(&session, &record)?;
-            timing.record("storage", storage_started.elapsed());
+            server_timing::record("storage", storage_started.elapsed());
             let observe_started = Instant::now();
             let retry_after = observe(&state, &record, &mut response).await;
-            timing.record("dash_publish", observe_started.elapsed());
+            server_timing::record("dash_publish", observe_started.elapsed());
             let pending =
                 response["publication"].get("result").and_then(Value::as_str) == Some("pending");
             return Ok(attach_retry_after(
-                timing.into_response(Json(response)),
+                Json(response).into_response(),
                 pending,
                 retry_after,
             ));
@@ -221,10 +227,10 @@ pub async fn recover(
     let pending = publication.get("result").and_then(Value::as_str) == Some("pending");
     let storage_started = Instant::now();
     let mut response = view(&session, &record)?;
-    timing.record("storage", storage_started.elapsed());
+    server_timing::record("storage", storage_started.elapsed());
     response["publication"] = publication;
     Ok(attach_retry_after(
-        timing.into_response(Json(response)),
+        Json(response).into_response(),
         pending,
         retry_after,
     ))

@@ -98,7 +98,6 @@ pub(crate) fn client() -> Result<Client, PushError> {
 pub(crate) struct Reply<T> {
     pub value: T,
     pub retry_after: Option<Duration>,
-    pub server_timing: Option<String>,
 }
 
 fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
@@ -116,40 +115,59 @@ fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
 
 const MAX_SERVER_TIMING_BYTES: usize = 2048;
 
-pub(crate) fn extract_server_timing(headers: &reqwest::header::HeaderMap) -> Option<String> {
+fn extract_server_timing(headers: &reqwest::header::HeaderMap) -> Option<String> {
     let mut joined = String::new();
     for raw in headers.get_all("server-timing") {
         let Ok(text) = raw.to_str() else {
             continue;
         };
-        let trimmed = text.trim();
-        if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
-            continue;
+        for entry in text.split(',').map(str::trim) {
+            let Some((name, duration)) = entry.split_once(";dur=") else {
+                continue;
+            };
+            let (whole, fraction) = duration.split_once('.').unwrap_or((duration, "0"));
+            if name.is_empty()
+                || name.len() > 53
+                || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                || whole.is_empty()
+                || fraction.is_empty()
+                || duration.len() > 16
+                || !whole.bytes().chain(fraction.bytes()).all(|b| b.is_ascii_digit())
+            {
+                continue;
+            }
+            let separator = if joined.is_empty() { "" } else { ", " };
+            if joined.len() + separator.len() + entry.len() > MAX_SERVER_TIMING_BYTES {
+                return Some(joined);
+            }
+            joined.push_str(separator);
+            joined.push_str(entry);
         }
-        let extra = if joined.is_empty() { 0 } else { 2 } + trimmed.len();
-        if joined.len() + extra > MAX_SERVER_TIMING_BYTES {
-            break;
-        }
-        if !joined.is_empty() {
-            joined.push_str(", ");
-        }
-        joined.push_str(trimmed);
     }
     (!joined.is_empty()).then_some(joined)
 }
 
-pub(crate) fn json<T: DeserializeOwned>(request: RequestBuilder) -> Result<T, PushError> {
-    json_reply(request).map(|reply| reply.value)
+pub(crate) fn report_timing(headers: &reqwest::header::HeaderMap, phase: Option<&str>) {
+    if let Some(phase) = phase {
+        if let Some(metrics) = extract_server_timing(headers) {
+            eprintln!("  {phase} [server-timing: {metrics}]");
+        }
+    }
 }
-pub(crate) fn json_reply<T: DeserializeOwned>(
+
+pub(crate) fn json<T: DeserializeOwned>(request: RequestBuilder) -> Result<T, PushError> {
+    timed_json_reply(request, None).map(|reply| reply.value)
+}
+pub(crate) fn timed_json_reply<T: DeserializeOwned>(
     request: RequestBuilder,
+    phase: Option<&str>,
 ) -> Result<Reply<T>, PushError> {
     let response = request
         .send()
         .map_err(|_| PushError::new("HTTP", "transport unavailable or timed out"))?;
     let status = response.status();
     let retry_after = parse_retry_after(response.headers());
-    let server_timing = extract_server_timing(response.headers());
+    report_timing(response.headers(), phase);
     let mut bytes = Vec::new();
     response
         .take(MAX_RESPONSE + 1)
@@ -165,14 +183,14 @@ pub(crate) fn json_reply<T: DeserializeOwned>(
         .map(|value| Reply {
             value,
             retry_after,
-            server_timing,
         })
         .map_err(|_| PushError::new("HTTP", "invalid protocol response"))
 }
-pub(crate) fn empty(request: RequestBuilder) -> Result<(), PushError> {
+pub(crate) fn empty(request: RequestBuilder, phase: Option<&str>) -> Result<(), PushError> {
     let response = request
         .send()
         .map_err(|_| PushError::new("HTTP", "transport unavailable or timed out"))?;
+    report_timing(response.headers(), phase);
     if response.status() != reqwest::StatusCode::NO_CONTENT {
         return Err(response_error(response));
     }

@@ -74,6 +74,10 @@ from a hostname or checked by extra CDN requests. Takeoff publishes prepared
 bytes unchanged: it never runs a builder, cdnware, or an HTML alignment pass.
 Rebuild separately after source changes.
 
+Pass `--timings` to a publish to print coarse server phases for each HTTP response
+and a wall-clock breakdown on stderr. Parallel transfer responses appear in
+completion order; routine stdout is unchanged.
+
 New CDN objects are created with a signed `x-amz-acl: public-read` header on
 single-object PUT and multipart initiation. This grants anonymous asset delivery
 while retaining the owner's full control; private website inputs do not use this

@@ -46,8 +46,6 @@ pub(crate) struct MutateOutcome {
     pub publication: Publication,
     pub polls: usize,
     pub sleep: Duration,
-    pub server_timing: Option<String>,
-    pub poll_server_timing: Option<String>,
 }
 pub(crate) fn mutate(
     client: &Client,
@@ -55,20 +53,27 @@ pub(crate) fn mutate(
     original: &View,
     suffix: &str,
 ) -> Result<Publication, PushError> {
-    mutate_timed(client, endpoint, original, suffix).map(|outcome| outcome.publication)
+    mutate_timed(client, endpoint, original, suffix, false).map(|outcome| outcome.publication)
 }
 pub(crate) fn mutate_timed(
     client: &Client,
     endpoint: &Endpoint<'_>,
     original: &View,
     suffix: &str,
+    timings: bool,
 ) -> Result<MutateOutcome, PushError> {
     // Submit once; a lost reply permits observation only, not another mutation.
-    let first = endpoint::json_reply::<View>(endpoint.post(client, &original.route(suffix)));
+    let first = endpoint::timed_json_reply::<View>(
+        endpoint.post(client, &original.route(suffix)),
+        timings.then_some("finalize response"),
+    );
     let first = match first {
         Ok(reply) => reply,
         Err(error) if !error.uncertain_transport() => return Err(unresolved(&endpoint.options, original, &error.to_string())),
-        Err(_) => endpoint::json_reply(endpoint.get(client, &original.route("")))
+        Err(_) => endpoint::timed_json_reply(
+            endpoint.get(client, &original.route("")),
+            timings.then_some("poll response"),
+        )
             .map_err(|error| if error.uncertain_transport() { unresolved(&endpoint.options, original, "unknown") } else { unresolved(&endpoint.options, original, &error.to_string()) })?,
     };
     follow(
@@ -77,7 +82,10 @@ pub(crate) fn mutate_timed(
         first,
         DEADLINE,
         |remaining| {
-            endpoint::json_reply(endpoint.get(client, &original.route("")).timeout(remaining))
+            endpoint::timed_json_reply(
+                endpoint.get(client, &original.route("")).timeout(remaining),
+                timings.then_some("poll response"),
+            )
         },
         std::thread::sleep,
     )
@@ -94,10 +102,8 @@ fn follow(
     mut sleep: impl FnMut(Duration),
 ) -> Result<MutateOutcome, PushError> {
     let deadline = Instant::now() + budget;
-    let first_server_timing = reply.server_timing.clone();
     let mut polls = 0usize;
     let mut sleep_total = Duration::ZERO;
-    let mut poll_server_timing = None;
     let mut backoff = INITIAL_POLL_BACKOFF;
     loop {
         reply
@@ -114,8 +120,6 @@ fn follow(
                     publication,
                     polls,
                     sleep: sleep_total,
-                    server_timing: first_server_timing,
-                    poll_server_timing,
                 });
             }
             "failed" => {
@@ -152,7 +156,6 @@ fn follow(
         }
         polls += 1;
         reply = observe(remaining).map_err(|error| if error.uncertain_transport() { unresolved(site, original, "unknown") } else { unresolved(site, original, &error.to_string()) })?;
-        poll_server_timing = reply.server_timing.clone();
     }
 }
 
@@ -192,7 +195,6 @@ mod tests {
         endpoint::Reply {
             value: view(result),
             retry_after,
-            server_timing: None,
         }
     }
     #[test]
@@ -293,7 +295,6 @@ mod tests {
             endpoint::Reply {
                 value: invalid,
                 retry_after: Some(Duration::ZERO),
-                server_timing: None,
             },
             DEADLINE,
             |_| panic!("invalid response"),
@@ -312,7 +313,6 @@ mod tests {
             endpoint::Reply {
                 value: completed,
                 retry_after: Some(Duration::ZERO),
-                server_timing: None,
             },
             DEADLINE,
             |_| panic!("no publication to follow"),

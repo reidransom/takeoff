@@ -1,7 +1,7 @@
 use crate::{
     boundary_error::{Error, Result},
     dash_authorization::Dash,
-    server_timing::ServerTiming,
+    server_timing,
     streaming,
     upload_sessions::{self, Record, Session, Sessions, UploadState},
 };
@@ -140,6 +140,7 @@ pub fn router(state: Arc<Boundary>, max_manifest_bytes: usize) -> Router {
         .fallback(|| async { Error::missing() })
         .layer(axum::extract::DefaultBodyLimit::max(max_manifest_bytes))
         .layer(middleware::from_fn(no_store))
+        .layer(middleware::from_fn(server_timing::trace))
         .with_state(state)
 }
 async fn request_gate(
@@ -189,11 +190,10 @@ async fn website(
     Path(website): Path<String>,
     headers: HeaderMap,
 ) -> Result<Response> {
-    let mut timing = ServerTiming::new();
     let started = Instant::now();
     let value = state.dash.website(&headers, &website).await?;
-    timing.record("auth", started.elapsed());
-    Ok(timing.into_response(Json(value)))
+    server_timing::record("auth", started.elapsed());
+    Ok(Json(value).into_response())
 }
 
 async fn create(
@@ -202,12 +202,11 @@ async fn create(
     headers: HeaderMap,
     bytes: std::result::Result<Bytes, axum::extract::rejection::BytesRejection>,
 ) -> Result<Response> {
-    let mut timing = ServerTiming::new();
     let auth_started = Instant::now();
     let (request, authorization, size, id) = state
         .upload_request(&headers, &website, bytes, Action::Upload)
         .await?;
-    timing.record("auth", auth_started.elapsed());
+    server_timing::record("auth", auth_started.elapsed());
     let storage_started = Instant::now();
     let session = state
         .sessions
@@ -215,38 +214,37 @@ async fn create(
         .await?;
     let record = session.record.read().await;
     let body = view(&session, &record)?;
-    timing.record("storage", storage_started.elapsed());
-    Ok(timing.into_response((StatusCode::CREATED, Json(body))))
+    server_timing::record("storage", storage_started.elapsed());
+    Ok((StatusCode::CREATED, Json(body)).into_response())
 }
 async fn status(
     State(state): State<Arc<Boundary>>,
     Path((website, id)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Result<Response> {
-    let mut timing = ServerTiming::new();
     let auth_started = Instant::now();
     Dash::client_header(&headers)?;
     let session = state.session(&headers, &website, &id).await?;
     state
         .authorize_bound(&headers, &session, Action::Inspect)
         .await?;
-    timing.record("auth", auth_started.elapsed());
+    server_timing::record("auth", auth_started.elapsed());
     let storage_started = Instant::now();
     let record = session.record.read().await.clone();
     let mut response = view(&session, &record)?;
-    timing.record("storage", storage_started.elapsed());
+    server_timing::record("storage", storage_started.elapsed());
     let mut retry_after = None;
     if record.submission_started {
         let publish_started = Instant::now();
         retry_after = crate::daemon_publication::observe(&state, &record, &mut response).await;
-        timing.record("dash_publish", publish_started.elapsed());
+        server_timing::record("dash_publish", publish_started.elapsed());
     }
     let pending = response["publication"]
         .get("result")
         .and_then(serde_json::Value::as_str)
         == Some("pending");
     Ok(crate::daemon_publication::attach_retry_after(
-        timing.into_response(Json(response)),
+        Json(response).into_response(),
         pending,
         retry_after,
     ))
@@ -256,14 +254,13 @@ async fn abort(
     Path((website, id)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Result<Response> {
-    let mut timing = ServerTiming::new();
     let auth_started = Instant::now();
     Dash::client_header(&headers)?;
     let session = state.session(&headers, &website, &id).await?;
     state
         .authorize_bound(&headers, &session, Action::Upload)
         .await?;
-    timing.record("auth", auth_started.elapsed());
+    server_timing::record("auth", auth_started.elapsed());
     // Revocation and cleanup outlive a disconnected caller, never its token.
     let storage_started = Instant::now();
     tokio::spawn(async move {
@@ -276,8 +273,8 @@ async fn abort(
     })
     .await
     .map_err(Error::storage)??;
-    timing.record("storage", storage_started.elapsed());
-    Ok(timing.into_response(StatusCode::NO_CONTENT))
+    server_timing::record("storage", storage_started.elapsed());
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 async fn write(
     State(state): State<Arc<Boundary>>,
@@ -285,14 +282,13 @@ async fn write(
     headers: HeaderMap,
     body: Body,
 ) -> Result<Response> {
-    let mut timing = ServerTiming::new();
     let auth_started = Instant::now();
     Dash::client_header(&headers)?;
     let session = state.session(&headers, &website, &id).await?;
     state
         .authorize_bound(&headers, &session, Action::Upload)
         .await?;
-    timing.record("auth", auth_started.elapsed());
+    server_timing::record("auth", auth_started.elapsed());
     validate_relative_path(&path).map_err(|_| Error::invalid())?;
     let role = match role.as_str() {
         "public" => FileRole::Public,
@@ -337,8 +333,8 @@ async fn write(
         .install_build_file(&payload, &upload_sessions::file_path(&entry))
         .map_err(Error::storage)?;
     drop(record);
-    timing.record("storage", storage_started.elapsed());
-    Ok(timing.into_response(StatusCode::NO_CONTENT))
+    server_timing::record("storage", storage_started.elapsed());
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 pub(crate) fn view(session: &Session, record: &Record) -> Result<serde_json::Value> {
     let received = if record.state == UploadState::Completed {

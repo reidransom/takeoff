@@ -58,6 +58,7 @@ impl Fixture {
             let deadline = Instant::now() + Duration::from_secs(40);
             let mut view = Value::Null;
             let mut finalized = false;
+            let mut polls = 0;
             while !stopped.load(Ordering::SeqCst) && Instant::now() < deadline {
                 let (socket, _) = match listener.accept() {
                     Ok(v) => v,
@@ -199,11 +200,16 @@ impl Fixture {
                         }
                     }
                     assert!(finalized);
+                    if route.starts_with("GET ") {
+                        polls += 1;
+                    }
                     let result = if fault == "failed" {
                         "failed"
                     } else if fault == "unknown" {
                         "unknown"
-                    } else if fault == "pending" && route.ends_with("/finalize") {
+                    } else if (fault == "pending" && route.ends_with("/finalize"))
+                        || (fault == "timings" && polls < 2)
+                    {
                         "pending"
                     } else {
                         "succeeded"
@@ -247,6 +253,14 @@ impl Fixture {
                         "Server-Timing: auth;dur=1.9, storage;dur=0.8, provider;dur=4.5, total;dur=7.2\r\n"
                     } else if route.ends_with("/finalize") {
                         "Server-Timing: auth;dur=2.0, seal;dur=3.0, dash_publish;dur=150.0, dash_caddy_validate;dur=123.4, total;dur=156.0\r\n"
+                    } else if route.starts_with("PUT ") && route.contains("/files/") {
+                        "Server-Timing: storage;dur=4.0, total;dur=5.0\r\n"
+                    } else if route.starts_with("PUT ") && route.contains("/assets/") {
+                        "Server-Timing: provider;dur=6.0, total;dur=7.0\r\n"
+                    } else if route.starts_with("GET ") && polls == 1 {
+                        "Server-Timing: auth;dur=8.0, total;dur=9.0, ignored;desc=\"/private/path\"\r\n"
+                    } else if route.starts_with("GET ") && polls == 2 {
+                        "Server-Timing: auth;dur=10.0, total;dur=11.0\r\n"
                     } else {
                         ""
                     }
@@ -704,13 +718,23 @@ fn timings_flag_prints_breakdown_to_stderr_without_changing_stdout() {
         "[server-timing: auth;dur=1.9, storage;dur=0.8, provider;dur=4.5, total;dur=7.2]",
         "upload_files:",
         "upload_cdn:",
+        "CDN PUT response [server-timing: provider;dur=6.0, total;dur=7.0]",
         "finalize:",
-        "(polls=0, sleep=0.0ms)",
+        "(polls=2, sleep=",
+        "poll response [server-timing: auth;dur=8.0, total;dur=9.0]",
+        "poll response [server-timing: auth;dur=10.0, total;dur=11.0]",
         "[server-timing: auth;dur=2.0, seal;dur=3.0, dash_publish;dur=150.0, dash_caddy_validate;dur=123.4, total;dur=156.0]",
         "total:",
     ] {
         assert!(stderr.contains(expected), "missing {expected:?} in stderr:\n{stderr}");
     }
     assert!(!stderr.contains("file-token"));
+    assert_eq!(
+        stderr
+            .matches("file PUT response [server-timing: storage;dur=4.0, total;dur=5.0]")
+            .count(),
+        2
+    );
+    assert!(!stderr.contains("/private/path"));
     assert!(!stderr.contains(timed_fixture.home.path().to_str().unwrap()));
 }

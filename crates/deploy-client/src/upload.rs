@@ -216,22 +216,17 @@ impl Website {
 }
 struct UploadTimings {
     plan: Duration,
-    plan_server_timing: Option<String>,
     upload_files: Duration,
     upload_cdn: Duration,
 }
 struct PushTimings {
     scan: Duration,
     website: Duration,
-    website_server_timing: Option<String>,
     create: Duration,
-    create_server_timing: Option<String>,
     upload: UploadTimings,
     finalize: Duration,
     finalize_polls: usize,
     finalize_sleep: Duration,
-    finalize_server_timing: Option<String>,
-    finalize_poll_server_timing: Option<String>,
     total: Duration,
 }
 impl PushTimings {
@@ -239,53 +234,24 @@ impl PushTimings {
         fn ms(duration: Duration) -> f64 {
             duration.as_secs_f64() * 1000.0
         }
-        fn push_line(out: &mut String, name: &str, duration: Duration, header: Option<&str>) {
-            match header {
-                Some(header) => {
-                    let _ = writeln!(out, "  {name}: {:.1} [server-timing: {header}]", ms(duration));
-                }
-                None => {
-                    let _ = writeln!(out, "  {name}: {:.1}", ms(duration));
-                }
-            }
+        fn push_line(out: &mut String, name: &str, duration: Duration) {
+            let _ = writeln!(out, "  {name}: {:.1}", ms(duration));
         }
         let mut out = String::from("timings (ms):\n");
-        push_line(&mut out, "scan", self.scan, None);
-        push_line(
-            &mut out,
-            "website",
-            self.website,
-            self.website_server_timing.as_deref(),
-        );
-        push_line(
-            &mut out,
-            "create",
-            self.create,
-            self.create_server_timing.as_deref(),
-        );
-        push_line(
-            &mut out,
-            "plan",
-            self.upload.plan,
-            self.upload.plan_server_timing.as_deref(),
-        );
-        push_line(&mut out, "upload_files", self.upload.upload_files, None);
-        push_line(&mut out, "upload_cdn", self.upload.upload_cdn, None);
-        let _ = write!(
+        push_line(&mut out, "scan", self.scan);
+        push_line(&mut out, "website", self.website);
+        push_line(&mut out, "create", self.create);
+        push_line(&mut out, "plan", self.upload.plan);
+        push_line(&mut out, "upload_files", self.upload.upload_files);
+        push_line(&mut out, "upload_cdn", self.upload.upload_cdn);
+        let _ = writeln!(
             &mut out,
             "  finalize: {:.1} (polls={}, sleep={:.1}ms)",
             ms(self.finalize),
             self.finalize_polls,
             ms(self.finalize_sleep),
         );
-        if let Some(header) = self.finalize_server_timing.as_deref() {
-            let _ = write!(&mut out, " [server-timing: {header}]");
-        }
-        if let Some(header) = self.finalize_poll_server_timing.as_deref() {
-            let _ = write!(&mut out, " [poll-server-timing: {header}]");
-        }
-        out.push('\n');
-        push_line(&mut out, "total", self.total, None);
+        push_line(&mut out, "total", self.total);
         out
     }
 }
@@ -300,13 +266,18 @@ pub(crate) fn push(
     let client = endpoint::client()?;
     // Resolve output metadata before creating any upload/publication mutation.
     let website_started = Instant::now();
-    let website_reply = endpoint::json_reply::<Website>(endpoint.get(&client, ""))?;
+    let website_reply = endpoint::timed_json_reply::<Website>(
+        endpoint.get(&client, ""),
+        options.timings.then_some("website response"),
+    )?;
     let website_elapsed = website_started.elapsed();
     let website = website_reply.value;
     let live_url = website.url(endpoint.site, &options.branch)?;
     let create_started = Instant::now();
-    let create_reply =
-        endpoint::json_reply::<View>(endpoint.post(&client, "uploads").json(request))?;
+    let create_reply = endpoint::timed_json_reply::<View>(
+        endpoint.post(&client, "uploads").json(request),
+        options.timings.then_some("create response"),
+    )?;
     let create_elapsed = create_started.elapsed();
     let initial = create_reply.value;
     initial.validate(None, Some((endpoint.site, request)))?;
@@ -317,21 +288,17 @@ pub(crate) fn push(
         push_upload(directory, endpoint, options, request, &client, &initial)
             .map_err(|error| outcomes::unresolved(&endpoint.options, &initial, &error.to_string()))?;
     let finalize_started = Instant::now();
-    let finalize = outcomes::mutate_timed(&client, endpoint, &initial, "/finalize")?;
+    let finalize = outcomes::mutate_timed(&client, endpoint, &initial, "/finalize", options.timings)?;
     let finalize_elapsed = finalize_started.elapsed();
     if options.timings {
         let report = PushTimings {
             scan: scan_elapsed,
             website: website_elapsed,
-            website_server_timing: website_reply.server_timing,
             create: create_elapsed,
-            create_server_timing: create_reply.server_timing,
             upload: upload_timings,
             finalize: finalize_elapsed,
             finalize_polls: finalize.polls,
             finalize_sleep: finalize.sleep,
-            finalize_server_timing: finalize.server_timing,
-            finalize_poll_server_timing: finalize.poll_server_timing,
             total: total_started.elapsed(),
         };
         eprint!("{}", report.format());
@@ -359,7 +326,10 @@ fn push_upload(
     initial: &View,
 ) -> Result<(usize, usize, UploadTimings), PushError> {
     let plan_started = Instant::now();
-    let plan_reply = endpoint::json_reply::<View>(endpoint.post(client, &initial.route("/plan")))?;
+    let plan_reply = endpoint::timed_json_reply::<View>(
+        endpoint.post(client, &initial.route("/plan")),
+        options.timings.then_some("plan response"),
+    )?;
     let plan_elapsed = plan_started.elapsed();
     let plan = plan_reply.value;
     plan.validate(Some(initial), Some((endpoint.site, request)))?;
@@ -384,7 +354,14 @@ fn push_upload(
             digest: Some(&file.sha256),
         });
     }
-    transfer::parallel(client, endpoint, directory, &jobs, options.concurrency)?;
+    transfer::parallel(
+        client,
+        endpoint,
+        directory,
+        &jobs,
+        options.concurrency,
+        options.timings.then_some("file PUT response"),
+    )?;
     let upload_files = files_started.elapsed();
     let cdn_started = Instant::now();
     let mut uploaded = 0;
@@ -410,6 +387,7 @@ fn push_upload(
                     size: blob.size,
                     digest: blob.sha256.as_deref(),
                 },
+                options.timings.then_some("CDN PUT response"),
             )?;
         } else {
             let jobs = (0..parts)
@@ -431,9 +409,19 @@ fn push_upload(
                     }
                 })
                 .collect::<Vec<_>>();
-            transfer::parallel(client, endpoint, directory, &jobs, options.concurrency)?;
+            transfer::parallel(
+                client,
+                endpoint,
+                directory,
+                &jobs,
+                options.concurrency,
+                options.timings.then_some("CDN part PUT response"),
+            )?;
             // Completion is same-identity and idempotent in the daemon, never provider URLs.
-            endpoint::empty(endpoint.post(client, &format!("{route}/complete")))?;
+            endpoint::empty(
+                endpoint.post(client, &format!("{route}/complete")),
+                options.timings.then_some("CDN completion response"),
+            )?;
         }
     }
     let upload_cdn = cdn_started.elapsed();
@@ -442,7 +430,6 @@ fn push_upload(
         reused,
         UploadTimings {
             plan: plan_elapsed,
-            plan_server_timing: plan_reply.server_timing,
             upload_files,
             upload_cdn,
         },

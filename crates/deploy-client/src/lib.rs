@@ -85,8 +85,9 @@ pub fn dry_run_directory(
     let endpoint = endpoint::Endpoint::daemon(base_url, &options.site, &token)?
         .context(options.target.as_deref(), options.api_key_env.as_deref());
     let inspect_started = std::time::Instant::now();
-    let reply = endpoint::json_reply::<DryRunSummary>(
+    let reply = endpoint::timed_json_reply::<DryRunSummary>(
         endpoint.post(&endpoint::client()?, "plan").json(&request),
+        options.timings.then_some("inspect response"),
     )?;
     let inspect_elapsed = inspect_started.elapsed();
     let summary = reply.value;
@@ -97,14 +98,7 @@ pub fn dry_run_directory(
     if options.timings {
         eprintln!("timings (ms):");
         eprintln!("  scan: {:.1}", scan_elapsed.as_secs_f64() * 1000.0);
-        if let Some(header) = &reply.server_timing {
-            eprintln!(
-                "  inspect: {:.1} [server-timing: {header}]",
-                inspect_elapsed.as_secs_f64() * 1000.0
-            );
-        } else {
-            eprintln!("  inspect: {:.1}", inspect_elapsed.as_secs_f64() * 1000.0);
-        }
+        eprintln!("  inspect: {:.1}", inspect_elapsed.as_secs_f64() * 1000.0);
         eprintln!("  total: {:.1}", total_started.elapsed().as_secs_f64() * 1000.0);
     }
     Ok(summary)
