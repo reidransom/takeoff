@@ -2,6 +2,7 @@ use crate::{
     authenticated_uploads::Boundary,
     boundary_error::{Error, Result},
     provider::Completion,
+    server_timing::ServerTiming,
     storage, streaming,
     upload_sessions::{self, Record, Session},
 };
@@ -9,10 +10,11 @@ use axum::{
     body::Body,
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
+    response::Response,
 };
 use deploy_core::{boundary::Action, transfer::{multipart_count, CdnBlob}};
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::{sync::Arc, time::Instant};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
@@ -110,8 +112,12 @@ pub async fn single(
     Path((website, id, entry_id)): Path<(String, String, String)>,
     headers: HeaderMap,
     body: Body,
-) -> Result<StatusCode> {
+) -> Result<Response> {
+    let mut timing = ServerTiming::new();
+    let auth_started = Instant::now();
     let session = bound(&state, &headers, &website, &id).await?;
+    timing.record("auth", auth_started.elapsed());
+    let storage_started = Instant::now();
     let mut record = session.record.write().await;
     session.open(&record)?;
     let _permit = state
@@ -125,17 +131,25 @@ pub async fn single(
         return Err(Error::invalid());
     }
     if matches!(record.provider[i], Operation::Available) {
-        return Ok(StatusCode::NO_CONTENT);
+        timing.record("storage", storage_started.elapsed());
+        return Ok(timing.into_response(StatusCode::NO_CONTENT));
     }
     let spool = storage::subdirectory(&session.root, "spool").map_err(Error::storage)?;
     let (temp, payload) = streaming::receive_for_session(
         &session, &record, body, blob.size, blob.sha256.as_deref(), &spool,
     )
     .await?;
-    if state.provider.reusable(&blob).await? {
+    timing.record("storage", storage_started.elapsed());
+    let provider_started = Instant::now();
+    let reusable = state.provider.reusable(&blob).await?;
+    timing.record("provider", provider_started.elapsed());
+    if reusable {
+        let storage_started = Instant::now();
         checkpoint(&session, &mut record, i, Operation::Available)?;
-        return Ok(StatusCode::NO_CONTENT);
+        timing.record("storage", storage_started.elapsed());
+        return Ok(timing.into_response(StatusCode::NO_CONTENT));
     }
+    let storage_started = Instant::now();
     match &record.provider[i] {
         Operation::Pending => checkpoint(
             &session,
@@ -148,20 +162,29 @@ pub async fn single(
         Operation::Single { .. } => {}
         _ => return Err(Error::conflict("provider_unresolved")),
     }
+    timing.record("storage", storage_started.elapsed());
+    let provider_started = Instant::now();
     state.provider.put(&blob, temp.file, &payload).await?;
     if blob.sha256.is_some() {
         state.provider.require_reusable(&blob).await?;
     }
+    timing.record("provider", provider_started.elapsed());
+    let storage_started = Instant::now();
     checkpoint(&session, &mut record, i, Operation::Available)?;
-    Ok(StatusCode::NO_CONTENT)
+    timing.record("storage", storage_started.elapsed());
+    Ok(timing.into_response(StatusCode::NO_CONTENT))
 }
 pub async fn part(
     State(state): State<Arc<Boundary>>,
     Path((website, id, entry_id, number)): Path<(String, String, String, u32)>,
     headers: HeaderMap,
     body: Body,
-) -> Result<StatusCode> {
+) -> Result<Response> {
+    let mut timing = ServerTiming::new();
+    let auth_started = Instant::now();
     let session = bound(&state, &headers, &website, &id).await?;
+    timing.record("auth", auth_started.elapsed());
+    let storage_started = Instant::now();
     let mut record = session.record.write().await;
     session.open(&record)?;
     let _permit = state
@@ -174,17 +197,25 @@ pub async fn part(
     let part_index = number.checked_sub(1).ok_or_else(Error::invalid)? as usize;
     let (size, part_digest) = blob.part(part_index).ok_or_else(Error::invalid)?;
     if matches!(record.provider[i], Operation::Available) {
-        return Ok(StatusCode::NO_CONTENT);
+        timing.record("storage", storage_started.elapsed());
+        return Ok(timing.into_response(StatusCode::NO_CONTENT));
     }
     let spool = storage::subdirectory(&session.root, "spool").map_err(Error::storage)?;
     let (temp, payload) =
         streaming::receive_for_session(&session, &record, body, size, part_digest, &spool).await?;
+    timing.record("storage", storage_started.elapsed());
     if matches!(record.provider[i], Operation::Pending) {
-        if state.provider.reusable(&blob).await? {
+        let provider_started = Instant::now();
+        let reusable = state.provider.reusable(&blob).await?;
+        timing.record("provider", provider_started.elapsed());
+        if reusable {
+            let storage_started = Instant::now();
             checkpoint(&session, &mut record, i, Operation::Available)?;
-            return Ok(StatusCode::NO_CONTENT);
+            timing.record("storage", storage_started.elapsed());
+            return Ok(timing.into_response(StatusCode::NO_CONTENT));
         }
         let operation_id = upload_sessions::uuid();
+        let storage_started = Instant::now();
         checkpoint(
             &session,
             &mut record,
@@ -193,7 +224,11 @@ pub async fn part(
                 operation_id: operation_id.clone(),
             },
         )?;
+        timing.record("storage", storage_started.elapsed());
+        let provider_started = Instant::now();
         let upload_id = state.provider.initiate(&blob).await?;
+        timing.record("provider", provider_started.elapsed());
+        let storage_started = Instant::now();
         checkpoint(
             &session,
             &mut record,
@@ -204,6 +239,7 @@ pub async fn part(
                 etags: vec![String::new(); multipart_count(blob.size) as usize],
             },
         )?;
+        timing.record("storage", storage_started.elapsed());
     }
     let Operation::Multipart {
         operation_id,
@@ -213,10 +249,13 @@ pub async fn part(
     else {
         return Err(Error::conflict("provider_unresolved"));
     };
+    let provider_started = Instant::now();
     etags[part_index] = state
         .provider
         .part(&blob, &upload_id, number, temp.file, &payload)
         .await?;
+    timing.record("provider", provider_started.elapsed());
+    let storage_started = Instant::now();
     checkpoint(
         &session,
         &mut record,
@@ -227,14 +266,19 @@ pub async fn part(
             etags,
         },
     )?;
-    Ok(StatusCode::NO_CONTENT)
+    timing.record("storage", storage_started.elapsed());
+    Ok(timing.into_response(StatusCode::NO_CONTENT))
 }
 pub async fn complete(
     State(state): State<Arc<Boundary>>,
     Path((website, id, entry_id)): Path<(String, String, String)>,
     headers: HeaderMap,
-) -> Result<StatusCode> {
+) -> Result<Response> {
+    let mut timing = ServerTiming::new();
+    let auth_started = Instant::now();
     let session = bound(&state, &headers, &website, &id).await?;
+    timing.record("auth", auth_started.elapsed());
+    let storage_started = Instant::now();
     let mut record = session.record.write().await;
     session.open(&record)?;
     let i = index(&session, &entry_id)?;
@@ -243,7 +287,8 @@ pub async fn complete(
         return Err(Error::invalid());
     }
     if matches!(record.provider[i], Operation::Available) {
-        return Ok(StatusCode::NO_CONTENT);
+        timing.record("storage", storage_started.elapsed());
+        return Ok(timing.into_response(StatusCode::NO_CONTENT));
     }
     if matches!(record.provider[i], Operation::Initiating { .. }) {
         return Err(Error::conflict("provider_unresolved"));
@@ -264,13 +309,21 @@ pub async fn complete(
     if etags.iter().any(String::is_empty) {
         return Err(Error::conflict("transfer_incomplete"));
     }
+    timing.record("storage", storage_started.elapsed());
     // A different session may have published the key since planning or part
     // upload, or our own completion may have succeeded without a response.
-    if state.provider.reusable(&blob).await? {
+    let provider_started = Instant::now();
+    let reusable = state.provider.reusable(&blob).await?;
+    if reusable {
         state.provider.abort(&blob, &upload_id).await?;
+        timing.record("provider", provider_started.elapsed());
+        let storage_started = Instant::now();
         checkpoint(&session, &mut record, i, Operation::Available)?;
-        return Ok(StatusCode::NO_CONTENT);
+        timing.record("storage", storage_started.elapsed());
+        return Ok(timing.into_response(StatusCode::NO_CONTENT));
     }
+    timing.record("provider", provider_started.elapsed());
+    let storage_started = Instant::now();
     checkpoint(
         &session,
         &mut record,
@@ -281,18 +334,27 @@ pub async fn complete(
             etags: etags.clone(),
         },
     )?;
+    timing.record("storage", storage_started.elapsed());
+    let provider_started = Instant::now();
     let outcome = state.provider.complete(&blob, &upload_id, &etags).await?;
+    timing.record("provider", provider_started.elapsed());
     if outcome == Completion::UploadGone {
         // Completion may have consumed the upload ID without a response.
         // If the key still cannot be reused, allow the parts to be restaged.
+        let storage_started = Instant::now();
         checkpoint(&session, &mut record, i, Operation::Pending)?;
         record.planned_provider_keys.remove(&blob.key);
+        timing.record("storage", storage_started.elapsed());
     }
     if outcome == Completion::UploadGone || blob.sha256.is_some() {
+        let provider_started = Instant::now();
         state.provider.require_reusable(&blob).await?;
+        timing.record("provider", provider_started.elapsed());
     }
+    let storage_started = Instant::now();
     checkpoint(&session, &mut record, i, Operation::Available)?;
-    Ok(StatusCode::NO_CONTENT)
+    timing.record("storage", storage_started.elapsed());
+    Ok(timing.into_response(StatusCode::NO_CONTENT))
 }
 pub async fn cleanup(state: &Boundary, session: &Session) -> Result<()> {
     let mut record = session.record.write().await;

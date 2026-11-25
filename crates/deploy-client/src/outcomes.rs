@@ -41,12 +41,28 @@ pub(crate) fn require_success(publication: &Publication) -> Result<(), PushError
         ),
     ))
 }
+#[derive(Debug)]
+pub(crate) struct MutateOutcome {
+    pub publication: Publication,
+    pub polls: usize,
+    pub sleep: Duration,
+    pub server_timing: Option<String>,
+    pub poll_server_timing: Option<String>,
+}
 pub(crate) fn mutate(
     client: &Client,
     endpoint: &Endpoint<'_>,
     original: &View,
     suffix: &str,
 ) -> Result<Publication, PushError> {
+    mutate_timed(client, endpoint, original, suffix).map(|outcome| outcome.publication)
+}
+pub(crate) fn mutate_timed(
+    client: &Client,
+    endpoint: &Endpoint<'_>,
+    original: &View,
+    suffix: &str,
+) -> Result<MutateOutcome, PushError> {
     // Submit once; a lost reply permits observation only, not another mutation.
     let first = endpoint::json_reply::<View>(endpoint.post(client, &original.route(suffix)));
     let first = match first {
@@ -69,24 +85,34 @@ pub(crate) fn mutate(
 fn follow(
     site: &str,
     original: &View,
-    mut reply: (View, Duration),
+    mut reply: endpoint::Reply<View>,
     budget: Duration,
-    mut observe: impl FnMut(Duration) -> Result<(View, Duration), PushError>,
+    mut observe: impl FnMut(Duration) -> Result<endpoint::Reply<View>, PushError>,
     mut sleep: impl FnMut(Duration),
-) -> Result<Publication, PushError> {
+) -> Result<MutateOutcome, PushError> {
     let deadline = Instant::now() + budget;
+    let first_server_timing = reply.server_timing.clone();
+    let mut polls = 0usize;
+    let mut sleep_total = Duration::ZERO;
+    let mut poll_server_timing = None;
     loop {
         reply
-            .0
+            .value
             .validate(Some(original), None)
             .map_err(|_| unresolved(site, original, "unknown (invalid bound response)"))?;
-        let Some(publication) = reply.0.publication else {
+        let Some(publication) = reply.value.publication else {
             return Err(unresolved(site, original, "unknown"));
         };
         match publication.result.as_str() {
             "succeeded" => {
                 require_success(&publication)?;
-                return Ok(publication);
+                return Ok(MutateOutcome {
+                    publication,
+                    polls,
+                    sleep: sleep_total,
+                    server_timing: first_server_timing,
+                    poll_server_timing,
+                });
             }
             "failed" => {
                 return Err(unresolved(site, original, &require_success(&publication).unwrap_err().to_string()));
@@ -103,16 +129,19 @@ fn follow(
             _ => return Err(unresolved(site, original, "unknown")),
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
-        let wait = reply.1.max(Duration::from_millis(1));
+        let wait = reply.retry_after.max(Duration::from_millis(1));
         if remaining <= wait {
             return Err(unresolved(site, original, "pending"));
         }
         sleep(wait);
+        sleep_total += wait;
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(unresolved(site, original, "pending"));
         }
+        polls += 1;
         reply = observe(remaining).map_err(|error| if error.uncertain_transport() { unresolved(site, original, "unknown") } else { unresolved(site, original, &error.to_string()) })?;
+        poll_server_timing = reply.server_timing.clone();
     }
 }
 
@@ -148,24 +177,33 @@ mod tests {
             "manifest":inventory.manifest,"error":null,"attempt":1,"original_evidence":null}
         })).unwrap()
     }
+    fn reply(result: &str, retry_after: Duration) -> endpoint::Reply<View> {
+        endpoint::Reply {
+            value: view(result),
+            retry_after,
+            server_timing: None,
+        }
+    }
     #[test]
     fn pending_follows_same_identity_and_honors_retry_after() {
         let original = view("pending");
         let mut observations = 0;
         let mut waits = vec![];
-        follow(
+        let outcome = follow(
             "site",
             &original,
-            (view("pending"), Duration::from_secs(2)),
+            reply("pending", Duration::from_secs(2)),
             Duration::from_secs(3),
             |_| {
                 observations += 1;
-                Ok((view("succeeded"), Duration::from_secs(1)))
+                Ok(reply("succeeded", Duration::from_secs(1)))
             },
             |wait| waits.push(wait),
         )
         .unwrap();
         assert_eq!(observations, 1);
+        assert_eq!(outcome.polls, 1);
+        assert_eq!(outcome.sleep, Duration::from_secs(2));
         assert_eq!(waits, [Duration::from_secs(2)]);
     }
     #[test]
@@ -174,7 +212,7 @@ mod tests {
         let error = follow(
             "site",
             &original,
-            (view("pending"), Duration::from_secs(30)),
+            reply("pending", Duration::from_secs(30)),
             Duration::ZERO,
             |_| panic!("must not observe"),
             |_| panic!("must not wait"),
@@ -187,7 +225,7 @@ mod tests {
         let error = follow(
             "site",
             &original,
-            (view("unknown"), Duration::ZERO),
+            reply("unknown", Duration::ZERO),
             DEADLINE,
             |_| panic!("unknown never retries"),
             |_| panic!("unknown never waits"),
@@ -199,7 +237,11 @@ mod tests {
         assert!(follow(
             "site",
             &original,
-            (invalid, Duration::ZERO),
+            endpoint::Reply {
+                value: invalid,
+                retry_after: Duration::ZERO,
+                server_timing: None,
+            },
             DEADLINE,
             |_| panic!("invalid response"),
             |_| panic!("invalid response")
@@ -214,7 +256,11 @@ mod tests {
         let error = follow(
             "site",
             &original,
-            (completed, Duration::ZERO),
+            endpoint::Reply {
+                value: completed,
+                retry_after: Duration::ZERO,
+                server_timing: None,
+            },
             DEADLINE,
             |_| panic!("no publication to follow"),
             |_| panic!("no publication to follow"),

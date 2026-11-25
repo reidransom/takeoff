@@ -46,6 +46,9 @@ pub(super) struct PushArgs {
     /// Required credential environment variable (overrides the selected target)
     #[arg(long)]
     pub api_key_env: Option<String>,
+    /// Print per-phase timing breakdown and Server-Timing headers to stderr
+    #[arg(long)]
+    pub timings: bool,
 }
 
 #[derive(Default, Deserialize)]
@@ -314,6 +317,7 @@ impl PushArgs {
                 concurrency: self.concurrency as usize,
                 api_key_env: connection.api_key_env,
                 target: connection.target,
+                timings: self.timings,
             },
             dry_run: self.dry_run,
         })

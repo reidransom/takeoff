@@ -59,6 +59,7 @@ pub struct PushOptions {
     pub concurrency: usize,
     pub api_key_env: Option<String>,
     pub target: Option<String>,
+    pub timings: bool,
 }
 #[derive(Debug, serde::Deserialize, serde::Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -75,16 +76,36 @@ pub fn dry_run_directory(
     base_url: &str,
     options: &PushOptions,
 ) -> Result<DryRunSummary, PushError> {
+    let total_started = std::time::Instant::now();
+    let scan_started = std::time::Instant::now();
     let request = source::scan(directory.as_ref(), options)?;
+    let scan_elapsed = scan_started.elapsed();
     let token = credentials::token(options.api_key_env.as_deref())
         .map_err(|e| PushError::new("credentials", e))?;
     let endpoint = endpoint::Endpoint::daemon(base_url, &options.site, &token)?
         .context(options.target.as_deref(), options.api_key_env.as_deref());
-    let summary: DryRunSummary =
-        endpoint::json(endpoint.post(&endpoint::client()?, "plan").json(&request))?;
+    let inspect_started = std::time::Instant::now();
+    let reply = endpoint::json_reply::<DryRunSummary>(
+        endpoint.post(&endpoint::client()?, "plan").json(&request),
+    )?;
+    let inspect_elapsed = inspect_started.elapsed();
+    let summary = reply.value;
     if summary.version != 1 || summary.missing_bytes > deploy_core::boundary::MAX_SAFE_INTEGER
         || summary.added.iter().chain(&summary.changed).chain(&summary.removed).any(|p| deploy_core::validate_relative_path(p).is_err()) {
         return Err(PushError::new("takeoffd", "unsupported comparison version"));
+    }
+    if options.timings {
+        eprintln!("timings (ms):");
+        eprintln!("  scan: {:.1}", scan_elapsed.as_secs_f64() * 1000.0);
+        if let Some(header) = &reply.server_timing {
+            eprintln!(
+                "  inspect: {:.1} [server-timing: {header}]",
+                inspect_elapsed.as_secs_f64() * 1000.0
+            );
+        } else {
+            eprintln!("  inspect: {:.1}", inspect_elapsed.as_secs_f64() * 1000.0);
+        }
+        eprintln!("  total: {:.1}", total_started.elapsed().as_secs_f64() * 1000.0);
     }
     Ok(summary)
 }
@@ -94,10 +115,20 @@ pub fn push_directory(
     base_url: &str,
     options: &PushOptions,
 ) -> Result<PushSummary, PushError> {
+    let total_started = std::time::Instant::now();
+    let scan_started = std::time::Instant::now();
     let request = source::scan(directory.as_ref(), options)?;
+    let scan_elapsed = scan_started.elapsed();
     let token = credentials::token(options.api_key_env.as_deref())
         .map_err(|e| PushError::new("credentials", e))?;
     let endpoint = endpoint::Endpoint::daemon(base_url, &options.site, &token)?
         .context(options.target.as_deref(), options.api_key_env.as_deref());
-    upload::push(directory.as_ref(), &endpoint, options, &request)
+    upload::push(
+        directory.as_ref(),
+        &endpoint,
+        options,
+        &request,
+        scan_elapsed,
+        total_started,
+    )
 }

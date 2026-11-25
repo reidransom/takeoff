@@ -8,6 +8,7 @@ mod dash_callbacks;
 mod limits;
 mod provider;
 mod provider_transfers;
+mod server_timing;
 mod session_cleanup;
 mod session_recovery;
 mod storage;

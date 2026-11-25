@@ -3,6 +3,7 @@ use crate::{
     authenticated_uploads::Boundary,
     boundary_error::{Error, Result},
     dash_authorization::Dash,
+    server_timing::ServerTiming,
     transfer_planning::sources,
     upload_sessions::Binding,
 };
@@ -10,6 +11,7 @@ use axum::{
     body::Bytes,
     extract::{Path, State},
     http::HeaderMap,
+    response::Response,
     Json,
 };
 use deploy_core::{
@@ -21,6 +23,7 @@ use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
+    time::Instant,
 };
 
 fn entries(manifest: &BoundaryManifest) -> BTreeMap<String, Value> {
@@ -59,7 +62,9 @@ pub async fn inspect(
     Path(website): Path<String>,
     headers: HeaderMap,
     bytes: std::result::Result<Bytes, axum::extract::rejection::BytesRejection>,
-) -> Result<Json<Value>> {
+) -> Result<Response> {
+    let mut timing = ServerTiming::new();
+    let auth_started = Instant::now();
     let credential = Dash::client_header(&headers)?;
     let (mut request, a, _, id) = state
         .upload_request(&headers, &website, bytes, Action::Inspect)
@@ -88,6 +93,7 @@ pub async fn inspect(
         .map_err(|_| Error::unavailable())?;
     let status = response.status();
     let bytes = crate::dash_callbacks::bounded_response_bytes(response).await?;
+    timing.record("auth", auth_started.elapsed());
     if status != reqwest::StatusCode::OK {
         return Err(crate::dash_authorization::safe_denial(status, &bytes)
             .unwrap_or_else(Error::unavailable));
@@ -107,10 +113,12 @@ pub async fn inspect(
         expected_generation: a.expected_generation,
         storage_policy: a.storage_policy,
     };
+    let storage_started = Instant::now();
     let prior = previous(&state, &binding, selection.manifest.as_ref()).await;
     let mut current = entries(&inventory.manifest);
     add_assets(&mut current, &inventory);
     let reusable = sources(&state, &binding, &request.files, "").await?;
+    timing.record("storage", storage_started.elapsed());
     let mut seen = BTreeSet::new();
     let mut missing_bytes = 0u64;
     for file in &request.files {
@@ -122,14 +130,18 @@ pub async fn inspect(
             missing_bytes += file.size;
         }
     }
+    let provider_started = Instant::now();
     for blob in &inventory.cdn_blobs {
         if !state.provider.reusable(blob).await? {
             missing_bytes += blob.size;
         }
     }
-    Ok(Json(
+    if !inventory.cdn_blobs.is_empty() {
+        timing.record("provider", provider_started.elapsed());
+    }
+    Ok(timing.into_response(Json(
         json!({"version":1,"added":current.keys().filter(|p| !prior.contains_key(*p)).collect::<Vec<_>>(),"changed":current.iter().filter(|(path, entry)| prior.get(*path).is_some_and(|old| changed(old, entry))).map(|(path, _)| path).collect::<Vec<_>>(),"removed":prior.keys().filter(|p| !current.contains_key(*p)).collect::<Vec<_>>(),"missing_bytes":missing_bytes}),
-    ))
+    )))
 }
 async fn previous(
     state: &Boundary,

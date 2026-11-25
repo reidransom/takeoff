@@ -95,12 +95,42 @@ pub(crate) fn client() -> Result<Client, PushError> {
         .build()
         .map_err(|_| PushError::new("HTTP", "cannot construct HTTP client"))
 }
+pub(crate) struct Reply<T> {
+    pub value: T,
+    pub retry_after: Duration,
+    pub server_timing: Option<String>,
+}
+
+const MAX_SERVER_TIMING_BYTES: usize = 2048;
+
+pub(crate) fn extract_server_timing(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    let mut joined = String::new();
+    for raw in headers.get_all("server-timing") {
+        let Ok(text) = raw.to_str() else {
+            continue;
+        };
+        let trimmed = text.trim();
+        if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+            continue;
+        }
+        let extra = if joined.is_empty() { 0 } else { 2 } + trimmed.len();
+        if joined.len() + extra > MAX_SERVER_TIMING_BYTES {
+            break;
+        }
+        if !joined.is_empty() {
+            joined.push_str(", ");
+        }
+        joined.push_str(trimmed);
+    }
+    (!joined.is_empty()).then_some(joined)
+}
+
 pub(crate) fn json<T: DeserializeOwned>(request: RequestBuilder) -> Result<T, PushError> {
-    json_reply(request).map(|(value, _)| value)
+    json_reply(request).map(|reply| reply.value)
 }
 pub(crate) fn json_reply<T: DeserializeOwned>(
     request: RequestBuilder,
-) -> Result<(T, Duration), PushError> {
+) -> Result<Reply<T>, PushError> {
     let response = request
         .send()
         .map_err(|_| PushError::new("HTTP", "transport unavailable or timed out"))?;
@@ -112,6 +142,7 @@ pub(crate) fn json_reply<T: DeserializeOwned>(
         .and_then(|v| v.parse::<u64>().ok())
         .map(Duration::from_secs)
         .unwrap_or(Duration::from_secs(1));
+    let server_timing = extract_server_timing(response.headers());
     let mut bytes = Vec::new();
     response
         .take(MAX_RESPONSE + 1)
@@ -124,7 +155,11 @@ pub(crate) fn json_reply<T: DeserializeOwned>(
         return Err(rejection(&bytes, status));
     }
     strict_json(&bytes)
-        .map(|value| (value, retry_after))
+        .map(|value| Reply {
+            value,
+            retry_after,
+            server_timing,
+        })
         .map_err(|_| PushError::new("HTTP", "invalid protocol response"))
 }
 pub(crate) fn empty(request: RequestBuilder) -> Result<(), PushError> {

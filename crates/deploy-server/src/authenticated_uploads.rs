@@ -1,6 +1,7 @@
 use crate::{
     boundary_error::{Error, Result},
     dash_authorization::Dash,
+    server_timing::ServerTiming,
     streaming,
     upload_sessions::{self, Record, Session, Sessions, UploadState},
 };
@@ -14,7 +15,7 @@ use axum::{
     Json, Router,
 };
 use deploy_core::{boundary::*, validate_relative_path};
-use std::sync::Arc;
+use std::{sync::Arc, time::Instant};
 
 pub struct Boundary {
     pub dash: Dash,
@@ -187,8 +188,12 @@ async fn website(
     State(state): State<Arc<Boundary>>,
     Path(website): Path<String>,
     headers: HeaderMap,
-) -> Result<Json<serde_json::Value>> {
-    Ok(Json(state.dash.website(&headers, &website).await?))
+) -> Result<Response> {
+    let mut timing = ServerTiming::new();
+    let started = Instant::now();
+    let value = state.dash.website(&headers, &website).await?;
+    timing.record("auth", started.elapsed());
+    Ok(timing.into_response(Json(value)))
 }
 
 async fn create(
@@ -196,43 +201,62 @@ async fn create(
     Path(website): Path<String>,
     headers: HeaderMap,
     bytes: std::result::Result<Bytes, axum::extract::rejection::BytesRejection>,
-) -> Result<impl IntoResponse> {
+) -> Result<Response> {
+    let mut timing = ServerTiming::new();
+    let auth_started = Instant::now();
     let (request, authorization, size, id) = state
         .upload_request(&headers, &website, bytes, Action::Upload)
         .await?;
+    timing.record("auth", auth_started.elapsed());
+    let storage_started = Instant::now();
     let session = state
         .sessions
         .create(&website, request, authorization, id, size)
         .await?;
     let record = session.record.read().await;
-    Ok((StatusCode::CREATED, Json(view(&session, &record)?)))
+    let body = view(&session, &record)?;
+    timing.record("storage", storage_started.elapsed());
+    Ok(timing.into_response((StatusCode::CREATED, Json(body))))
 }
 async fn status(
     State(state): State<Arc<Boundary>>,
     Path((website, id)): Path<(String, String)>,
     headers: HeaderMap,
-) -> Result<Json<serde_json::Value>> {
+) -> Result<Response> {
+    let mut timing = ServerTiming::new();
+    let auth_started = Instant::now();
     Dash::client_header(&headers)?;
     let session = state.session(&headers, &website, &id).await?;
     state
         .authorize_bound(&headers, &session, Action::Inspect)
         .await?;
+    timing.record("auth", auth_started.elapsed());
+    let storage_started = Instant::now();
     let record = session.record.read().await.clone();
     let mut response = view(&session, &record)?;
-    crate::daemon_publication::observe(&state, &record, &mut response).await;
-    Ok(Json(response))
+    timing.record("storage", storage_started.elapsed());
+    if record.submission_started {
+        let publish_started = Instant::now();
+        crate::daemon_publication::observe(&state, &record, &mut response).await;
+        timing.record("dash_publish", publish_started.elapsed());
+    }
+    Ok(timing.into_response(Json(response)))
 }
 async fn abort(
     State(state): State<Arc<Boundary>>,
     Path((website, id)): Path<(String, String)>,
     headers: HeaderMap,
-) -> Result<StatusCode> {
+) -> Result<Response> {
+    let mut timing = ServerTiming::new();
+    let auth_started = Instant::now();
     Dash::client_header(&headers)?;
     let session = state.session(&headers, &website, &id).await?;
     state
         .authorize_bound(&headers, &session, Action::Upload)
         .await?;
+    timing.record("auth", auth_started.elapsed());
     // Revocation and cleanup outlive a disconnected caller, never its token.
+    let storage_started = Instant::now();
     tokio::spawn(async move {
         state
             .sessions
@@ -243,25 +267,30 @@ async fn abort(
     })
     .await
     .map_err(Error::storage)??;
-    Ok(StatusCode::NO_CONTENT)
+    timing.record("storage", storage_started.elapsed());
+    Ok(timing.into_response(StatusCode::NO_CONTENT))
 }
 async fn write(
     State(state): State<Arc<Boundary>>,
     Path((website, id, role, path)): Path<(String, String, String, String)>,
     headers: HeaderMap,
     body: Body,
-) -> Result<StatusCode> {
+) -> Result<Response> {
+    let mut timing = ServerTiming::new();
+    let auth_started = Instant::now();
     Dash::client_header(&headers)?;
     let session = state.session(&headers, &website, &id).await?;
     state
         .authorize_bound(&headers, &session, Action::Upload)
         .await?;
+    timing.record("auth", auth_started.elapsed());
     validate_relative_path(&path).map_err(|_| Error::invalid())?;
     let role = match role.as_str() {
         "public" => FileRole::Public,
         "private" => FileRole::Private,
         _ => return Err(Error::invalid()),
     };
+    let storage_started = Instant::now();
     // Serial installation per session bounds replacement scratch to one file.
     let record = session.record.write().await;
     session.open(&record)?;
@@ -291,7 +320,8 @@ async fn write(
     temporary
         .install(&payload, &upload_sessions::file_path(entry))
         .map_err(Error::storage)?;
-    Ok(StatusCode::NO_CONTENT)
+    timing.record("storage", storage_started.elapsed());
+    Ok(timing.into_response(StatusCode::NO_CONTENT))
 }
 pub(crate) fn view(session: &Session, record: &Record) -> Result<serde_json::Value> {
     let received = if record.state == UploadState::Completed {

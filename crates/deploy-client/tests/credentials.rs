@@ -238,7 +238,22 @@ impl Fixture {
                     serde_json::to_vec(&response).unwrap()
                 };
                 let mut socket = reader.into_inner();
-                write!(socket, "HTTP/1.1 {code} response\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nRetry-After: 0\r\n\r\n", data.len()).unwrap();
+                let timing_header = if fault == "timings" {
+                    if route == "GET /v1/websites/site" {
+                        "Server-Timing: auth;dur=1.2, total;dur=1.4\r\n"
+                    } else if route == "POST /v1/websites/site/uploads" {
+                        "Server-Timing: auth;dur=2.1, storage;dur=3.4, total;dur=5.6\r\n"
+                    } else if route.ends_with("/plan") {
+                        "Server-Timing: auth;dur=1.9, storage;dur=0.8, provider;dur=4.5, total;dur=7.2\r\n"
+                    } else if route.ends_with("/finalize") {
+                        "Server-Timing: auth;dur=2.0, seal;dur=3.0, dash_publish;dur=150.0, dash_caddy_validate;dur=123.4, total;dur=156.0\r\n"
+                    } else {
+                        ""
+                    }
+                } else {
+                    ""
+                };
+                write!(socket, "HTTP/1.1 {code} response\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nRetry-After: 0\r\n{timing_header}\r\n", data.len()).unwrap();
                 socket.write_all(&data).unwrap();
             }
         });
@@ -646,4 +661,56 @@ fn metadata_failure_precedes_every_publication_mutation() {
         assert_eq!(calls[0].0, "GET /v1/websites/site");
         assert!(!String::from_utf8_lossy(&output.stderr).contains("token@"));
     }
+}
+
+#[test]
+fn timings_flag_prints_breakdown_to_stderr_without_changing_stdout() {
+    let baseline_fixture = Fixture::new("timings");
+    let baseline = baseline_fixture.command().output().unwrap();
+    assert!(
+        baseline.status.success(),
+        "{}",
+        String::from_utf8_lossy(&baseline.stderr)
+    );
+    assert!(
+        baseline.stderr.is_empty(),
+        "default push must not emit timings to stderr: {}",
+        String::from_utf8_lossy(&baseline.stderr)
+    );
+
+    let timed_fixture = Fixture::new("timings");
+    let mut command = timed_fixture.command();
+    command.arg("--timings");
+    let timed = command.output().unwrap();
+    assert!(
+        timed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&timed.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&timed.stdout),
+        String::from_utf8_lossy(&baseline.stdout),
+        "stdout must remain identical with --timings"
+    );
+    let stderr = String::from_utf8_lossy(&timed.stderr);
+    for expected in [
+        "timings (ms):",
+        "scan:",
+        "website:",
+        "[server-timing: auth;dur=1.2, total;dur=1.4]",
+        "create:",
+        "[server-timing: auth;dur=2.1, storage;dur=3.4, total;dur=5.6]",
+        "plan:",
+        "[server-timing: auth;dur=1.9, storage;dur=0.8, provider;dur=4.5, total;dur=7.2]",
+        "upload_files:",
+        "upload_cdn:",
+        "finalize:",
+        "(polls=0, sleep=0.0ms)",
+        "[server-timing: auth;dur=2.0, seal;dur=3.0, dash_publish;dur=150.0, dash_caddy_validate;dur=123.4, total;dur=156.0]",
+        "total:",
+    ] {
+        assert!(stderr.contains(expected), "missing {expected:?} in stderr:\n{stderr}");
+    }
+    assert!(!stderr.contains("file-token"));
+    assert!(!stderr.contains(timed_fixture.home.path().to_str().unwrap()));
 }

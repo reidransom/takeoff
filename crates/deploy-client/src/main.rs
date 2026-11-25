@@ -260,6 +260,7 @@ mod tests {
             "--cdn-prefix=media/",
             "--dry-run",
             "--checksum",
+            "--timings",
         ])
         .unwrap()
         .into_command() else {
@@ -276,6 +277,7 @@ mod tests {
         assert_eq!(args.cdn_prefix, ["media/"]);
         assert!(args.dry_run);
         assert!(args.checksum);
+        assert!(args.timings);
     }
 
     #[test]
@@ -371,6 +373,8 @@ mod tests {
             vec!["--cdn-prefix", "assets/", "push"],
             vec!["--no-cdn", "push"],
             vec!["--dry-run", "push"],
+            vec!["--timings", "push"],
+            vec!["--timings", "releases"],
             vec!["--concurrency", "4", "push"],
         ] {
             assert!(parse(&values).is_err(), "{values:?}");

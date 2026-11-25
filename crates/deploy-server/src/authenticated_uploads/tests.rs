@@ -25,6 +25,7 @@ struct Policy {
     selection: Mutex<Option<Value>>,
     publish_success: AtomicBool,
     lose_publish_response: AtomicBool,
+    publish_server_timing: Mutex<Option<String>>,
     publishes: Mutex<Vec<Value>>,
     recoveries: Mutex<Vec<Value>>,
 }
@@ -128,8 +129,28 @@ async fn ready(State(policy): State<Arc<Policy>>, headers: HeaderMap, Json(body)
     if policy.lose_publish_response.load(Ordering::SeqCst) {
         StatusCode::SERVICE_UNAVAILABLE.into_response()
     } else {
-        Json(outcome).into_response()
+        let mut response = Json(outcome).into_response();
+        if let Some(header) = policy.publish_server_timing.lock().unwrap().clone() {
+            response.headers_mut().insert(
+                axum::http::HeaderName::from_static("server-timing"),
+                axum::http::HeaderValue::from_str(&header).unwrap(),
+            );
+        }
+        response
     }
+}
+async fn website_metadata(Path(site): Path<String>, headers: HeaderMap) -> Response {
+    if headers.get("authorization").and_then(|v| v.to_str().ok()) != Some("Bearer owner-token") {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    Json(json!({
+        "id": if site == "example" { 3 } else { 4 },
+        "slug": site,
+        "default_branch": "main",
+        "live_url": "https://example.test/",
+        "branches": [{"name": "main", "url": "https://example.test/"}]
+    }))
+    .into_response()
 }
 async fn selected(
     State(policy): State<Arc<Policy>>,
@@ -181,6 +202,7 @@ impl Fixture {
             selection: Mutex::new(None),
             publish_success: AtomicBool::new(false),
             lose_publish_response: AtomicBool::new(false),
+            publish_server_timing: Mutex::new(None),
             publishes: Mutex::new(vec![]),
             recoveries: Mutex::new(vec![]),
         });
@@ -188,6 +210,7 @@ impl Fixture {
         let dash_origin = format!("http://{}", listener.local_addr().unwrap());
         let app = Router::new()
             .route("/api/v2/auth/me", axum::routing::get(me))
+            .route("/api/v2/websites/{site}", axum::routing::get(website_metadata))
             .route("/api/v2/websites/{site}/authorize", post(authorize))
             .route("/api/v2/websites/{site}/publications", post(ready))
             .route(
@@ -836,3 +859,172 @@ async fn persisted_bindings_contain_only_authorization_scope_and_storage_policy(
 }
 
 mod revision_tests;
+
+#[tokio::test]
+async fn server_timing_emitted_on_authenticated_endpoints_and_forwards_sanitized_dash_metrics() {
+    let f = Fixture::new(Default::default()).await;
+    f.policy.publish_success.store(true, Ordering::SeqCst);
+    *f.policy.publish_server_timing.lock().unwrap() = Some(
+        "auth;dur=2.5, admit;dur=11.0, caddy_validate;dur=123.4;desc=\"/srv/secret\", ../bad;dur=9.0, neg;dur=-1.0, total;dur=200.0"
+            .into(),
+    );
+
+    // Unauthenticated request must not emit Server-Timing.
+    let unauth = f
+        .client
+        .get(format!("{}/v1/websites/example", f.origin))
+        .bearer_auth("invalid")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+    assert!(unauth.headers().get("server-timing").is_none());
+
+    // GET /v1/websites/{website}
+    let website_resp = f
+        .client
+        .get(format!("{}/v1/websites/example", f.origin))
+        .bearer_auth("owner-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(website_resp.status(), StatusCode::OK);
+    let website_timing = website_resp.headers()["server-timing"].to_str().unwrap();
+    assert!(website_timing.contains("auth;dur="), "{website_timing}");
+    assert!(website_timing.contains("total;dur="), "{website_timing}");
+
+    // POST /v1/websites/{website}/plan (inspect)
+    let inspect_resp = f
+        .client
+        .post(format!("{}/v1/websites/example/plan", f.origin))
+        .bearer_auth("owner-token")
+        .json(&request())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(inspect_resp.status(), StatusCode::OK);
+    let inspect_timing = inspect_resp.headers()["server-timing"].to_str().unwrap();
+    assert!(inspect_timing.contains("auth;dur="), "{inspect_timing}");
+    assert!(inspect_timing.contains("storage;dur="), "{inspect_timing}");
+    assert!(inspect_timing.contains("total;dur="), "{inspect_timing}");
+
+    // POST /v1/websites/{website}/uploads (create)
+    let create_resp = f
+        .client
+        .post(f.url(""))
+        .bearer_auth("owner-token")
+        .json(&request())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), StatusCode::CREATED);
+    let create_timing = create_resp.headers()["server-timing"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(create_timing.contains("auth;dur="), "{create_timing}");
+    assert!(create_timing.contains("storage;dur="), "{create_timing}");
+    assert!(create_timing.contains("total;dur="), "{create_timing}");
+    let created: Value = create_resp.json().await.unwrap();
+    let id = created["upload_id"].as_str().unwrap();
+
+    // POST /uploads/{id}/plan
+    let plan_resp = f
+        .client
+        .post(f.url(&format!("/{id}/plan")))
+        .bearer_auth("owner-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(plan_resp.status(), StatusCode::OK);
+    let plan_timing = plan_resp.headers()["server-timing"].to_str().unwrap();
+    assert!(plan_timing.contains("auth;dur="), "{plan_timing}");
+    assert!(plan_timing.contains("storage;dur="), "{plan_timing}");
+    assert!(plan_timing.contains("total;dur="), "{plan_timing}");
+
+    // PUT /uploads/{id}/files/... (write)
+    for (path, bytes) in [
+        ("public/index.html", "abc"),
+        ("private/_emails/receipt.html", "def"),
+    ] {
+        let write_resp = f
+            .client
+            .put(f.url(&format!("/{id}/files/{path}")))
+            .bearer_auth("owner-token")
+            .body(bytes)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(write_resp.status(), StatusCode::NO_CONTENT);
+        let write_timing = write_resp.headers()["server-timing"].to_str().unwrap();
+        assert!(write_timing.contains("auth;dur="), "{write_timing}");
+        assert!(write_timing.contains("storage;dur="), "{write_timing}");
+        assert!(write_timing.contains("total;dur="), "{write_timing}");
+    }
+
+    // POST /uploads/{id}/finalize (forwards sanitized Dash sub-metrics)
+    let finalize_resp = f
+        .client
+        .post(f.url(&format!("/{id}/finalize")))
+        .bearer_auth("owner-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(finalize_resp.status(), StatusCode::OK);
+    let finalize_timing = finalize_resp.headers()["server-timing"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    for expected in [
+        "auth;dur=",
+        "seal;dur=",
+        "storage;dur=",
+        "dash_publish;dur=",
+        "dash_auth;dur=2.5",
+        "dash_admit;dur=11.0",
+        "dash_caddy_validate;dur=123.4",
+        "dash_total;dur=200.0",
+        "total;dur=",
+    ] {
+        assert!(
+            finalize_timing.contains(expected),
+            "missing {expected} in {finalize_timing}"
+        );
+    }
+    for forbidden in ["secret", "/srv/", "../", "bad", "neg", "owner-token", SECRET] {
+        assert!(
+            !finalize_timing.contains(forbidden),
+            "leaked {forbidden} in {finalize_timing}"
+        );
+    }
+
+    // GET /uploads/{id} (status)
+    let status_resp = f
+        .client
+        .get(f.url(&format!("/{id}")))
+        .bearer_auth("owner-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(status_resp.status(), StatusCode::OK);
+    let status_timing = status_resp.headers()["server-timing"].to_str().unwrap();
+    assert!(status_timing.contains("auth;dur="), "{status_timing}");
+    assert!(status_timing.contains("storage;dur="), "{status_timing}");
+    assert!(status_timing.contains("dash_publish;dur="), "{status_timing}");
+    assert!(status_timing.contains("total;dur="), "{status_timing}");
+
+    // POST /uploads/{id}/recover (recover)
+    let recover_resp = f
+        .client
+        .post(f.url(&format!("/{id}/recover")))
+        .bearer_auth("owner-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(recover_resp.status(), StatusCode::OK);
+    let recover_timing = recover_resp.headers()["server-timing"].to_str().unwrap();
+    assert!(recover_timing.contains("auth;dur="), "{recover_timing}");
+    assert!(recover_timing.contains("dash_publish;dur="), "{recover_timing}");
+    assert!(recover_timing.contains("storage;dur="), "{recover_timing}");
+    assert!(recover_timing.contains("total;dur="), "{recover_timing}");
+}

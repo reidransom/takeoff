@@ -62,10 +62,23 @@ fn expectation(record: &Record) -> PublicationExpectation<'_> {
     }
 }
 
-async fn bounded_response(request: RequestBuilder) -> Result<(StatusCode, Vec<u8>)> {
+async fn bounded_response_with_timing(
+    request: RequestBuilder,
+) -> Result<(StatusCode, Vec<String>, Vec<u8>)> {
     let response = request.send().await.map_err(|_| unavailable())?;
     let status = response.status();
-    Ok((status, bounded_response_bytes(response).await?))
+    let timings = response
+        .headers()
+        .get_all("server-timing")
+        .iter()
+        .filter_map(|value| value.to_str().ok().map(str::to_owned))
+        .collect();
+    Ok((status, timings, bounded_response_bytes(response).await?))
+}
+
+async fn bounded_response(request: RequestBuilder) -> Result<(StatusCode, Vec<u8>)> {
+    let (status, _, bytes) = bounded_response_with_timing(request).await?;
+    Ok((status, bytes))
 }
 
 pub(crate) async fn bounded_response_bytes(mut response: reqwest::Response) -> Result<Vec<u8>> {
@@ -156,7 +169,11 @@ impl Dash {
         Ok(request)
     }
 
-    pub async fn publish(&self, headers: &HeaderMap, record: &Record) -> Result<Publication> {
+    pub async fn publish(
+        &self,
+        headers: &HeaderMap,
+        record: &Record,
+    ) -> Result<(Publication, Vec<String>)> {
         let request = self
             .publication_request(
                 Method::POST,
@@ -172,8 +189,9 @@ impl Dash {
                 manifest_id: &record.manifest_id,
                 manifest: &record.inventory.manifest,
             });
-        let (status, bytes) = bounded_response(request).await?;
-        publication_response(status, &bytes, &expectation(record), false)
+        let (status, timings, bytes) = bounded_response_with_timing(request).await?;
+        let publication = publication_response(status, &bytes, &expectation(record), false)?;
+        Ok((publication, timings))
     }
 
     /// Service-only observation of the original operation; never repairs state.

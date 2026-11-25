@@ -3,12 +3,14 @@ use crate::{
     boundary_error::{Error, Result},
     dash_authorization::Dash,
     provider_transfers::{checkpoint, Operation},
+    server_timing::ServerTiming,
     storage,
     upload_sessions::{self, Binding, UploadState},
 };
 use axum::{
     extract::{Path, State},
     http::HeaderMap,
+    response::Response,
     Json,
 };
 use deploy_core::{
@@ -19,18 +21,23 @@ use std::{
     fs::File,
     io::{Seek, SeekFrom},
     sync::Arc,
+    time::Instant,
 };
 
 pub async fn plan(
     State(state): State<Arc<Boundary>>,
     Path((website, id)): Path<(String, String)>,
     headers: HeaderMap,
-) -> Result<Json<serde_json::Value>> {
+) -> Result<Response> {
+    let mut timing = ServerTiming::new();
+    let auth_started = Instant::now();
     Dash::client_header(&headers)?;
     let session = state.session(&headers, &website, &id).await?;
     state
         .authorize_bound(&headers, &session, Action::Upload)
         .await?;
+    timing.record("auth", auth_started.elapsed());
+    let storage_started = Instant::now();
     let wanted = session.record.read().await.request.files.clone();
     let sources = sources(&state, &session.binding, &wanted, &session.upload_id).await?;
     let mut record = session.record.write().await;
@@ -75,23 +82,31 @@ pub async fn plan(
                 .map_err(Error::storage)?;
         }
     }
+    timing.record("storage", storage_started.elapsed());
     for i in 0..record.inventory.cdn_blobs.len() {
         if !matches!(record.provider[i], Operation::Pending)
             || record.planned_provider_keys.contains(&record.inventory.cdn_blobs[i].key)
         {
             continue;
         }
+        let provider_started = Instant::now();
         let available = state
             .provider
             .reusable(&record.inventory.cdn_blobs[i])
             .await?;
+        timing.record("provider", provider_started.elapsed());
         let key = record.inventory.cdn_blobs[i].key.clone();
         if available {
+            let checkpoint_started = Instant::now();
             checkpoint(&session, &mut record, i, Operation::Available)?;
+            timing.record("storage", checkpoint_started.elapsed());
         }
         record.planned_provider_keys.insert(key);
     }
-    Ok(Json(crate::authenticated_uploads::view(&session, &record)?))
+    let view_started = Instant::now();
+    let body = crate::authenticated_uploads::view(&session, &record)?;
+    timing.record("storage", view_started.elapsed());
+    Ok(timing.into_response(Json(body)))
 }
 fn valid_file(root: &File, path: &str, entry: &UploadFile) -> Result<Option<File>> {
     match storage::read(root, path) {
