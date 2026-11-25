@@ -69,20 +69,25 @@ pub async fn finalize(state: &Boundary, session: &Session) -> Result<()> {
         serde_json::to_writer(&mut metadata.file, &record.inventory.manifest)
             .map_err(Error::storage)?;
         metadata.file.flush().map_err(Error::storage)?;
-        reserve_metadata(
-            state,
-            session,
-            &mut record,
-            metadata.file.metadata().map_err(Error::storage)?.len(),
-        )
-        .await?;
-        metadata
-            .install(&root, "release.json")
-            .map_err(Error::storage)?;
-        verify(&root, &record)?;
+        let metadata_bytes = metadata.file.metadata().map_err(Error::storage)?.len();
+        let next_reserved =
+            reserve_metadata_in_memory(state, session, &record, metadata_bytes).await?;
         let mut next = record.clone();
+        next.reserved_bytes = next_reserved;
+        next.metadata_bytes = metadata_bytes;
         next.state = UploadState::Finalizing;
-        upload_sessions::save(&session.root, &next).map_err(Error::storage)?;
+        let commit_result: Result<()> = (|| {
+            metadata
+                .install_build_file(&root, "release.json")
+                .map_err(Error::storage)?;
+            verify(&root, &record)?;
+            upload_sessions::save(&session.root, &next).map_err(Error::storage)?;
+            Ok(())
+        })();
+        if let Err(error) = commit_result {
+            *session.charge.lock().unwrap() = (record.reserved_bytes, record.cleanup_complete);
+            return Err(error);
+        }
         *record = next;
         session.closed.send_replace(true);
     } else {
@@ -98,12 +103,12 @@ pub async fn finalize(state: &Boundary, session: &Session) -> Result<()> {
     Ok(())
 }
 
-async fn reserve_metadata(
+async fn reserve_metadata_in_memory(
     state: &Boundary,
     session: &Session,
-    record: &mut Record,
+    record: &Record,
     bytes: u64,
-) -> Result<()> {
+) -> Result<u64> {
     let extra = bytes.saturating_sub(record.metadata_bytes);
     let entries = state.sessions.entries.lock().await;
     let occupied = entries
@@ -119,14 +124,10 @@ async fn reserve_metadata(
     {
         return Err(Error::limit());
     }
-    let mut next = record.clone();
-    next.reserved_bytes = next
+    let next_reserved = record
         .reserved_bytes
         .checked_add(extra)
         .ok_or_else(Error::limit)?;
-    next.metadata_bytes = bytes;
-    upload_sessions::save(&session.root, &next).map_err(Error::storage)?;
-    *session.charge.lock().unwrap() = (next.reserved_bytes, false);
-    *record = next;
-    Ok(())
+    *session.charge.lock().unwrap() = (next_reserved, false);
+    Ok(next_reserved)
 }

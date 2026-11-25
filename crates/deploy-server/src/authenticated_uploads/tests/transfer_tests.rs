@@ -596,3 +596,107 @@ async fn cdnware_c3_cold_and_warm_publish_preserve_names_and_never_overwrite() {
     assert_eq!(&trace[prior_requests..], ["HEAD", "GET", "HEAD", "GET"]);
     assert_eq!(object.as_deref(), Some(SVG.as_bytes()));
 }
+
+#[tokio::test]
+async fn plan_reuses_nested_files_with_presealed_modes_and_batched_dir_syncs() {
+    use std::os::unix::fs::MetadataExt;
+    let f = Fixture::new(Default::default()).await;
+    let files = [
+        ("public", "index.html", "public/index.html", b"home" as &[u8]),
+        ("public", "assets/css/a.css", "public/assets/css/a.css", b"body{}"),
+        ("public", "assets/css/b.css", "public/assets/css/b.css", b"a{}"),
+        ("public", "assets/js/app.js", "public/assets/js/app.js", b"console.log(1)"),
+        ("private", "_emails/welcome/en.html", "_emails/welcome/en.html", b"hi"),
+        ("private", "_emails/welcome/fr.html", "_emails/welcome/fr.html", b"salut"),
+    ];
+    let payload = json!({
+        "version": 1,
+        "branch": "main",
+        "files": files.iter().map(|(role, path, _, bytes)| json!({
+            "role": role,
+            "path": path,
+            "size": bytes.len(),
+            "sha256": format!("{:x}", Sha256::digest(bytes)),
+        })).collect::<Vec<_>>()
+    });
+
+    let first = create_value(&f, &payload).await;
+    let first_id = first["upload_id"].as_str().unwrap();
+    for (role, path, _, bytes) in files {
+        assert_eq!(
+            f.client
+                .put(f.url(&format!("/{first_id}/files/{role}/{path}")))
+                .bearer_auth("owner-token")
+                .body(bytes.to_vec())
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+    }
+    assert_eq!(
+        mutation(&f, first_id, "finalize").await.status(),
+        StatusCode::OK
+    );
+
+    let second = create_value(&f, &payload).await;
+    let second_id = second["upload_id"].as_str().unwrap();
+    let planned: Value = mutation(&f, second_id, "plan").await.json().await.unwrap();
+    assert_eq!(planned["missing_files"], json!([]));
+
+    let second_root = f
+        .directory
+        .path()
+        .join("sites/example/builds")
+        .join(second_id);
+    for (_, _, rel, bytes) in files {
+        let path = second_root.join(rel);
+        let meta = std::fs::metadata(&path).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o440);
+        assert_eq!(meta.nlink(), 1);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+    for dir in [
+        "public",
+        "public/assets",
+        "public/assets/css",
+        "public/assets/js",
+        "_emails",
+        "_emails/welcome",
+    ] {
+        assert_eq!(
+            std::fs::metadata(second_root.join(dir))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o750
+        );
+    }
+
+    let finalized: Value = mutation(&f, second_id, "finalize")
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(finalized["state"], "completed");
+    for dir in [
+        "",
+        "public",
+        "public/assets",
+        "public/assets/css",
+        "public/assets/js",
+        "_emails",
+        "_emails/welcome",
+    ] {
+        assert_eq!(
+            std::fs::metadata(second_root.join(dir))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o550
+        );
+    }
+}

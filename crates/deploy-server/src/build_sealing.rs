@@ -9,11 +9,14 @@ pub fn seal_tree(root: &File) -> io::Result<()> {
             }
             Some(libc::S_IFREG) => {
                 let file = open_at(root, n, libc::O_RDONLY | libc::O_NONBLOCK, 0)?;
-                if file.metadata()?.nlink() != 1 {
+                let metadata = file.metadata()?;
+                if !metadata.is_file() || metadata.nlink() != 1 {
                     return Err(io::Error::other("multiply linked build file"));
                 }
-                file.set_permissions(std::fs::Permissions::from_mode(0o440))?;
-                file.sync_all()?;
+                if (metadata.mode() & 0o7777) != 0o440 {
+                    file.set_permissions(std::fs::Permissions::from_mode(0o440))?;
+                    file.sync_all()?;
+                }
             }
             _ => return Err(io::Error::other("unsafe build entry")),
         }

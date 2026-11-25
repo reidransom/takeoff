@@ -98,8 +98,9 @@ pub fn subdirectory(root: &File, path: &str) -> io::Result<File> {
             if e.kind() != io::ErrorKind::AlreadyExists {
                 return Err(e);
             }
+        } else {
+            current.sync_all()?;
         }
-        current.sync_all()?;
         current = open_at(&current, &n, libc::O_RDONLY | libc::O_DIRECTORY, 0)?;
     }
     Ok(current)
@@ -153,9 +154,14 @@ impl Temporary {
             )?,
         })
     }
-    pub fn install(self, root: &File, path: &str) -> io::Result<()> {
+    fn install_inner(self, root: &File, path: &str, mode: Option<u32>) -> io::Result<File> {
+        use std::os::unix::fs::PermissionsExt;
         let (dir, leaf) = parent(root, path, true)?;
         regular(&dir, &leaf)?;
+        if let Some(mode) = mode {
+            self.file
+                .set_permissions(std::fs::Permissions::from_mode(mode))?;
+        }
         self.file.sync_all()?;
         let temporary = name(&uuid::Uuid::new_v4().to_string())?;
         // The source is our owned fd, not an untrusted path. Following this
@@ -192,8 +198,17 @@ impl Temporary {
         }
         match error {
             Some(error) => Err(error),
-            None => dir.sync_all(),
+            None => Ok(dir),
         }
+    }
+    pub fn install(self, root: &File, path: &str) -> io::Result<()> {
+        self.install_inner(root, path, None)?.sync_all()
+    }
+    pub fn install_build_file(self, root: &File, path: &str) -> io::Result<()> {
+        self.install_inner(root, path, Some(0o440))?.sync_all()
+    }
+    pub fn install_build_file_unsynced(self, root: &File, path: &str) -> io::Result<File> {
+        self.install_inner(root, path, Some(0o440))
     }
 }
 
@@ -390,5 +405,118 @@ mod tests {
             b"sentinel"
         );
         assert!(inventory(&root).is_err());
+    }
+    #[test]
+    fn build_file_presealing_overwrite_cleanup_and_seal_tree() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = tempfile::tempdir().unwrap();
+        let root = directory(&base.path().join("root")).unwrap();
+        let build = subdirectory(&root, "build").unwrap();
+        // Existing nested subdirectories succeed and reject non-directory collisions.
+        let nested = subdirectory(&build, "public/assets/css").unwrap();
+        let nested_again = subdirectory(&build, "public/assets/css").unwrap();
+        assert_eq!(
+            nested.metadata().unwrap().ino(),
+            nested_again.metadata().unwrap().ino()
+        );
+        // Temporary::install preserves 0o600 (used for record.json).
+        let mut rec = Temporary::new(&root).unwrap();
+        rec.file.write_all(b"{}").unwrap();
+        rec.install(&root, "record.json").unwrap();
+        assert_eq!(
+            std::fs::metadata(base.path().join("root/record.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        // Temporary::install_build_file installs at 0o440 and allows same-session overwrite.
+        let mut f1 = Temporary::new(&build).unwrap();
+        f1.file.write_all(b"v1").unwrap();
+        f1.install_build_file(&build, "public/assets/css/app.css")
+            .unwrap();
+        let css_path = base.path().join("root/build/public/assets/css/app.css");
+        assert_eq!(
+            std::fs::metadata(&css_path).unwrap().permissions().mode() & 0o777,
+            0o440
+        );
+        assert_eq!(
+            std::fs::metadata(css_path.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o750
+        );
+        let mut f2 = Temporary::new(&build).unwrap();
+        f2.file.write_all(b"v2").unwrap();
+        f2.install_build_file(&build, "public/assets/css/app.css")
+            .unwrap();
+        assert_eq!(std::fs::read(&css_path).unwrap(), b"v2");
+        assert_eq!(
+            std::fs::metadata(&css_path).unwrap().permissions().mode() & 0o777,
+            0o440
+        );
+        // Non-directory collision in subdirectory() still fails.
+        assert!(subdirectory(&build, "public/assets/css/app.css").is_err());
+
+        // seal_tree rejects hardlinks, symlinks, and special files.
+        let hardlink_outside = base.path().join("extra_link");
+        std::fs::hard_link(&css_path, &hardlink_outside).unwrap();
+        assert!(sealing::seal_tree(&build).is_err());
+        std::fs::remove_file(&hardlink_outside).unwrap();
+
+        let sym_path = base.path().join("root/build/public/sym");
+        std::os::unix::fs::symlink(base.path().join("root/record.json"), &sym_path).unwrap();
+        assert!(sealing::seal_tree(&build).is_err());
+        std::fs::remove_file(&sym_path).unwrap();
+
+        let fifo_path = base.path().join("root/build/public/fifo");
+        let fifo_c = name(fifo_path.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+        assert!(sealing::seal_tree(&build).is_err());
+        std::fs::remove_file(&fifo_path).unwrap();
+
+        // Simulate a crash-recovered 0o600 file alongside an already-0o440 file.
+        let mut legacy = Temporary::new(&build).unwrap();
+        legacy.file.write_all(b"legacy").unwrap();
+        legacy.install(&build, "public/legacy.txt").unwrap();
+        let legacy_path = base.path().join("root/build/public/legacy.txt");
+        assert_eq!(
+            std::fs::metadata(&legacy_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        sealing::seal_tree(&build).unwrap();
+        for file in [&css_path, &legacy_path] {
+            assert_eq!(
+                std::fs::metadata(file).unwrap().permissions().mode() & 0o777,
+                0o440
+            );
+        }
+        for dir in [
+            base.path().join("root/build"),
+            base.path().join("root/build/public"),
+            base.path().join("root/build/public/assets"),
+            base.path().join("root/build/public/assets/css"),
+        ] {
+            assert_eq!(
+                std::fs::metadata(dir).unwrap().permissions().mode() & 0o777,
+                0o550
+            );
+        }
+
+        // Unsealed build tree containing 0o440 files removes cleanly via remove_tree.
+        let temp_build = subdirectory(&root, "temp_build").unwrap();
+        let mut f3 = Temporary::new(&temp_build).unwrap();
+        f3.file.write_all(b"bye").unwrap();
+        f3.install_build_file(&temp_build, "public/bye.txt")
+            .unwrap();
+        remove_tree(&root, "temp_build").unwrap();
+        assert!(!base.path().join("root/temp_build").exists());
     }
 }

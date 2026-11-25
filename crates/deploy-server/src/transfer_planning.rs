@@ -18,8 +18,10 @@ use deploy_core::{
     hash_reader,
 };
 use std::{
+    collections::HashMap,
     fs::File,
     io::{Seek, SeekFrom},
+    os::unix::fs::MetadataExt,
     sync::Arc,
     time::Instant,
 };
@@ -43,45 +45,68 @@ pub async fn plan(
     let mut record = session.record.write().await;
     session.open(&record)?;
     let payload = session.build()?;
-    for entry in &record.request.files {
-        if valid_file(&payload, &upload_sessions::file_path(entry), entry)?.is_some() {
-            continue;
-        }
-        let own = record
-            .request
-            .files
-            .iter()
-            .find_map(|f| {
-                if f.size != entry.size || f.sha256 != entry.sha256 {
-                    return None;
-                }
-                valid_file(&payload, &upload_sessions::file_path(f), entry).transpose()
-            })
-            .transpose()?;
-        let source = own.or_else(|| {
-            sources
-                .iter()
-                .find(|(f, _)| f.size == entry.size && f.sha256 == entry.sha256)
-                .and_then(|(_, f)| f.try_clone().ok())
-        });
-        if let Some(mut source) = source {
-            source.seek(SeekFrom::Start(0)).map_err(Error::storage)?;
-            let mut temporary = storage::Temporary::new(&payload).map_err(Error::storage)?;
-            std::io::copy(&mut source, &mut temporary.file).map_err(Error::storage)?;
-            temporary
-                .file
-                .seek(SeekFrom::Start(0))
-                .map_err(Error::storage)?;
-            if hash_reader(&mut temporary.file).map_err(Error::storage)?
-                != (entry.size, entry.sha256.clone())
-            {
-                return Err(Error::conflict("integrity_failed"));
+    let mut dirty_dirs: HashMap<(u64, u64), File> = HashMap::new();
+    let install_result: Result<()> = (|| {
+        for entry in &record.request.files {
+            if valid_file(&payload, &upload_sessions::file_path(entry), entry)?.is_some() {
+                continue;
             }
-            temporary
-                .install(&payload, &upload_sessions::file_path(entry))
-                .map_err(Error::storage)?;
+            let own = record
+                .request
+                .files
+                .iter()
+                .find_map(|f| {
+                    if f.size != entry.size || f.sha256 != entry.sha256 {
+                        return None;
+                    }
+                    valid_file(&payload, &upload_sessions::file_path(f), entry).transpose()
+                })
+                .transpose()?;
+            let source = own.or_else(|| {
+                sources
+                    .iter()
+                    .find(|(f, _)| f.size == entry.size && f.sha256 == entry.sha256)
+                    .and_then(|(_, f)| f.try_clone().ok())
+            });
+            if let Some(mut source) = source {
+                source.seek(SeekFrom::Start(0)).map_err(Error::storage)?;
+                let mut temporary = storage::Temporary::new(&payload).map_err(Error::storage)?;
+                std::io::copy(&mut source, &mut temporary.file).map_err(Error::storage)?;
+                temporary
+                    .file
+                    .seek(SeekFrom::Start(0))
+                    .map_err(Error::storage)?;
+                if hash_reader(&mut temporary.file).map_err(Error::storage)?
+                    != (entry.size, entry.sha256.clone())
+                {
+                    return Err(Error::conflict("integrity_failed"));
+                }
+                let dir = temporary
+                    .install_build_file_unsynced(&payload, &upload_sessions::file_path(entry))
+                    .map_err(Error::storage)?;
+                match dir.metadata() {
+                    Ok(meta) => {
+                        dirty_dirs.entry((meta.dev(), meta.ino())).or_insert(dir);
+                    }
+                    Err(error) => {
+                        let _ = dir.sync_all();
+                        return Err(Error::storage(error));
+                    }
+                }
+            }
+        }
+        Ok(())
+    })();
+    let mut sync_result = Ok(());
+    for dir in dirty_dirs.into_values() {
+        if let Err(error) = dir.sync_all() {
+            if sync_result.is_ok() {
+                sync_result = Err(Error::storage(error));
+            }
         }
     }
+    install_result?;
+    sync_result?;
     timing.record("storage", storage_started.elapsed());
     for i in 0..record.inventory.cdn_blobs.len() {
         if !matches!(record.provider[i], Operation::Pending)

@@ -318,7 +318,7 @@ async fn write(
     session.open(&record)?;
     session.build()?;
     temporary
-        .install(&payload, &upload_sessions::file_path(entry))
+        .install_build_file(&payload, &upload_sessions::file_path(entry))
         .map_err(Error::storage)?;
     timing.record("storage", storage_started.elapsed());
     Ok(timing.into_response(StatusCode::NO_CONTENT))
