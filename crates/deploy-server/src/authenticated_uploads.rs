@@ -329,6 +329,9 @@ pub(crate) fn view(session: &Session, record: &Record) -> Result<serde_json::Val
     } else {
         session.received(record)?
     };
+    Ok(view_with_received(record, received))
+}
+pub(crate) fn view_with_received(record: &Record, received: Vec<UploadFile>) -> serde_json::Value {
     let missing = record
         .request
         .files
@@ -341,16 +344,14 @@ pub(crate) fn view(session: &Session, record: &Record) -> Result<serde_json::Val
         } else {
             record.state.clone()
         };
-    Ok(
-        serde_json::json!({"version":1,"upload_id":record.upload_id,"operation_id":record.operation_id,"inventory_id":record.inventory_id,"manifest_id":record.manifest_id,
+    serde_json::json!({"version":1,"upload_id":record.upload_id,"operation_id":record.operation_id,"inventory_id":record.inventory_id,"manifest_id":record.manifest_id,
         "website_id":record.binding.website_id,"branch":record.binding.branch,"expected_generation":record.binding.expected_generation,
         "state":state,"expires_at":timestamp(record.expires_at),"reserved_bytes":record.reserved_bytes,
         "received":received,
         "missing_files":missing,
         "inventory":record.inventory,
         "provider":record.provider,
-        "publication":null}),
-    )
+        "publication":null})
 }
 fn timestamp(seconds: u64) -> String {
     // UTC RFC3339 without adding a date-time dependency for persisted deadlines.

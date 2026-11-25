@@ -4,7 +4,7 @@ use crate::{
     boundary_error::{Error, Result},
     dash_authorization::Dash,
     server_timing::ServerTiming,
-    transfer_planning::sources,
+    transfer_planning::{probe_reusable, sources},
     upload_sessions::Binding,
 };
 use axum::{
@@ -131,9 +131,15 @@ pub async fn inspect(
         }
     }
     let provider_started = Instant::now();
-    for blob in &inventory.cdn_blobs {
-        if !state.provider.reusable(blob).await? {
-            missing_bytes += blob.size;
+    let targets = inventory
+        .cdn_blobs
+        .iter()
+        .enumerate()
+        .map(|(i, blob)| (i, blob.clone()))
+        .collect();
+    for (i, available) in probe_reusable(&state.provider, targets).await? {
+        if !available {
+            missing_bytes += inventory.cdn_blobs[i].size;
         }
     }
     if !inventory.cdn_blobs.is_empty() {

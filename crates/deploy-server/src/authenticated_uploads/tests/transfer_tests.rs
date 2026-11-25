@@ -700,3 +700,440 @@ async fn plan_reuses_nested_files_with_presealed_modes_and_batched_dir_syncs() {
         );
     }
 }
+
+struct HoldGate {
+    entered: tokio::sync::watch::Sender<bool>,
+    release: tokio::sync::watch::Sender<bool>,
+}
+
+impl HoldGate {
+    fn new() -> Arc<Self> {
+        let (entered, _) = tokio::sync::watch::channel(false);
+        let (release, _) = tokio::sync::watch::channel(false);
+        Arc::new(Self { entered, release })
+    }
+}
+
+struct ProbeProviderState {
+    in_flight: std::sync::atomic::AtomicUsize,
+    peak: std::sync::atomic::AtomicUsize,
+    heads: std::sync::atomic::AtomicUsize,
+    status: std::sync::atomic::AtomicU16,
+    wave_target: std::sync::atomic::AtomicUsize,
+    wave_done: tokio::sync::watch::Sender<bool>,
+    hold_gate: Option<Arc<HoldGate>>,
+}
+
+struct ProbeProvider {
+    state: Arc<ProbeProviderState>,
+    provider: Arc<crate::provider::Provider>,
+    server: JoinHandle<()>,
+}
+
+impl Drop for ProbeProvider {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+impl ProbeProvider {
+    async fn new(status: u16, wave_target: usize, hold_gate: Option<Arc<HoldGate>>) -> Self {
+        let (wave_done, _) = tokio::sync::watch::channel(false);
+        let state = Arc::new(ProbeProviderState {
+            in_flight: std::sync::atomic::AtomicUsize::new(0),
+            peak: std::sync::atomic::AtomicUsize::new(0),
+            heads: std::sync::atomic::AtomicUsize::new(0),
+            status: std::sync::atomic::AtomicU16::new(status),
+            wave_target: std::sync::atomic::AtomicUsize::new(wave_target),
+            wave_done,
+            hold_gate,
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}/", listener.local_addr().unwrap());
+        let app = Router::new()
+            .fallback(
+                |State(state): State<Arc<ProbeProviderState>>,
+                 request: axum::extract::Request| async move {
+                    assert_eq!(request.method(), axum::http::Method::HEAD);
+                    let current = state.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    state.peak.fetch_max(current, Ordering::SeqCst);
+                    state.heads.fetch_add(1, Ordering::SeqCst);
+                    let target = state.wave_target.load(Ordering::SeqCst);
+                    if target > 0 {
+                        let mut rx = state.wave_done.subscribe();
+                        if !*rx.borrow() {
+                            if current >= target {
+                                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                                state.wave_done.send_replace(true);
+                            } else {
+                                let _ = tokio::time::timeout(
+                                    std::time::Duration::from_secs(2),
+                                    rx.wait_for(|done| *done),
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                    if let Some(gate) = &state.hold_gate {
+                        gate.entered.send_replace(true);
+                        let mut release = gate.release.subscribe();
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_secs(5),
+                            release.wait_for(|go| *go),
+                        )
+                        .await;
+                    }
+                    state.in_flight.fetch_sub(1, Ordering::SeqCst);
+                    let code = StatusCode::from_u16(state.status.load(Ordering::SeqCst)).unwrap();
+                    code.into_response()
+                },
+            )
+            .with_state(state.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let config = crate::provider::Configuration {
+            provider_endpoint: origin,
+            provider_bucket: "bucket".into(),
+            provider_region: "test-region".into(),
+            provider_ca_file: None,
+        };
+        let provider = Arc::new(
+            crate::provider::Provider::from_environment(config, crate::provider::test_environment)
+                .unwrap(),
+        );
+        Self {
+            state,
+            provider,
+            server,
+        }
+    }
+
+    fn reset_counts(&self) {
+        self.state.in_flight.store(0, Ordering::SeqCst);
+        self.state.peak.store(0, Ordering::SeqCst);
+        self.state.heads.store(0, Ordering::SeqCst);
+        self.state.wave_done.send_replace(false);
+    }
+}
+
+fn multi_blob_request(count: usize) -> Value {
+    let mut value = request();
+    value["cdn_blobs"] = json!((0..count)
+        .map(|i| json!({
+            "path": format!("b{i:02}.bin"),
+            "size": 4,
+            "content_type": "application/octet-stream",
+        }))
+        .collect::<Vec<_>>());
+    value
+}
+
+#[tokio::test]
+async fn plan_and_dry_run_probe_cdn_blobs_concurrently_within_cap() {
+    let cap = crate::transfer_planning::MAX_CONCURRENT_PROVIDER_PROBES;
+    let count = cap + 4;
+    let probe = ProbeProvider::new(200, cap, None).await;
+    let f = Fixture::with_provider(Default::default(), probe.provider.clone()).await;
+    let value = multi_blob_request(count);
+
+    // Dry-run POST /plan probes concurrently within cap.
+    let dry = inspect_assets(&f, &value).await;
+    assert_eq!(dry.status(), StatusCode::OK);
+    let dry_timing = dry.headers()["server-timing"].to_str().unwrap().to_owned();
+    assert!(dry_timing.contains("provider;dur="), "{dry_timing}");
+    let dry_body: Value = dry.json().await.unwrap();
+    assert_eq!(dry_body["missing_bytes"], 6);
+    assert_eq!(probe.state.heads.load(Ordering::SeqCst), count);
+    let dry_peak = probe.state.peak.load(Ordering::SeqCst);
+    assert!(dry_peak > 1 && dry_peak <= cap, "dry_peak={dry_peak}");
+
+    // Session POST /uploads/{id}/plan probes concurrently within cap.
+    probe.reset_counts();
+    let created = create_value(&f, &value).await;
+    let id = created["upload_id"].as_str().unwrap();
+    let planned = mutation(&f, id, "plan").await;
+    assert_eq!(planned.status(), StatusCode::OK);
+    let plan_timing = planned.headers()["server-timing"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(plan_timing.contains("provider;dur="), "{plan_timing}");
+    let plan_body: Value = planned.json().await.unwrap();
+    assert_eq!(plan_body["provider"].as_array().unwrap().len(), count);
+    for entry in plan_body["provider"].as_array().unwrap() {
+        assert_eq!(entry["state"], "verified");
+    }
+    assert_eq!(probe.state.heads.load(Ordering::SeqCst), count);
+    let plan_peak = probe.state.peak.load(Ordering::SeqCst);
+    assert!(plan_peak > 1 && plan_peak <= cap, "plan_peak={plan_peak}");
+}
+
+#[tokio::test]
+async fn plan_batches_record_save_tracks_planned_keys_and_merges_concurrent_file_put() {
+    use std::os::unix::fs::MetadataExt;
+    let value = multi_blob_request(4);
+
+    // When zero CDN blobs transition to Available, skip writing record.json
+    // and still populate planned_provider_keys so a repeat plan() does zero HEADs.
+    let missing_probe = ProbeProvider::new(404, 0, None).await;
+    let f_miss = Fixture::with_provider(Default::default(), missing_probe.provider.clone()).await;
+    let created = create_value(&f_miss, &value).await;
+    let id = created["upload_id"].as_str().unwrap();
+    let session = f_miss.boundary.sessions.get("example", id).await.unwrap();
+    let record_path = f_miss
+        .directory
+        .path()
+        .join("sessions")
+        .join(id)
+        .join("record.json");
+    let before_ino = std::fs::metadata(&record_path).unwrap().ino();
+    assert_eq!(upload_sessions::save_count(&session.root), 1);
+
+    let planned: Value = mutation(&f_miss, id, "plan").await.json().await.unwrap();
+    for entry in planned["provider"].as_array().unwrap() {
+        assert_eq!(entry["state"], "pending");
+    }
+    assert_eq!(upload_sessions::save_count(&session.root), 1);
+    assert_eq!(std::fs::metadata(&record_path).unwrap().ino(), before_ino);
+    assert_eq!(session.record.read().await.planned_provider_keys.len(), 4);
+    assert_eq!(missing_probe.state.heads.load(Ordering::SeqCst), 4);
+
+    assert_eq!(mutation(&f_miss, id, "plan").await.status(), StatusCode::OK);
+    assert_eq!(missing_probe.state.heads.load(Ordering::SeqCst), 4);
+
+    // When 4 CDN blobs transition to Available, persist record.json in a single
+    // batched save, survive restart, and reflect a concurrent PUT /files/...
+    let gate = HoldGate::new();
+    let ok_probe = ProbeProvider::new(200, 0, Some(gate.clone())).await;
+    let mut f_ok = Fixture::with_provider(Default::default(), ok_probe.provider.clone()).await;
+    let created = create_value(&f_ok, &value).await;
+    let id = created["upload_id"].as_str().unwrap().to_owned();
+    let session = f_ok.boundary.sessions.get("example", &id).await.unwrap();
+    assert_eq!(upload_sessions::save_count(&session.root), 1);
+
+    let plan_client = f_ok.client.clone();
+    let plan_url = f_ok.url(&format!("/{id}/plan"));
+    let plan_task = tokio::spawn(async move {
+        plan_client
+            .post(plan_url)
+            .bearer_auth("owner-token")
+            .send()
+            .await
+            .unwrap()
+    });
+
+    gate.entered
+        .subscribe()
+        .wait_for(|entered| *entered)
+        .await
+        .unwrap();
+
+    // Concurrent PUT arrives while provider HEADs are in flight (lock dropped).
+    assert_eq!(
+        f_ok.client
+            .put(f_ok.url(&format!("/{id}/files/public/index.html")))
+            .bearer_auth("owner-token")
+            .body("abc")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+
+    gate.release.send_replace(true);
+    let plan_response = plan_task.await.unwrap();
+    assert_eq!(plan_response.status(), StatusCode::OK);
+    let plan_body: Value = plan_response.json().await.unwrap();
+    for entry in plan_body["provider"].as_array().unwrap() {
+        assert_eq!(entry["state"], "verified");
+    }
+    assert_eq!(plan_body["received"].as_array().unwrap().len(), 1);
+    assert_eq!(plan_body["received"][0]["path"], "index.html");
+    assert_eq!(plan_body["missing_files"].as_array().unwrap().len(), 1);
+    assert_eq!(plan_body["missing_files"][0]["path"], "_emails/receipt.html");
+    assert_eq!(upload_sessions::save_count(&session.root), 2);
+    assert_eq!(session.record.read().await.planned_provider_keys.len(), 4);
+
+    // Restart verifies the single batched record.json save persisted all 4 blobs.
+    drop(session);
+    f_ok.restart().await;
+    let status: Value = f_ok
+        .client
+        .get(f_ok.url(&format!("/{id}")))
+        .bearer_auth("owner-token")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    for entry in status["provider"].as_array().unwrap() {
+        assert_eq!(entry["state"], "verified");
+    }
+}
+
+#[tokio::test]
+async fn plan_aborts_and_expires_cleanly_while_provider_heads_in_flight() {
+    let value = multi_blob_request(4);
+
+    // Concurrent DELETE aborts cleanly while provider HEADs are stalled.
+    let abort_gate = HoldGate::new();
+    let abort_probe = ProbeProvider::new(200, 0, Some(abort_gate.clone())).await;
+    let f_abort = Fixture::with_provider(Default::default(), abort_probe.provider.clone()).await;
+    let created = create_value(&f_abort, &value).await;
+    let id = created["upload_id"].as_str().unwrap().to_owned();
+    let plan_client = f_abort.client.clone();
+    let plan_url = f_abort.url(&format!("/{id}/plan"));
+    let plan_task = tokio::spawn(async move {
+        plan_client
+            .post(plan_url)
+            .bearer_auth("owner-token")
+            .send()
+            .await
+            .unwrap()
+    });
+    abort_gate
+        .entered
+        .subscribe()
+        .wait_for(|entered| *entered)
+        .await
+        .unwrap();
+    assert_eq!(
+        f_abort
+            .client
+            .delete(f_abort.url(&format!("/{id}")))
+            .bearer_auth("owner-token")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    let response = tokio::time::timeout(std::time::Duration::from_secs(2), plan_task)
+        .await
+        .expect("plan did not abort promptly")
+        .unwrap();
+    code(response, StatusCode::GONE, "upload_expired").await;
+    let session = f_abort.boundary.sessions.get("example", &id).await.unwrap();
+    let record = session.record.read().await;
+    assert_eq!(record.state, UploadState::Cancelled);
+    assert!(record.cleanup_complete);
+    assert!(record
+        .provider
+        .iter()
+        .all(|op| matches!(op, Operation::Pending)));
+    assert!(record.planned_provider_keys.is_empty());
+
+    // Session expiry while provider HEADs are stalled fails cleanly without mutating state.
+    let expiry_gate = HoldGate::new();
+    let expiry_probe = ProbeProvider::new(200, 0, Some(expiry_gate.clone())).await;
+    let f_exp = Fixture::with_provider(Default::default(), expiry_probe.provider.clone()).await;
+    let created = create_value(&f_exp, &value).await;
+    let exp_id = created["upload_id"].as_str().unwrap().to_owned();
+    {
+        let session = f_exp
+            .boundary
+            .sessions
+            .get("example", &exp_id)
+            .await
+            .unwrap();
+        session.record.write().await.expires_at = upload_sessions::now() + 1;
+    }
+    let exp_client = f_exp.client.clone();
+    let exp_url = f_exp.url(&format!("/{exp_id}/plan"));
+    let exp_task = tokio::spawn(async move {
+        exp_client
+            .post(exp_url)
+            .bearer_auth("owner-token")
+            .send()
+            .await
+            .unwrap()
+    });
+    expiry_gate
+        .entered
+        .subscribe()
+        .wait_for(|entered| *entered)
+        .await
+        .unwrap();
+    let response = tokio::time::timeout(std::time::Duration::from_secs(3), exp_task)
+        .await
+        .expect("plan did not expire promptly")
+        .unwrap();
+    code(response, StatusCode::GONE, "upload_expired").await;
+    let session = f_exp
+        .boundary
+        .sessions
+        .get("example", &exp_id)
+        .await
+        .unwrap();
+    let record = session.record.read().await;
+    assert!(record
+        .provider
+        .iter()
+        .all(|op| matches!(op, Operation::Pending)));
+    assert!(record.planned_provider_keys.is_empty());
+}
+
+#[tokio::test]
+async fn plan_reuses_multichunk_file_and_fails_closed_on_corrupted_file() {
+    let f = Fixture::new(Default::default()).await;
+    let large: Vec<u8> = (0..(150 * 1024)).map(|i| (i % 251) as u8).collect();
+    let payload = json!({
+        "version": 1,
+        "branch": "main",
+        "files": [{
+            "role": "public",
+            "path": "bundle.js",
+            "size": large.len(),
+            "sha256": format!("{:x}", Sha256::digest(&large)),
+        }]
+    });
+
+    let first = create_value(&f, &payload).await;
+    let first_id = first["upload_id"].as_str().unwrap();
+    assert_eq!(
+        f.client
+            .put(f.url(&format!("/{first_id}/files/public/bundle.js")))
+            .bearer_auth("owner-token")
+            .body(large.clone())
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        mutation(&f, first_id, "finalize").await.status(),
+        StatusCode::OK
+    );
+
+    let second = create_value(&f, &payload).await;
+    let second_id = second["upload_id"].as_str().unwrap();
+    let planned: Value = mutation(&f, second_id, "plan").await.json().await.unwrap();
+    assert_eq!(planned["missing_files"], json!([]));
+    assert_eq!(planned["received"].as_array().unwrap().len(), 1);
+    let copied = f
+        .directory
+        .path()
+        .join("sites/example/builds")
+        .join(second_id)
+        .join("public/bundle.js");
+    assert_eq!(std::fs::read(&copied).unwrap(), large);
+
+    let third = create_value(&f, &payload).await;
+    let third_id = third["upload_id"].as_str().unwrap();
+    let third_public = f
+        .directory
+        .path()
+        .join("sites/example/builds")
+        .join(third_id)
+        .join("public");
+    std::fs::create_dir_all(&third_public).unwrap();
+    std::fs::write(third_public.join("bundle.js"), b"corrupted").unwrap();
+    code(
+        mutation(&f, third_id, "plan").await,
+        StatusCode::CONFLICT,
+        "integrity_failed",
+    )
+    .await;
+}

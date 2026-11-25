@@ -122,11 +122,42 @@ pub(crate) fn asset_indices(inventory: &Inventory) -> HashMap<String, usize> {
         .map(|(index, blob)| (blob.entry_id.clone(), index))
         .collect()
 }
+#[cfg(test)]
+fn save_counts() -> &'static std::sync::Mutex<HashMap<(u64, u64), u64>> {
+    static COUNTS: std::sync::OnceLock<std::sync::Mutex<HashMap<(u64, u64), u64>>> =
+        std::sync::OnceLock::new();
+    COUNTS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+#[cfg(test)]
+pub(crate) fn save_count(root: &File) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    let meta = root.metadata().expect("session root metadata");
+    save_counts()
+        .lock()
+        .unwrap()
+        .get(&(meta.dev(), meta.ino()))
+        .copied()
+        .unwrap_or(0)
+}
+
 pub(crate) fn save(root: &File, record: &Record) -> std::io::Result<()> {
     let mut temporary = storage::Temporary::new(root)?;
     serde_json::to_writer(&mut temporary.file, record)?;
     temporary.file.flush()?;
-    temporary.install(root, "record.json")
+    temporary.install(root, "record.json")?;
+    #[cfg(test)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(meta) = root.metadata() {
+            *save_counts()
+                .lock()
+                .unwrap()
+                .entry((meta.dev(), meta.ino()))
+                .or_insert(0) += 1;
+        }
+    }
+    Ok(())
 }
 impl Sessions {
     pub async fn create(
