@@ -97,8 +97,21 @@ pub(crate) fn client() -> Result<Client, PushError> {
 }
 pub(crate) struct Reply<T> {
     pub value: T,
-    pub retry_after: Duration,
+    pub retry_after: Option<Duration>,
     pub server_timing: Option<String>,
+}
+
+fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let mut values = headers.get_all("retry-after").iter();
+    let raw = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    let text = raw.to_str().ok()?.trim();
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse::<u64>().ok().map(Duration::from_secs)
 }
 
 const MAX_SERVER_TIMING_BYTES: usize = 2048;
@@ -135,13 +148,7 @@ pub(crate) fn json_reply<T: DeserializeOwned>(
         .send()
         .map_err(|_| PushError::new("HTTP", "transport unavailable or timed out"))?;
     let status = response.status();
-    let retry_after = response
-        .headers()
-        .get("retry-after")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<u64>().ok())
-        .map(Duration::from_secs)
-        .unwrap_or(Duration::from_secs(1));
+    let retry_after = parse_retry_after(response.headers());
     let server_timing = extract_server_timing(response.headers());
     let mut bytes = Vec::new();
     response
@@ -228,5 +235,32 @@ mod tests {
         assert!(!rejection(&serde_json::to_vec(&old).unwrap(), reqwest::StatusCode::CONFLICT).to_string().contains("obsolete_branch"));
         let mut mixed = value; mixed["target"] = serde_json::json!("live");
         assert!(!rejection(&serde_json::to_vec(&mixed).unwrap(), reqwest::StatusCode::CONFLICT).to_string().contains("obsolete_branch"));
+    }
+    #[test]
+    fn parse_retry_after_returns_some_only_for_valid_single_integer() {
+        let parse_one = |values: &[&str]| {
+            let mut headers = reqwest::header::HeaderMap::new();
+            for value in values {
+                headers.append(
+                    reqwest::header::RETRY_AFTER,
+                    reqwest::header::HeaderValue::from_str(value).unwrap(),
+                );
+            }
+            parse_retry_after(&headers)
+        };
+        assert_eq!(parse_one(&[]), None);
+        assert_eq!(parse_one(&["0"]), Some(Duration::from_secs(0)));
+        assert_eq!(parse_one(&["2"]), Some(Duration::from_secs(2)));
+        assert_eq!(parse_one(&[" 30 "]), Some(Duration::from_secs(30)));
+        for bad in [
+            &["-1"][..],
+            &["+1"][..],
+            &["1.5"][..],
+            &[""][..],
+            &["abc"][..],
+            &["1", "2"][..],
+        ] {
+            assert_eq!(parse_one(bad), None, "expected {bad:?} to yield None");
+        }
     }
 }

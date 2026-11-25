@@ -27,29 +27,56 @@ fn unknown(record: &Record) -> Value {
         "message":"Publication outcome is not confirmed","details":{}},"attempt":1,
         "original_evidence":null})
 }
-pub async fn observe(state: &Boundary, record: &Record, response: &mut Value) {
-    if record.submission_started {
-        response["publication"] = match state.dash.publication(record).await {
-            Ok(Some(outcome)) => serde_json::to_value(outcome).expect("publication serialization"),
-            _ => unknown(record),
-        };
+pub(crate) fn attach_retry_after(
+    mut response: Response,
+    pending: bool,
+    retry_after: Option<u64>,
+) -> Response {
+    if pending {
+        if let Some(seconds) = retry_after.filter(|&n| n <= crate::dash_callbacks::MAX_RETRY_AFTER_SECS) {
+            let value = axum::http::HeaderValue::from_str(&seconds.to_string())
+                .expect("validated integer seconds form a valid HeaderValue");
+            response
+                .headers_mut()
+                .insert(axum::http::header::RETRY_AFTER, value);
+        }
     }
+    response
+}
+
+pub async fn observe(state: &Boundary, record: &Record, response: &mut Value) -> Option<u64> {
+    if record.submission_started {
+        match state.dash.publication(record).await {
+            Ok(Some(observed)) => {
+                response["publication"] =
+                    serde_json::to_value(observed.publication).expect("publication serialization");
+                return observed.retry_after;
+            }
+            _ => response["publication"] = unknown(record),
+        }
+    }
+    None
 }
 async fn submit(
     state: &Boundary,
     headers: &HeaderMap,
     session: &Session,
     timing: &mut ServerTiming,
-) -> Result<Value> {
+) -> Result<(Value, Option<u64>)> {
     let snapshot = session.record.read().await.clone();
     if snapshot.submission_started {
         let publish_started = Instant::now();
         let observed = state.dash.publication(&snapshot).await;
         timing.record("dash_publish", publish_started.elapsed());
         match observed {
-            Ok(Some(outcome)) => return serde_json::to_value(outcome).map_err(Error::storage),
+            Ok(Some(observed)) => {
+                return Ok((
+                    serde_json::to_value(observed.publication).map_err(Error::storage)?,
+                    observed.retry_after,
+                ));
+            }
             Err(error) if error.body.code == "publication_unavailable" => {
-                return Ok(unknown(&snapshot))
+                return Ok((unknown(&snapshot), None))
             }
             Err(error) => return Err(error),
             Ok(None) => {}
@@ -79,21 +106,27 @@ async fn submit(
     let published = state.dash.publish(headers, &snapshot).await;
     timing.record("dash_publish", publish_started.elapsed());
     match published {
-        Ok((outcome, dash_timings)) => {
-            timing.extend_dash(&dash_timings);
-            serde_json::to_value(outcome).map_err(Error::storage)
+        Ok(published) => {
+            timing.extend_dash(&published.server_timing);
+            Ok((
+                serde_json::to_value(published.publication).map_err(Error::storage)?,
+                published.retry_after,
+            ))
         }
         Err(error) => {
             let observe_started = Instant::now();
             let observed = state.dash.publication(&snapshot).await;
             timing.record("dash_publish", observe_started.elapsed());
-            if let Ok(Some(outcome)) = observed {
-                return serde_json::to_value(outcome).map_err(Error::storage);
+            if let Ok(Some(observed)) = observed {
+                return Ok((
+                    serde_json::to_value(observed.publication).map_err(Error::storage)?,
+                    observed.retry_after,
+                ));
             }
             if error.body.code != "publication_unavailable" {
                 return Err(error);
             }
-            Ok(unknown(&snapshot))
+            Ok((unknown(&snapshot), None))
         }
     }
 }
@@ -125,13 +158,18 @@ pub async fn finalize(
         let seal_started = Instant::now();
         crate::build_completion::finalize(&state, &session).await?;
         timing.record("seal", seal_started.elapsed());
-        let publication = submit(&state, &headers, &session, &mut timing).await?;
+        let (publication, retry_after) = submit(&state, &headers, &session, &mut timing).await?;
+        let pending = publication.get("result").and_then(Value::as_str) == Some("pending");
         let storage_started = Instant::now();
         let record = session.record.read().await;
         let mut response = view(&session, &record)?;
         timing.record("storage", storage_started.elapsed());
         response["publication"] = publication;
-        Ok(timing.into_response(Json(response)))
+        Ok(attach_retry_after(
+            timing.into_response(Json(response)),
+            pending,
+            retry_after,
+        ))
     })
     .await
     .map_err(Error::storage)?
@@ -156,8 +194,11 @@ pub async fn recover(
     let publish_started = Instant::now();
     let recovered = state.dash.recover(&headers, &record).await;
     timing.record("dash_publish", publish_started.elapsed());
-    let publication = match recovered {
-        Ok(outcome) => serde_json::to_value(outcome).map_err(Error::storage)?,
+    let (publication, retry_after) = match recovered {
+        Ok(recovered) => (
+            serde_json::to_value(recovered.publication).map_err(Error::storage)?,
+            recovered.retry_after,
+        ),
         Err(error) => {
             if error.body.code != "publication_unavailable" {
                 return Err(error);
@@ -166,14 +207,25 @@ pub async fn recover(
             let mut response = view(&session, &record)?;
             timing.record("storage", storage_started.elapsed());
             let observe_started = Instant::now();
-            observe(&state, &record, &mut response).await;
+            let retry_after = observe(&state, &record, &mut response).await;
             timing.record("dash_publish", observe_started.elapsed());
-            return Ok(timing.into_response(Json(response)));
+            let pending =
+                response["publication"].get("result").and_then(Value::as_str) == Some("pending");
+            return Ok(attach_retry_after(
+                timing.into_response(Json(response)),
+                pending,
+                retry_after,
+            ));
         }
     };
+    let pending = publication.get("result").and_then(Value::as_str) == Some("pending");
     let storage_started = Instant::now();
     let mut response = view(&session, &record)?;
     timing.record("storage", storage_started.elapsed());
     response["publication"] = publication;
-    Ok(timing.into_response(Json(response)))
+    Ok(attach_retry_after(
+        timing.into_response(Json(response)),
+        pending,
+        retry_after,
+    ))
 }

@@ -7,6 +7,7 @@ use crate::{
 impl Sessions {
     pub async fn begin_close(&self, session: &Session, state: UploadState) -> Result<()> {
         session.closed.send_replace(true);
+        let _drain = session.active_writes.write().await;
         let mut record = session.record.write().await;
         if record.state == UploadState::Finalizing {
             return Err(Error::conflict("build_finalizing"));

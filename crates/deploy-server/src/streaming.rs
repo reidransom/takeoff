@@ -18,11 +18,30 @@ pub async fn receive_for_session(
     destination: &File,
 ) -> Result<(storage::Temporary, String)> {
     session.open(record)?;
+    let result = receive_until_stopped(session, record.expires_at, body, size, digest, destination)
+        .await?;
+    session.open(record)?;
+    Ok(result)
+}
+
+pub async fn receive_until_stopped(
+    session: &Session,
+    expires_at: u64,
+    body: Body,
+    size: u64,
+    digest: Option<&str>,
+    destination: &File,
+) -> Result<(storage::Temporary, String)> {
+    if *session.closed.borrow() || expires_at <= crate::upload_sessions::now() {
+        return Err(Error::expired());
+    }
     tokio::select! {
         biased;
-        _ = session.stopped(record.expires_at) => Err(Error::expired()),
+        _ = session.stopped(expires_at) => Err(Error::expired()),
         result = receive(body, size, digest, destination) => {
-            session.open(record)?;
+            if *session.closed.borrow() || expires_at <= crate::upload_sessions::now() {
+                return Err(Error::expired());
+            }
             result
         },
     }

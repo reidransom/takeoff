@@ -59,6 +59,8 @@ pub async fn finalize(state: &Boundary, session: &Session) -> Result<()> {
     // This gate drains file/provider writers and excludes cleanup while sealing.
     let mut record = session.record.write().await;
     if record.state == UploadState::Completed {
+        drop(record);
+        let _drain = session.active_writes.write().await;
         return Ok(());
     }
     let root = session.build()?;
@@ -100,6 +102,8 @@ pub async fn finalize(state: &Boundary, session: &Session) -> Result<()> {
     next.state = UploadState::Completed;
     upload_sessions::save(&session.root, &next).map_err(Error::storage)?;
     *record = next;
+    drop(record);
+    let _drain = session.active_writes.write().await;
     Ok(())
 }
 

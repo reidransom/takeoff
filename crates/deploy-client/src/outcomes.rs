@@ -82,6 +82,9 @@ pub(crate) fn mutate_timed(
         std::thread::sleep,
     )
 }
+const INITIAL_POLL_BACKOFF: Duration = Duration::from_millis(200);
+const MAX_POLL_BACKOFF: Duration = Duration::from_secs(1);
+
 fn follow(
     site: &str,
     original: &View,
@@ -95,6 +98,7 @@ fn follow(
     let mut polls = 0usize;
     let mut sleep_total = Duration::ZERO;
     let mut poll_server_timing = None;
+    let mut backoff = INITIAL_POLL_BACKOFF;
     loop {
         reply
             .value
@@ -129,7 +133,14 @@ fn follow(
             _ => return Err(unresolved(site, original, "unknown")),
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
-        let wait = reply.retry_after.max(Duration::from_millis(1));
+        let wait = match reply.retry_after {
+            Some(wait) => wait.max(Duration::from_millis(1)),
+            None => {
+                let wait = backoff;
+                backoff = backoff.saturating_mul(2).min(MAX_POLL_BACKOFF);
+                wait
+            }
+        };
         if remaining <= wait {
             return Err(unresolved(site, original, "pending"));
         }
@@ -177,7 +188,7 @@ mod tests {
             "manifest":inventory.manifest,"error":null,"attempt":1,"original_evidence":null}
         })).unwrap()
     }
-    fn reply(result: &str, retry_after: Duration) -> endpoint::Reply<View> {
+    fn reply(result: &str, retry_after: Option<Duration>) -> endpoint::Reply<View> {
         endpoint::Reply {
             value: view(result),
             retry_after,
@@ -185,26 +196,68 @@ mod tests {
         }
     }
     #[test]
-    fn pending_follows_same_identity_and_honors_retry_after() {
+    fn pending_follows_same_identity_and_honors_explicit_retry_after_verbatim() {
         let original = view("pending");
         let mut observations = 0;
         let mut waits = vec![];
         let outcome = follow(
             "site",
             &original,
-            reply("pending", Duration::from_secs(2)),
-            Duration::from_secs(3),
+            reply("pending", Some(Duration::from_secs(2))),
+            Duration::from_secs(5),
             |_| {
                 observations += 1;
-                Ok(reply("succeeded", Duration::from_secs(1)))
+                if observations == 1 {
+                    Ok(reply("pending", Some(Duration::ZERO)))
+                } else {
+                    Ok(reply("succeeded", None))
+                }
             },
             |wait| waits.push(wait),
         )
         .unwrap();
-        assert_eq!(observations, 1);
-        assert_eq!(outcome.polls, 1);
-        assert_eq!(outcome.sleep, Duration::from_secs(2));
-        assert_eq!(waits, [Duration::from_secs(2)]);
+        assert_eq!(observations, 2);
+        assert_eq!(outcome.polls, 2);
+        assert_eq!(
+            outcome.sleep,
+            Duration::from_secs(2) + Duration::from_millis(1)
+        );
+        assert_eq!(waits, [Duration::from_secs(2), Duration::from_millis(1)]);
+    }
+    #[test]
+    fn absent_retry_after_uses_fast_bounded_backoff() {
+        let original = view("pending");
+        let mut observations = 0;
+        let mut waits = vec![];
+        let outcome = follow(
+            "site",
+            &original,
+            reply("pending", None),
+            DEADLINE,
+            |_| {
+                observations += 1;
+                if observations < 5 {
+                    Ok(reply("pending", None))
+                } else {
+                    Ok(reply("succeeded", None))
+                }
+            },
+            |wait| waits.push(wait),
+        )
+        .unwrap();
+        assert_eq!(observations, 5);
+        assert_eq!(outcome.polls, 5);
+        assert_eq!(
+            waits,
+            [
+                Duration::from_millis(200),
+                Duration::from_millis(400),
+                Duration::from_millis(800),
+                Duration::from_millis(1000),
+                Duration::from_millis(1000),
+            ]
+        );
+        assert_eq!(outcome.sleep, Duration::from_millis(3400));
     }
     #[test]
     fn exhausted_pending_unknown_and_invalid_success_cannot_succeed() {
@@ -212,7 +265,7 @@ mod tests {
         let error = follow(
             "site",
             &original,
-            reply("pending", Duration::from_secs(30)),
+            reply("pending", Some(Duration::from_secs(30))),
             Duration::ZERO,
             |_| panic!("must not observe"),
             |_| panic!("must not wait"),
@@ -225,7 +278,7 @@ mod tests {
         let error = follow(
             "site",
             &original,
-            reply("unknown", Duration::ZERO),
+            reply("unknown", Some(Duration::ZERO)),
             DEADLINE,
             |_| panic!("unknown never retries"),
             |_| panic!("unknown never waits"),
@@ -239,7 +292,7 @@ mod tests {
             &original,
             endpoint::Reply {
                 value: invalid,
-                retry_after: Duration::ZERO,
+                retry_after: Some(Duration::ZERO),
                 server_timing: None,
             },
             DEADLINE,
@@ -258,7 +311,7 @@ mod tests {
             &original,
             endpoint::Reply {
                 value: completed,
-                retry_after: Duration::ZERO,
+                retry_after: Some(Duration::ZERO),
                 server_timing: None,
             },
             DEADLINE,

@@ -132,6 +132,7 @@ impl Sessions {
                     asset_indices: asset_indices(&record.inventory),
                     charge: std::sync::Mutex::new((record.reserved_bytes, record.cleanup_complete)),
                     record: RwLock::new(record),
+                    active_writes: RwLock::new(()),
                     closed,
                 }),
             );

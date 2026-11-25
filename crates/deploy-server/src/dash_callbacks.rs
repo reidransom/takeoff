@@ -15,6 +15,13 @@ use serde::Serialize;
 
 // Mixed public/private manifests can legitimately exceed the authorization bound.
 const MAX_PUBLICATION_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const MAX_RETRY_AFTER_SECS: u64 = 30;
+
+pub struct DashPublication {
+    pub publication: Publication,
+    pub server_timing: Vec<String>,
+    pub retry_after: Option<u64>,
+}
 
 #[derive(Serialize)]
 struct Publish<'a> {
@@ -62,9 +69,28 @@ fn expectation(record: &Record) -> PublicationExpectation<'_> {
     }
 }
 
-async fn bounded_response_with_timing(
-    request: RequestBuilder,
-) -> Result<(StatusCode, Vec<String>, Vec<u8>)> {
+struct ResponseMeta {
+    status: StatusCode,
+    timings: Vec<String>,
+    retry_after: Option<u64>,
+    bytes: Vec<u8>,
+}
+
+pub(crate) fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    let mut values = headers.get_all("retry-after").iter();
+    let raw = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    let text = raw.to_str().ok()?.trim();
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let seconds = text.parse::<u64>().ok()?;
+    (seconds <= MAX_RETRY_AFTER_SECS).then_some(seconds)
+}
+
+async fn bounded_response_meta(request: RequestBuilder) -> Result<ResponseMeta> {
     let response = request.send().await.map_err(|_| unavailable())?;
     let status = response.status();
     let timings = response
@@ -73,12 +99,20 @@ async fn bounded_response_with_timing(
         .iter()
         .filter_map(|value| value.to_str().ok().map(str::to_owned))
         .collect();
-    Ok((status, timings, bounded_response_bytes(response).await?))
+    let retry_after = parse_retry_after(response.headers());
+    let bytes = bounded_response_bytes(response).await?;
+    Ok(ResponseMeta {
+        status,
+        timings,
+        retry_after,
+        bytes,
+    })
 }
 
+#[cfg(test)]
 async fn bounded_response(request: RequestBuilder) -> Result<(StatusCode, Vec<u8>)> {
-    let (status, _, bytes) = bounded_response_with_timing(request).await?;
-    Ok((status, bytes))
+    let meta = bounded_response_meta(request).await?;
+    Ok((meta.status, meta.bytes))
 }
 
 pub(crate) async fn bounded_response_bytes(mut response: reqwest::Response) -> Result<Vec<u8>> {
@@ -173,7 +207,7 @@ impl Dash {
         &self,
         headers: &HeaderMap,
         record: &Record,
-    ) -> Result<(Publication, Vec<String>)> {
+    ) -> Result<DashPublication> {
         let request = self
             .publication_request(
                 Method::POST,
@@ -189,25 +223,46 @@ impl Dash {
                 manifest_id: &record.manifest_id,
                 manifest: &record.inventory.manifest,
             });
-        let (status, timings, bytes) = bounded_response_with_timing(request).await?;
-        let publication = publication_response(status, &bytes, &expectation(record), false)?;
-        Ok((publication, timings))
+        let meta = bounded_response_meta(request).await?;
+        let publication = publication_response(meta.status, &meta.bytes, &expectation(record), false)?;
+        let retry_after = (publication.result == "pending")
+            .then_some(meta.retry_after)
+            .flatten();
+        Ok(DashPublication {
+            publication,
+            server_timing: meta.timings,
+            retry_after,
+        })
     }
 
     /// Service-only observation of the original operation; never repairs state.
-    pub async fn publication(&self, record: &Record) -> Result<Option<Publication>> {
+    pub async fn publication(&self, record: &Record) -> Result<Option<DashPublication>> {
         let url = self.publication_url(record, &format!("publications/{}", record.operation_id))?;
-        let (status, bytes) =
-            bounded_response(self.publication_request(Method::GET, url, None)?).await?;
-        if status == StatusCode::NOT_FOUND
-            && safe_denial(status, &bytes).is_some_and(|e| e.body.code == "operation_not_found")
+        let meta =
+            bounded_response_meta(self.publication_request(Method::GET, url, None)?).await?;
+        if meta.status == StatusCode::NOT_FOUND
+            && safe_denial(meta.status, &meta.bytes)
+                .is_some_and(|e| e.body.code == "operation_not_found")
         {
             return Ok(None);
         }
-        publication_response(status, &bytes, &expectation(record), true).map(Some)
+        let publication =
+            publication_response(meta.status, &meta.bytes, &expectation(record), true)?;
+        let retry_after = (publication.result == "pending")
+            .then_some(meta.retry_after)
+            .flatten();
+        Ok(Some(DashPublication {
+            publication,
+            server_timing: meta.timings,
+            retry_after,
+        }))
     }
 
-    pub async fn recover(&self, headers: &HeaderMap, record: &Record) -> Result<Publication> {
+    pub async fn recover(
+        &self,
+        headers: &HeaderMap,
+        record: &Record,
+    ) -> Result<DashPublication> {
         let url = self.publication_url(
             record,
             &format!("publications/{}/recover", record.operation_id),
@@ -219,11 +274,20 @@ impl Dash {
                 deploy_id: &record.upload_id,
                 manifest_id: &record.manifest_id,
             });
-        let (status, bytes) = bounded_response(request)
+        let meta = bounded_response_meta(request)
             .await
             .map_err(|e| at_stage(e, "recovery"))?;
-        publication_response(status, &bytes, &expectation(record), false)
-            .map_err(|e| at_stage(e, "recovery"))
+        let publication =
+            publication_response(meta.status, &meta.bytes, &expectation(record), false)
+                .map_err(|e| at_stage(e, "recovery"))?;
+        let retry_after = (publication.result == "pending")
+            .then_some(meta.retry_after)
+            .flatten();
+        Ok(DashPublication {
+            publication,
+            server_timing: meta.timings,
+            retry_after,
+        })
     }
 }
 
@@ -580,5 +644,38 @@ mod tests {
         let bytes = serde_json::to_string(&outcome()).unwrap()
             .replacen("\"version\":1", "\"version\":1,\"version\":1", 1);
         assert!(publication_response(StatusCode::OK, bytes.as_bytes(), &expected, true).is_err());
+    }
+
+    #[test]
+    fn parse_retry_after_accepts_only_single_ascii_integers_in_range() {
+        let parse_one = |values: &[&str]| {
+            let mut headers = reqwest::header::HeaderMap::new();
+            for value in values {
+                headers.append(
+                    reqwest::header::RETRY_AFTER,
+                    reqwest::header::HeaderValue::from_str(value).unwrap(),
+                );
+            }
+            parse_retry_after(&headers)
+        };
+        assert_eq!(parse_one(&[]), None);
+        assert_eq!(parse_one(&["0"]), Some(0));
+        assert_eq!(parse_one(&["1"]), Some(1));
+        assert_eq!(parse_one(&[" 15 "]), Some(15));
+        assert_eq!(parse_one(&["30"]), Some(30));
+        for bad in [
+            &["31"][..],
+            &["-1"][..],
+            &["+1"][..],
+            &["1.5"][..],
+            &[""][..],
+            &["   "][..],
+            &["abc"][..],
+            &["1, 2"][..],
+            &["Wed, 21 Oct 2015 07:28:00 GMT"][..],
+            &["1", "2"][..],
+        ] {
+            assert_eq!(parse_one(bad), None, "expected {bad:?} to be dropped");
+        }
     }
 }

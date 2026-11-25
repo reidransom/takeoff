@@ -103,6 +103,7 @@ pub struct Session {
     pub upload_id: String,
     pub(crate) asset_indices: HashMap<String, usize>,
     pub record: RwLock<Record>,
+    pub(crate) active_writes: RwLock<()>,
     pub closed: watch::Sender<bool>,
     pub(crate) charge: std::sync::Mutex<(u64, bool)>,
 }
@@ -236,6 +237,7 @@ impl Sessions {
             asset_indices: asset_indices(&record.inventory),
             charge: std::sync::Mutex::new((record.reserved_bytes, record.cleanup_complete)),
             record: RwLock::new(record),
+            active_writes: RwLock::new(()),
             closed,
         });
         entries.insert(upload_id, session.clone());

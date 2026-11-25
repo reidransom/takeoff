@@ -235,12 +235,21 @@ async fn status(
     let record = session.record.read().await.clone();
     let mut response = view(&session, &record)?;
     timing.record("storage", storage_started.elapsed());
+    let mut retry_after = None;
     if record.submission_started {
         let publish_started = Instant::now();
-        crate::daemon_publication::observe(&state, &record, &mut response).await;
+        retry_after = crate::daemon_publication::observe(&state, &record, &mut response).await;
         timing.record("dash_publish", publish_started.elapsed());
     }
-    Ok(timing.into_response(Json(response)))
+    let pending = response["publication"]
+        .get("result")
+        .and_then(serde_json::Value::as_str)
+        == Some("pending");
+    Ok(crate::daemon_publication::attach_retry_after(
+        timing.into_response(Json(response)),
+        pending,
+        retry_after,
+    ))
 }
 async fn abort(
     State(state): State<Arc<Boundary>>,
@@ -291,35 +300,43 @@ async fn write(
         _ => return Err(Error::invalid()),
     };
     let storage_started = Instant::now();
-    // Serial installation per session bounds replacement scratch to one file.
-    let record = session.record.write().await;
-    session.open(&record)?;
+    // Allow concurrent file body streaming per session while bounding scratch
+    // storage via `uploads` permits and serializing the final atomic install.
+    let _active = session.active_writes.read().await;
+    let (entry, expires_at, payload) = {
+        let record = session.record.read().await;
+        session.open(&record)?;
+        let entry = record
+            .request
+            .files
+            .iter()
+            .find(|f| f.path == path && f.role == role)
+            .cloned()
+            .ok_or_else(Error::invalid)?;
+        let payload = session.build()?;
+        (entry, record.expires_at, payload)
+    };
     let _permit = state
         .sessions
         .uploads
         .try_acquire()
         .map_err(|_| Error::limit())?;
-    let entry = record
-        .request
-        .files
-        .iter()
-        .find(|f| f.path == path && f.role == role)
-        .ok_or_else(Error::invalid)?;
-    let payload = session.build()?;
-    let (temporary, _) = streaming::receive_for_session(
+    let (temporary, _) = streaming::receive_until_stopped(
         &session,
-        &record,
+        expires_at,
         body,
         entry.size,
         Some(&entry.sha256),
         &payload,
     )
     .await?;
+    let record = session.record.write().await;
     session.open(&record)?;
-    session.build()?;
+    let payload = session.build()?;
     temporary
-        .install_build_file(&payload, &upload_sessions::file_path(entry))
+        .install_build_file(&payload, &upload_sessions::file_path(&entry))
         .map_err(Error::storage)?;
+    drop(record);
     timing.record("storage", storage_started.elapsed());
     Ok(timing.into_response(StatusCode::NO_CONTENT))
 }

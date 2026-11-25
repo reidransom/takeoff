@@ -24,8 +24,10 @@ struct Policy {
     token_checks: AtomicU64,
     selection: Mutex<Option<Value>>,
     publish_success: AtomicBool,
+    publish_pending: AtomicBool,
     lose_publish_response: AtomicBool,
     publish_server_timing: Mutex<Option<String>>,
+    retry_after_headers: Mutex<Vec<String>>,
     publishes: Mutex<Vec<Value>>,
     recoveries: Mutex<Vec<Value>>,
 }
@@ -95,6 +97,14 @@ async fn authorize(
     });
     Json(json!({"version":1,"user_id":user_id,"website_id":if site == "example" {3}else{4},"website":site,"branch":body["branch"],"action":body["action"],"deploy_id":body["deploy_id"],"expected_generation":policy.generation.load(Ordering::SeqCst),"token_expires_at":"2026-11-12T21:02:03.123456Z","storage_policy":storage_policy})).into_response()
 }
+fn append_retry_after(policy: &Policy, response: &mut Response) {
+    for raw in policy.retry_after_headers.lock().unwrap().iter() {
+        response.headers_mut().append(
+            axum::http::header::RETRY_AFTER,
+            axum::http::HeaderValue::from_str(raw).unwrap(),
+        );
+    }
+}
 async fn publication(State(policy): State<Arc<Policy>>, headers: HeaderMap) -> Response {
     assert_eq!(headers["x-website-protocol-version"], "1");
     assert!(!headers.contains_key("authorization"));
@@ -105,7 +115,11 @@ async fn publication(State(policy): State<Arc<Policy>>, headers: HeaderMap) -> R
     );
     policy.ack_reads.fetch_add(1, Ordering::SeqCst);
     match policy.publication.lock().unwrap().clone() {
-        Some(value) => Json(value).into_response(),
+        Some(value) => {
+            let mut response = Json(value).into_response();
+            append_retry_after(&policy, &mut response);
+            response
+        }
         None => StatusCode::NOT_FOUND.into_response(),
     }
 }
@@ -120,22 +134,33 @@ async fn ready(State(policy): State<Arc<Policy>>, headers: HeaderMap, Json(body)
     if !policy.publish_success.load(Ordering::SeqCst) {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
-    let outcome = json!({"version":1,"operation_id":body["operation_id"],"deploy_id":body["deploy_id"],
-        "website_id":3,"branch":body["branch"],"manifest_id":body["manifest_id"],
-        "expected_generation":body["expected_generation"],"state":"committed","result":"succeeded",
-        "release_id":101,"generation":body["expected_generation"].as_u64().unwrap()+1,
-        "manifest":body["manifest"],"error":null,"attempt":1,"original_evidence":null});
+    let pending = policy.publish_pending.load(Ordering::SeqCst);
+    let outcome = if pending {
+        json!({"version":1,"operation_id":body["operation_id"],"deploy_id":body["deploy_id"],
+            "website_id":3,"branch":body["branch"],"manifest_id":body["manifest_id"],
+            "expected_generation":body["expected_generation"],"state":"prepared","result":"pending",
+            "release_id":null,"generation":null,
+            "manifest":body["manifest"],"error":null,"attempt":1,"original_evidence":null})
+    } else {
+        json!({"version":1,"operation_id":body["operation_id"],"deploy_id":body["deploy_id"],
+            "website_id":3,"branch":body["branch"],"manifest_id":body["manifest_id"],
+            "expected_generation":body["expected_generation"],"state":"committed","result":"succeeded",
+            "release_id":101,"generation":body["expected_generation"].as_u64().unwrap()+1,
+            "manifest":body["manifest"],"error":null,"attempt":1,"original_evidence":null})
+    };
     *policy.publication.lock().unwrap() = Some(outcome.clone());
     if policy.lose_publish_response.load(Ordering::SeqCst) {
         StatusCode::SERVICE_UNAVAILABLE.into_response()
     } else {
-        let mut response = Json(outcome).into_response();
+        let status = if pending { StatusCode::ACCEPTED } else { StatusCode::OK };
+        let mut response = (status, Json(outcome)).into_response();
         if let Some(header) = policy.publish_server_timing.lock().unwrap().clone() {
             response.headers_mut().insert(
                 axum::http::HeaderName::from_static("server-timing"),
                 axum::http::HeaderValue::from_str(&header).unwrap(),
             );
         }
+        append_retry_after(&policy, &mut response);
         response
     }
 }
@@ -174,7 +199,15 @@ async fn recovery(State(policy): State<Arc<Policy>>, headers: HeaderMap, Json(bo
         ["deploy_id", "manifest_id", "version"]);
     assert_eq!(body["version"], 1);
     policy.recoveries.lock().unwrap().push(body);
-    Json(policy.publication.lock().unwrap().clone().expect("recorded publication")).into_response()
+    let outcome = policy.publication.lock().unwrap().clone().expect("recorded publication");
+    let status = if outcome.get("result").and_then(Value::as_str) == Some("pending") {
+        StatusCode::ACCEPTED
+    } else {
+        StatusCode::OK
+    };
+    let mut response = (status, Json(outcome)).into_response();
+    append_retry_after(&policy, &mut response);
+    response
 }
 impl Fixture {
     async fn new(limits: crate::limits::Limits) -> Self {
@@ -201,8 +234,10 @@ impl Fixture {
             token_checks: AtomicU64::new(0),
             selection: Mutex::new(None),
             publish_success: AtomicBool::new(false),
+            publish_pending: AtomicBool::new(false),
             lose_publish_response: AtomicBool::new(false),
             publish_server_timing: Mutex::new(None),
+            retry_after_headers: Mutex::new(vec![]),
             publishes: Mutex::new(vec![]),
             recoveries: Mutex::new(vec![]),
         });
@@ -622,8 +657,8 @@ async fn cancellation_interrupts_a_stalled_stream_and_releases_only_after_drain(
         )
         .await
     });
-    // The write gate is an event proving the stream began, not a timing sleep.
-    while session.record.try_write().is_ok() {
+    // The active-write gate is an event proving the stream began, not a timing sleep.
+    while session.active_writes.try_write().is_ok() {
         tokio::task::yield_now().await;
     }
     // New admission cannot hold the registry while waiting for this writer;
@@ -1027,4 +1062,333 @@ async fn server_timing_emitted_on_authenticated_endpoints_and_forwards_sanitized
     assert!(recover_timing.contains("dash_publish;dur="), "{recover_timing}");
     assert!(recover_timing.contains("storage;dur="), "{recover_timing}");
     assert!(recover_timing.contains("total;dur="), "{recover_timing}");
+}
+
+#[tokio::test]
+async fn concurrent_puts_stream_bodies_simultaneously_and_respect_upload_limit() {
+    use tokio::io::AsyncWriteExt;
+    let f = Fixture::new(Default::default()).await;
+    let created = f.create().await;
+    let id = created["upload_id"].as_str().unwrap().to_owned();
+
+    // Two concurrent PUTs synchronize on a barrier inside their body streams;
+    // serializing on session.record.write() would deadlock and hit the timeout.
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let spawn_put = |role: &'static str, path: &'static str, payload: &'static [u8]| {
+        let boundary = f.boundary.clone();
+        let id = id.clone();
+        let barrier = barrier.clone();
+        let (mut tx, rx) = tokio::io::duplex(64);
+        let feeder = tokio::spawn(async move {
+            tx.write_all(&payload[..1]).await.unwrap();
+            barrier.wait().await;
+            tx.write_all(&payload[1..]).await.unwrap();
+            tx.shutdown().await.unwrap();
+        });
+        let writer = tokio::spawn(async move {
+            let mut headers = HeaderMap::new();
+            headers.insert("authorization", "Bearer owner-token".parse().unwrap());
+            headers.insert("x-website-protocol-version", "1".parse().unwrap());
+            let body = Body::from_stream(tokio_util::io::ReaderStream::new(rx));
+            write(
+                State(boundary),
+                Path(("example".into(), id, role.into(), path.into())),
+                headers,
+                body,
+            )
+            .await
+        });
+        (feeder, writer)
+    };
+
+    let (feed_a, write_a) = spawn_put("public", "index.html", b"abc");
+    let (feed_b, write_b) = spawn_put("private", "_emails/receipt.html", b"def");
+
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        let (fa, fb, wa, wb) = tokio::join!(feed_a, feed_b, write_a, write_b);
+        fa.unwrap();
+        fb.unwrap();
+        assert_eq!(wa.unwrap().unwrap().status(), StatusCode::NO_CONTENT);
+        assert_eq!(wb.unwrap().unwrap().status(), StatusCode::NO_CONTENT);
+    })
+    .await
+    .expect("concurrent PUT streams must not serialize on session.record.write()");
+
+    let root = f.directory.path().join(format!("sites/example/builds/{id}"));
+    assert_eq!(std::fs::read(root.join("public/index.html")).unwrap(), b"abc");
+    assert_eq!(std::fs::read(root.join("_emails/receipt.html")).unwrap(), b"def");
+
+    // max_concurrent_uploads still bounds concurrent streaming scratch.
+    let bounded = Fixture::new(crate::limits::Limits {
+        max_concurrent_uploads: 1,
+        ..Default::default()
+    })
+    .await;
+    let created = bounded.create().await;
+    let id = created["upload_id"].as_str().unwrap().to_owned();
+    let session = bounded.boundary.sessions.get("example", &id).await.unwrap();
+    let (tx, rx) = tokio::io::duplex(64);
+    let boundary = bounded.boundary.clone();
+    let id_clone = id.clone();
+    let first = tokio::spawn(async move {
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", "Bearer owner-token".parse().unwrap());
+        headers.insert("x-website-protocol-version", "1".parse().unwrap());
+        write(
+            State(boundary),
+            Path(("example".into(), id_clone, "public".into(), "index.html".into())),
+            headers,
+            Body::from_stream(tokio_util::io::ReaderStream::new(rx)),
+        )
+        .await
+    });
+    while bounded.boundary.sessions.uploads.available_permits() == 1 {
+        tokio::task::yield_now().await;
+    }
+    code(
+        bounded
+            .client
+            .put(bounded.url(&format!("/{id}/files/private/_emails/receipt.html")))
+            .bearer_auth("owner-token")
+            .body("def")
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "upload_limit",
+    )
+    .await;
+    bounded
+        .boundary
+        .sessions
+        .close(&session, UploadState::Cancelled)
+        .await
+        .unwrap();
+    assert_eq!(first.await.unwrap().unwrap_err().body.code, "upload_expired");
+    drop(tx);
+}
+
+#[tokio::test]
+async fn finalize_and_abort_interrupt_and_block_late_inflight_puts() {
+    use tokio::io::AsyncWriteExt;
+    // 1. In-flight stalled PUT is interrupted cleanly when finalize seals the build.
+    let f = Fixture::new(Default::default()).await;
+    f.policy.publish_success.store(true, Ordering::SeqCst);
+    let created = f.create().await;
+    let id = created["upload_id"].as_str().unwrap().to_owned();
+    for (path, bytes) in [
+        ("public/index.html", "abc"),
+        ("private/_emails/receipt.html", "def"),
+    ] {
+        assert_eq!(
+            f.client
+                .put(f.url(&format!("/{id}/files/{path}")))
+                .bearer_auth("owner-token")
+                .body(bytes)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+    }
+    let session = f.boundary.sessions.get("example", &id).await.unwrap();
+    let (mut tx, rx) = tokio::io::duplex(64);
+    let boundary = f.boundary.clone();
+    let id_clone = id.clone();
+    let stalled = tokio::spawn(async move {
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", "Bearer owner-token".parse().unwrap());
+        headers.insert("x-website-protocol-version", "1".parse().unwrap());
+        write(
+            State(boundary),
+            Path(("example".into(), id_clone, "public".into(), "index.html".into())),
+            headers,
+            Body::from_stream(tokio_util::io::ReaderStream::new(rx)),
+        )
+        .await
+    });
+    while session.active_writes.try_write().is_ok() {
+        tokio::task::yield_now().await;
+    }
+    tx.write_all(b"a").await.unwrap();
+    let finalized = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        f.client
+            .post(f.url(&format!("/{id}/finalize")))
+            .bearer_auth("owner-token")
+            .send(),
+    )
+    .await
+    .expect("finalize must not hang on an in-flight PUT")
+    .unwrap();
+    assert_eq!(finalized.status(), StatusCode::OK);
+    let body: Value = finalized.json().await.unwrap();
+    assert_eq!(body["state"], "completed");
+    assert_eq!(body["publication"]["result"], "succeeded");
+    assert_eq!(stalled.await.unwrap().unwrap_err().body.code, "upload_expired");
+    drop(tx);
+
+    // 2. HTTP DELETE abort interrupts an in-flight PUT and removes build files cleanly.
+    let second = f.create().await;
+    let second_id = second["upload_id"].as_str().unwrap().to_owned();
+    let second_session = f.boundary.sessions.get("example", &second_id).await.unwrap();
+    let (tx2, rx2) = tokio::io::duplex(64);
+    let boundary2 = f.boundary.clone();
+    let second_id_clone = second_id.clone();
+    let stalled2 = tokio::spawn(async move {
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", "Bearer owner-token".parse().unwrap());
+        headers.insert("x-website-protocol-version", "1".parse().unwrap());
+        write(
+            State(boundary2),
+            Path(("example".into(), second_id_clone, "public".into(), "index.html".into())),
+            headers,
+            Body::from_stream(tokio_util::io::ReaderStream::new(rx2)),
+        )
+        .await
+    });
+    while second_session.active_writes.try_write().is_ok() {
+        tokio::task::yield_now().await;
+    }
+    let aborted = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        f.client
+            .delete(f.url(&format!("/{second_id}")))
+            .bearer_auth("owner-token")
+            .send(),
+    )
+    .await
+    .expect("abort must drain and interrupt in-flight PUT")
+    .unwrap();
+    assert_eq!(aborted.status(), StatusCode::NO_CONTENT);
+    assert_eq!(stalled2.await.unwrap().unwrap_err().body.code, "upload_expired");
+    drop(tx2);
+    assert!(second_session.record.read().await.cleanup_complete);
+    assert!(!f
+        .directory
+        .path()
+        .join(format!("sites/example/builds/{second_id}"))
+        .exists());
+}
+
+#[tokio::test]
+async fn retry_after_forwarded_only_for_valid_pending_outcomes() {
+    let f = Fixture::new(Default::default()).await;
+    f.policy.publish_success.store(true, Ordering::SeqCst);
+    f.policy.publish_pending.store(true, Ordering::SeqCst);
+    *f.policy.retry_after_headers.lock().unwrap() = vec!["2".into()];
+
+    let created = f.create().await;
+    let id = created["upload_id"].as_str().unwrap();
+    for (path, bytes) in [
+        ("public/index.html", "abc"),
+        ("private/_emails/receipt.html", "def"),
+    ] {
+        assert_eq!(
+            f.client
+                .put(f.url(&format!("/{id}/files/{path}")))
+                .bearer_auth("owner-token")
+                .body(bytes)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+    }
+
+    // finalize forwards validated Retry-After on pending outcome.
+    let finalize_resp = f
+        .client
+        .post(f.url(&format!("/{id}/finalize")))
+        .bearer_auth("owner-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(finalize_resp.status(), StatusCode::OK);
+    assert_eq!(finalize_resp.headers()["retry-after"], "2");
+    assert_eq!(finalize_resp.headers()["cache-control"], "no-store");
+    assert!(finalize_resp.headers().contains_key("server-timing"));
+    let body: Value = finalize_resp.json().await.unwrap();
+    assert_eq!(body["publication"]["result"], "pending");
+
+    // status forwards boundary values 0 and 30 on pending outcome.
+    for valid in ["0", "30"] {
+        *f.policy.retry_after_headers.lock().unwrap() = vec![valid.into()];
+        let status_resp = f
+            .client
+            .get(f.url(&format!("/{id}")))
+            .bearer_auth("owner-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(status_resp.status(), StatusCode::OK);
+        assert_eq!(status_resp.headers()["retry-after"], valid);
+    }
+
+    // recover forwards validated Retry-After on pending outcome.
+    *f.policy.retry_after_headers.lock().unwrap() = vec!["5".into()];
+    let recover_resp = f
+        .client
+        .post(f.url(&format!("/{id}/recover")))
+        .bearer_auth("owner-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(recover_resp.status(), StatusCode::OK);
+    assert_eq!(recover_resp.headers()["retry-after"], "5");
+    assert_eq!(recover_resp.headers()["cache-control"], "no-store");
+    assert!(recover_resp.headers().contains_key("server-timing"));
+
+    // Invalid Retry-After values (>30, negative, non-numeric, multi-header) are dropped safely.
+    for invalid in [
+        vec!["31".to_owned()],
+        vec!["-1".to_owned()],
+        vec!["abc".to_owned()],
+        vec!["1".to_owned(), "2".to_owned()],
+    ] {
+        *f.policy.retry_after_headers.lock().unwrap() = invalid.clone();
+        let status_resp = f
+            .client
+            .get(f.url(&format!("/{id}")))
+            .bearer_auth("owner-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(status_resp.status(), StatusCode::OK);
+        assert!(
+            status_resp.headers().get("retry-after").is_none(),
+            "expected invalid retry-after {invalid:?} to be dropped"
+        );
+    }
+
+    // Non-pending (succeeded) outcomes never emit Retry-After even if Dash sets one.
+    let mut succeeded = f.policy.publication.lock().unwrap().clone().unwrap();
+    succeeded["state"] = json!("committed");
+    succeeded["result"] = json!("succeeded");
+    succeeded["release_id"] = json!(101);
+    succeeded["generation"] = json!(1);
+    *f.policy.publication.lock().unwrap() = Some(succeeded);
+    *f.policy.retry_after_headers.lock().unwrap() = vec!["2".into()];
+
+    for resp in [
+        f.client
+            .get(f.url(&format!("/{id}")))
+            .bearer_auth("owner-token")
+            .send()
+            .await
+            .unwrap(),
+        f.client
+            .post(f.url(&format!("/{id}/recover")))
+            .bearer_auth("owner-token")
+            .send()
+            .await
+            .unwrap(),
+    ] {
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(resp.headers().get("retry-after").is_none());
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["publication"]["result"], "succeeded");
+    }
 }
