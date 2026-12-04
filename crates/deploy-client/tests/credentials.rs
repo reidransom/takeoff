@@ -44,7 +44,7 @@ impl Fixture {
         };
         std::fs::write(
             home.path().join(".config/dash/credentials.toml"),
-            format!("api_endpoint = {origin}/api/v2\napi_key = file-token\n"),
+            format!("api_endpoint = {origin}/api/v1\napi_key = file-token\n"),
         )
         .unwrap();
         let done = Arc::new(AtomicBool::new(false));
@@ -233,8 +233,12 @@ impl Fixture {
                     view.clone()
                 } else if route == "POST /v1/websites/site/plan" {
                     json!({"version":1,"added":["index.html"],"changed":[],"removed":[],"missing_bytes":6})
-                } else if route == "GET /api/v2/websites/site/sync/releases?branch=main" {
+                } else if route == "GET /api/v1/sites/site/releases?branch=main" {
                     json!({"version":1,"site":"site","branch":"main","release_id":null,"generation":0,"inspection":{"state":"ready","edge_state":"unverified","edge_release_id":null,"pointer_release_id":null,"recorded_release_id":null,"generation":0,"unresolved_activations":[]},"releases":[]})
+                } else if route == "POST /api/v1/sites/site/rollbacks"
+                    || route == format!("GET /api/v1/sites/site/rollbacks/{OP}")
+                {
+                    json!({"version":1,"operation_id":OP,"branch":"main","release_id":3,"expected_generation":4,"generation":5,"state":"committed","original_evidence":null})
                 } else {
                     panic!("unexpected route {route}");
                 };
@@ -295,7 +299,7 @@ impl Fixture {
             command.arg(operation);
         }
         command.args(["--site", "site", "--url", &self.origin, "--branch", "main"]);
-        if operation != Some("releases") {
+        if matches!(operation, None | Some("push")) {
             command.args(["--concurrency", "1"]);
         }
         command
@@ -600,7 +604,7 @@ fn project_environment_selects_auth_for_push_dry_run_and_releases() {
             assert!(!calls.is_empty());
             if operation == "releases" {
                 assert_eq!(calls.len(), 1);
-                assert!(calls[0].0.ends_with("/sync/releases?branch=main"));
+                assert_eq!(calls[0].0, "GET /api/v1/sites/site/releases?branch=main");
             } else if operation == "dry-run" {
                 assert_eq!(calls.len(), 1);
                 assert_eq!(calls[0].0, "POST /v1/websites/site/plan");
@@ -737,4 +741,110 @@ fn timings_flag_prints_breakdown_to_stderr_without_changing_stdout() {
     );
     assert!(!stderr.contains("/private/path"));
     assert!(!stderr.contains(timed_fixture.home.path().to_str().unwrap()));
+}
+
+#[test]
+fn dash_operations_use_api_v1_sites_paths_and_reject_api_v2_base() {
+    let fixture = Fixture::new("success");
+    let mut rollback = fixture.command_for(Some("rollback"));
+    rollback.args([
+        "--release",
+        "3",
+        "--expected-generation",
+        "4",
+        "--operation-id",
+        OP,
+    ]);
+    let output = rollback.output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let mut status = fixture.command_for(Some("status"));
+    status.args(["--operation", OP]);
+    let output = status.output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let mut releases_from_credentials = Command::new(env!("CARGO_BIN_EXE_takeoff"));
+    releases_from_credentials
+        .current_dir(fixture.home.path())
+        .env_clear()
+        .env("HOME", fixture.home.path())
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .args(["releases", "--site", "site", "--branch", "main"]);
+    let output = releases_from_credentials.output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let mut releases_v1 = Command::new(env!("CARGO_BIN_EXE_takeoff"));
+    releases_v1
+        .current_dir(fixture.home.path())
+        .env_clear()
+        .env("HOME", fixture.home.path())
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .args([
+            "releases",
+            "--site",
+            "site",
+            "--url",
+            &format!("{}/api/v1", fixture.origin),
+            "--branch",
+            "main",
+        ]);
+    let output = releases_v1.output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let routes: Vec<String> = fixture
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(route, _)| route.clone())
+        .collect();
+    assert!(routes.contains(&"POST /api/v1/sites/site/rollbacks".to_owned()), "{routes:?}");
+    assert!(
+        routes.contains(&format!("GET /api/v1/sites/site/rollbacks/{OP}")),
+        "{routes:?}"
+    );
+    assert_eq!(
+        routes
+            .iter()
+            .filter(|r| *r == "GET /api/v1/sites/site/releases?branch=main")
+            .count(),
+        4,
+        "{routes:?}"
+    );
+
+    let calls_before = fixture.calls.lock().unwrap().len();
+    let mut rejected = Command::new(env!("CARGO_BIN_EXE_takeoff"));
+    rejected
+        .current_dir(fixture.home.path())
+        .env_clear()
+        .env("HOME", fixture.home.path())
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .args([
+            "releases",
+            "--site",
+            "site",
+            "--url",
+            &format!("{}/api/v2", fixture.origin),
+            "--branch",
+            "main",
+        ]);
+    let output = rejected.output().unwrap();
+    assert!(!output.status.success());
+    assert_eq!(fixture.calls.lock().unwrap().len(), calls_before);
 }

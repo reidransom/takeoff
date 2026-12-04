@@ -51,11 +51,26 @@ impl Drop for Fixture {
         }
     }
 }
+fn problem_response(status: StatusCode, code: &str, detail: &str) -> Response {
+    (
+        status,
+        [(axum::http::header::CONTENT_TYPE, "application/problem+json")],
+        serde_json::to_string(&json!({
+            "type": "about:blank",
+            "title": status.canonical_reason().unwrap_or("Error"),
+            "status": status.as_u16(),
+            "detail": detail,
+            "code": code,
+        }))
+        .unwrap(),
+    )
+        .into_response()
+}
 async fn me(State(policy): State<Arc<Policy>>, headers: HeaderMap) -> Response {
     assert!(!headers.keys().any(|name| name.as_str().starts_with("x-dash-service-")));
     policy.token_checks.fetch_add(1, Ordering::SeqCst);
     if policy.denied.load(Ordering::SeqCst) || headers["authorization"] == "Bearer invalid" {
-        StatusCode::UNAUTHORIZED.into_response()
+        problem_response(StatusCode::UNAUTHORIZED, "invalid_token", "Invalid or expired token")
     } else {
         Json(json!({"id":1})).into_response()
     }
@@ -166,7 +181,7 @@ async fn ready(State(policy): State<Arc<Policy>>, headers: HeaderMap, Json(body)
 }
 async fn website_metadata(Path(site): Path<String>, headers: HeaderMap) -> Response {
     if headers.get("authorization").and_then(|v| v.to_str().ok()) != Some("Bearer owner-token") {
-        return StatusCode::UNAUTHORIZED.into_response();
+        return problem_response(StatusCode::UNAUTHORIZED, "invalid_token", "Invalid or expired token");
     }
     Json(json!({
         "id": if site == "example" { 3 } else { 4 },
@@ -244,16 +259,16 @@ impl Fixture {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let dash_origin = format!("http://{}", listener.local_addr().unwrap());
         let app = Router::new()
-            .route("/api/v2/auth/me", axum::routing::get(me))
-            .route("/api/v2/websites/{site}", axum::routing::get(website_metadata))
-            .route("/api/v2/websites/{site}/authorize", post(authorize))
-            .route("/api/v2/websites/{site}/publications", post(ready))
+            .route("/api/v1/me", axum::routing::get(me))
+            .route("/api/v1/sites/{site}", axum::routing::get(website_metadata))
+            .route("/api/v1/sites/{site}/authorize", post(authorize))
+            .route("/api/v1/sites/{site}/publications", post(ready))
             .route(
-                "/api/v2/websites/{site}/publications/{operation}",
+                "/api/v1/sites/{site}/publications/{operation}",
                 axum::routing::get(publication),
             )
-            .route("/api/v2/websites/{site}/manifest", axum::routing::get(selected))
-            .route("/api/v2/websites/{site}/publications/{operation}/recover", post(recovery))
+            .route("/api/v1/sites/{site}/manifest", axum::routing::get(selected))
+            .route("/api/v1/sites/{site}/publications/{operation}/recover", post(recovery))
             .with_state(policy.clone());
         let dash = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let root = storage::directory(directory.path()).unwrap();

@@ -7,7 +7,7 @@ from matching checkouts; there is one current website protocol, v1.
 Every request declares `X-Website-Protocol-Version: 1`, including binary PUT and
 bodyless requests; JSON bodies also declare integer `version: 1`. Other revisions
 and mixed schemas fail closed without downgrade, aliases or replacement retries.
-The Dash `/api/v2` URL namespace is independent of this website protocol revision.
+The Dash `/api/v1` URL namespace is independent of this website protocol revision.
 Rebuild and restart the daemon as well as the client when changing the protocol.
 Preserve unresolved operation IDs and evidence; do not clear testing state or
 allocate replacement operations to conceal an unknown outcome.
@@ -539,7 +539,7 @@ assets, or repeated literal `--cdn-prefix` options to replace the prefix list.
 Use the same private `~/.config/dash/credentials.toml` as Dash:
 
 ```toml
-api_endpoint = "https://r2ware.dev/api/v2"
+api_endpoint = "https://r2ware.dev/api/v1"
 api_key = "your-api-key"
 ```
 
@@ -1354,7 +1354,7 @@ Existing owner/superuser deploy permissions remain; collaborators gain no new ro
 
 #### Generic Dash operations
 
-All paths are website resources under `/api/v2/websites/<slug>`:
+All paths are site resources under `/api/v1/sites/<slug>`:
 
 | Request | Contract |
 | --- | --- |

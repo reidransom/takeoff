@@ -66,13 +66,17 @@ fn load() -> Result<Credentials, &'static str> {
     }
 }
 
+fn normalize_endpoint(endpoint: &str) -> String {
+    let root = endpoint.trim_end_matches('/');
+    root.strip_suffix("/api/v1").unwrap_or(root).to_owned()
+}
+
 /// Default Dash root URL from ~/.config/dash/credentials.toml, then the built-in origin.
 /// Explicit CLI and project URLs take precedence and should bypass this lookup.
 pub fn default_url() -> Result<String, &'static str> {
     let endpoint = load()?.api_endpoint;
     let endpoint = endpoint.as_deref().unwrap_or(DEFAULT_DASH_URL);
-    let root = endpoint.trim_end_matches('/');
-    Ok(root.strip_suffix("/api/v2").unwrap_or(root).to_owned())
+    Ok(normalize_endpoint(endpoint))
 }
 
 pub(crate) fn token(api_key_env: Option<&str>) -> Result<String, String> {
@@ -112,12 +116,25 @@ mod tests {
     #[test]
     fn reads_dash_bare_values_and_toml_strings() {
         for text in [
-            "api_endpoint = https://dash.example/api/v2\napi_key = sample-key==\n",
-            "# Dash credentials\napi_endpoint = 'https://dash.example/api/v2'\napi_key = \"sample-key==\" # token\n",
+            "api_endpoint = https://dash.example/api/v1\napi_key = sample-key==\n",
+            "# Dash credentials\napi_endpoint = 'https://dash.example/api/v1'\napi_key = \"sample-key==\" # token\n",
         ] {
             let credentials = Credentials::parse(text).unwrap();
-            assert_eq!(credentials.api_endpoint.as_deref(), Some("https://dash.example/api/v2"));
+            assert_eq!(credentials.api_endpoint.as_deref(), Some("https://dash.example/api/v1"));
             assert_eq!(credentials.api_key.as_deref(), Some("sample-key=="));
+        }
+    }
+
+    #[test]
+    fn normalizes_dash_api_v1_endpoint_only() {
+        for (input, expected) in [
+            ("https://dash.example", "https://dash.example"),
+            ("https://dash.example/", "https://dash.example"),
+            ("https://dash.example/api/v1", "https://dash.example"),
+            ("https://dash.example/api/v1/", "https://dash.example"),
+            ("https://dash.example/api/v2", "https://dash.example/api/v2"),
+        ] {
+            assert_eq!(normalize_endpoint(input), expected);
         }
     }
 

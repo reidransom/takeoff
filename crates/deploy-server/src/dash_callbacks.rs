@@ -177,7 +177,7 @@ impl Dash {
         }
         self.origin
             .join(&format!(
-                "api/v2/websites/{}/{suffix}",
+                "api/v1/sites/{}/{suffix}",
                 record.binding.website
             ))
             .map_err(|_| unavailable())

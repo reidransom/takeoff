@@ -39,7 +39,7 @@ fn identifier(id: &str) -> Result<(), PushError> {
 fn selection(client: &Client, endpoint: &Endpoint<'_>, branch: &str) -> Result<Value, PushError> {
     validate_site(branch).map_err(|e| PushError::new("Dash", e))?;
     let response: crate::responses::Releases = endpoint::json(
-        endpoint.get(client, "sync/releases").query(&[("branch", branch)]),
+        endpoint.get(client, "releases").query(&[("branch", branch)]),
     )?;
     response.validate(endpoint.site, branch)?;
     Ok(crate::responses::value(response))
@@ -111,7 +111,7 @@ pub fn status(
     let endpoint = Endpoint::dash(url, site, &token)?.context(target, api_key_env);
     let client = endpoint::client()?;
     let outcome = if rollback {
-        let response: crate::responses::Rollback = endpoint::json(endpoint.get(&client, &format!("sync/rollbacks/{id}")))?;
+        let response: crate::responses::Rollback = endpoint::json(endpoint.get(&client, &format!("rollbacks/{id}")))?;
         response.validate(branch, id)?;
         crate::responses::value(response)
     } else {
@@ -216,12 +216,12 @@ pub fn rollback(
     let executable = endpoint::executable();
     let branch = endpoint::shell_quote(request.branch);
     eprintln!("operation_id: {}; inspect: {executable} status --operation {} {} --branch {branch}; retry: {executable} rollback {} --branch {branch} --release {} --expected-generation {} --operation-id {}", request.operation_id, request.operation_id, endpoint.options, endpoint.options, request.release_id, request.expected_generation, request.operation_id);
-    let reply = endpoint::json::<crate::responses::Rollback>(endpoint.post(&client, "sync/rollbacks").json(request));
+    let reply = endpoint::json::<crate::responses::Rollback>(endpoint.post(&client, "rollbacks").json(request));
     let outcome = match reply {
         Ok(value) => value,
         Err(error) if !error.uncertain_transport() => return Err(error),
         Err(_) => endpoint::json(
-            endpoint.get(&client, &format!("sync/rollbacks/{}", request.operation_id)),
+            endpoint.get(&client, &format!("rollbacks/{}", request.operation_id)),
         )
         .map_err(|_| {
             PushError::new(

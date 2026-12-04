@@ -34,7 +34,7 @@ impl<'a> Endpoint<'a> {
             || url.query().is_some()
             || url.fragment().is_some()
             || (!matches!(url.path(), "" | "/")
-                && (daemon || url.path().trim_end_matches('/') != "/api/v2"))
+                && (daemon || url.path().trim_end_matches('/') != "/api/v1"))
             || (url.scheme() != "https" && !loopback)
         {
             return Err(PushError::new("endpoint", "use an HTTPS service origin (loopback HTTP permitted), without credentials, query or fragment; /v0 is unsupported"));
@@ -44,11 +44,13 @@ impl<'a> Endpoint<'a> {
         }
         url.set_path("/");
         let origin = url.as_str().trim_end_matches('/');
+        let root = if daemon {
+            format!("{origin}/v1/websites/{site}")
+        } else {
+            format!("{origin}/api/v1/sites/{site}")
+        };
         Ok(Self {
-            root: format!(
-                "{origin}/{}/websites/{site}",
-                if daemon { "v1" } else { "api/v2" }
-            ),
+            root,
             token,
             site,
             options: format!("--url {} --site {}", shell_quote(origin), shell_quote(site)),
@@ -225,11 +227,13 @@ mod tests {
             "https://user:secret@example.test",
             "https://example.test/v0",
             "http://localhost/v0",
+            "https://example.test/api/v1",
             "https://example.test/api/v2",
             "https://example.test/?token=x",
         ] {
             assert!(Endpoint::daemon(url, "site", "token").is_err());
         }
+        assert!(Endpoint::dash("https://example.test/api/v2", "site", "token").is_err());
         assert!(Endpoint::daemon("http://localhost:1234", "site", "").is_err());
         let e = Endpoint::daemon("http://localhost:1234/", "site", "token").unwrap();
         assert_eq!(
@@ -238,10 +242,22 @@ mod tests {
         );
         assert!(!e.options.contains("token"));
         assert_eq!(
-            Endpoint::dash("https://example.test/api/v2", "site", "token")
+            Endpoint::dash("https://example.test/api/v1", "site", "token")
                 .unwrap()
                 .route("manifest"),
-            "https://example.test/api/v2/websites/site/manifest"
+            "https://example.test/api/v1/sites/site/manifest"
+        );
+        assert_eq!(
+            Endpoint::dash("https://example.test/api/v1/", "site", "token")
+                .unwrap()
+                .route("releases"),
+            "https://example.test/api/v1/sites/site/releases"
+        );
+        assert_eq!(
+            Endpoint::dash("https://example.test", "site", "token")
+                .unwrap()
+                .route("rollbacks"),
+            "https://example.test/api/v1/sites/site/rollbacks"
         );
     }
     #[test]

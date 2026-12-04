@@ -77,7 +77,7 @@ pub async fn inspect(
             state
                 .dash
                 .origin
-                .join(&format!("api/v2/websites/{website}/manifest"))
+                .join(&format!("api/v1/sites/{website}/manifest"))
                 .map_err(|_| Error::unavailable())?,
         )
         .header("authorization", credential)

@@ -109,7 +109,7 @@ impl Dash {
         let credential = Self::client_header(headers)?;
         validate_site(website).map_err(|_| Error::invalid())?;
         let mut response = self.client
-            .get(self.origin.join(&format!("api/v2/websites/{website}?include=branches"))
+            .get(self.origin.join(&format!("api/v1/sites/{website}?include=branches"))
                 .map_err(|_| Error::unavailable())?)
             .header("authorization", credential)
             .send().await.map_err(|_| Error::unavailable())?;
@@ -152,7 +152,7 @@ impl Dash {
     pub async fn authenticate(&self, headers: &HeaderMap) -> Result<()> {
         let credential = Self::client_header(headers)?;
         let response = self.client
-            .get(self.origin.join("api/v2/auth/me").map_err(|_| Error::unavailable())?)
+            .get(self.origin.join("api/v1/me").map_err(|_| Error::unavailable())?)
             .header("authorization", credential)
             .send().await.map_err(|_| Error::unavailable())?;
         match response.status() {
@@ -223,7 +223,7 @@ impl Dash {
             .client
             .post(
                 self.origin
-                    .join(&format!("api/v2/websites/{website}/authorize"))
+                    .join(&format!("api/v1/sites/{website}/authorize"))
                     .map_err(|_| Error::unavailable())?,
             )
             .header("authorization", credential)
@@ -534,6 +534,92 @@ mod tests {
             "Bearer sensitive-token",
         );
         assert!(safe_denial(StatusCode::UNPROCESSABLE_ENTITY, unsafe_body.as_bytes()).is_none());
+    }
+
+    #[tokio::test]
+    async fn management_endpoints_use_api_v1_and_handle_problem_json() {
+        use axum::{routing::get, Router};
+
+        let app = Router::new()
+            .route(
+                "/api/v1/me",
+                get(|headers: HeaderMap| async move {
+                    if headers.get("authorization").and_then(|v| v.to_str().ok())
+                        == Some("Bearer valid-token")
+                    {
+                        (StatusCode::OK, r#"{"id":1,"username":"owner"}"#).into_response()
+                    } else {
+                        (
+                            StatusCode::UNAUTHORIZED,
+                            [(axum::http::header::CONTENT_TYPE, "application/problem+json")],
+                            r#"{"type":"about:blank","title":"Unauthorized","status":401,"detail":"Invalid or expired token","code":"invalid_token"}"#,
+                        )
+                            .into_response()
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/sites/{site}",
+                get(|axum::extract::Path(site): axum::extract::Path<String>, headers: HeaderMap| async move {
+                    if headers.get("authorization").and_then(|v| v.to_str().ok())
+                        != Some("Bearer valid-token")
+                    {
+                        return (
+                            StatusCode::UNAUTHORIZED,
+                            [(axum::http::header::CONTENT_TYPE, "application/problem+json")],
+                            r#"{"type":"about:blank","title":"Unauthorized","status":401,"detail":"Invalid or expired token","code":"invalid_token"}"#,
+                        )
+                            .into_response();
+                    }
+                    if site == "missing" {
+                        return (
+                            StatusCode::NOT_FOUND,
+                            [(axum::http::header::CONTENT_TYPE, "application/problem+json")],
+                            r#"{"type":"about:blank","title":"Not Found","status":404,"detail":"Site not found","code":"site_not_found"}"#,
+                        )
+                            .into_response();
+                    }
+                    (
+                        StatusCode::OK,
+                        [(axum::http::header::CONTENT_TYPE, "application/json")],
+                        r#"{"id":7,"slug":"example","default_branch":"main","live_url":"https://example.test/","branches":[{"name":"main","url":"https://example.test/"}]}"#,
+                    )
+                        .into_response()
+                }),
+            );
+        use axum::response::IntoResponse;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let dash = Dash::new(
+            &origin,
+            "synthetic-service-secret-at-least-32-bytes",
+            None,
+        )
+        .unwrap();
+
+        let mut bad = HeaderMap::new();
+        bad.insert("authorization", "Bearer bad-token".parse().unwrap());
+        bad.insert("x-website-protocol-version", "1".parse().unwrap());
+        assert_eq!(dash.authenticate(&bad).await.unwrap_err().body.code, "invalid_token");
+        assert_eq!(
+            dash.website(&bad, "example").await.unwrap_err().body.code,
+            "invalid_token"
+        );
+
+        let mut ok = HeaderMap::new();
+        ok.insert("authorization", "Bearer valid-token".parse().unwrap());
+        ok.insert("x-website-protocol-version", "1".parse().unwrap());
+        dash.authenticate(&ok).await.unwrap();
+        assert_eq!(
+            dash.website(&ok, "missing").await.unwrap_err().body.code,
+            "upload_not_found"
+        );
+        let site = dash.website(&ok, "example").await.unwrap();
+        assert_eq!(site["id"], 7);
+        assert_eq!(site["slug"], "example");
+
+        server.abort();
     }
 }
 
