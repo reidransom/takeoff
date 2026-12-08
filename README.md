@@ -30,7 +30,7 @@ Create `~/.config/dash/credentials.toml` with an API key for the website owner
 or an authorized superuser:
 
 ```toml
-api_endpoint = "https://r2ware.dev/api/v2"
+api_endpoint = "https://r2ware.dev/api/v1"
 api_key = "your-api-key"
 ```
 
