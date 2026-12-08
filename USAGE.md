@@ -112,9 +112,9 @@ names `deploy-client` and `deploy-server` for package-specific builds and tests.
 Run `just build` to build only the optimized client at `target/release/takeoff`
 with the checked-in dependency lockfile. Requires Just and Rust/Cargo.
 
-## Independent Docker images
+## Docker server image
 
-Build the images from this checkout with Docker, BuildKit/buildx, and a working
+Build the server image from this checkout with Docker, BuildKit/buildx, and a working
 Docker daemon. You don't need a Dash checkout, host binaries, Rust on the host,
 or a prod runner. The build context contains only `Cargo.toml`, `Cargo.lock`,
 `crates/`, `Dockerfile`, and `.dockerignore`. It excludes host `target/`, Git,
@@ -122,7 +122,6 @@ scratch files, website output, and credentials.
 
 ```sh
 docker build --target test --tag takeoff-test:local .
-docker build --target takeoff --tag takeoff:local .
 docker build --target takeoffd --tag takeoffd:local .
 ```
 
@@ -140,8 +139,8 @@ docker buildx build --load --no-cache-filter test \
   --target test --tag takeoff-test:local .
 ```
 
-Both runtime targets share one locked release build of `takeoff` and
-`takeoffd`. The builder pins Rust 1.90.0 on Debian Bookworm by multi-platform
+The `takeoffd` image and standalone binary export use locked release builds.
+The builder pins Rust 1.90.0 on Debian Bookworm by multi-platform
 image digest. It derives the matching musl target from `rustc -vV` and builds
 static musl Linux executables with `--target`. Rust's self-contained linker
 inputs avoid loading host glibc NSS modules during hostname resolution.
@@ -150,51 +149,11 @@ The existing `renameat2` interface is unchanged.
 The build strips release symbols. Before packaging either binary, `readelf`
 checks that it has no ELF interpreter or dynamic-library dependency. Cargo
 registry, Git, and architecture-specific musl caches are build-only
-mounts. The `scratch` runtime images have no shell, package manager, source
+mounts. The `scratch` server image has no shell, package manager, source
 tree, or compiler.
 
 Builds default to the builder's platform. Use `--platform` to select another
 supported Linux platform, with a native builder or suitable emulation.
-
-### Client image
-
-`takeoff:local` runs `/takeoff` as UID/GID `65532:65532` in `/work`. Mount the
-project read-only. Use your host UID/GID if the default user can't read it:
-
-```sh
-export DASH_API_TOKEN='your-api-token'
-docker run --rm --user "$(id -u):$(id -g)" \
-  --mount "type=bind,src=$PWD,dst=/work,readonly" \
-  --env DASH_API_TOKEN \
-  takeoff:local --site existing-site --branch main --dry-run
-```
-
-Remove `--dry-run` to publish. The mount includes `project.toml` and `./_site`,
-but neither enters the image build. Pass `--site` unless you've set it in
-configuration. Otherwise Takeoff uses the container directory name, `work`,
-instead of your host project name. Set `--branch` or configure `branch` when
-the mounted directory has no usable Git branch.
-
-Docker resolves bind paths on the daemon host, which may differ from the CLI
-host. For a remote daemon, put the files there or use a populated Docker
-volume. Pass tokens at runtime, never as build arguments.
-
-The client uses Rustls and the image's native CA roots, including
-`/etc/ssl/certs/ca-certificates.crt`. It won't trust a development CA just
-because the host does. For private HTTPS origins, mount a readable PEM bundle
-with the required public and private roots, then select it with `SSL_CERT_FILE`:
-
-```sh
-docker run --rm --user "$(id -u):$(id -g)" \
-  --mount "type=bind,src=$PWD,dst=/work,readonly" \
-  --mount "type=bind,src=$PWD/ca-bundle.pem,dst=/certs/ca-bundle.pem,readonly" \
-  --env SSL_CERT_FILE=/certs/ca-bundle.pem --env DASH_API_TOKEN \
-  takeoff:local --url https://dash.example.test --site existing-site --branch main --dry-run
-```
-
-Keep any public roots needed for CDN or provider HTTPS requests in that bundle.
-The client has no TLS-verification bypass, and the image has no
-`update-ca-certificates` command.
 
 ### Private daemon image
 
@@ -251,38 +210,34 @@ The normal native launcher uses ordinary source-built `target/debug` executables
 the scratch container needs the explicit static Linux artifact. Do not substitute
 a host-glibc dynamic binary into a scratch image.
 
-To use the binary in another image, copy it from a runtime image of the same
-architecture, for example
-`COPY --from=takeoff:local /takeoff /usr/local/bin/takeoff`. Supply native CA
-roots in the client image too. Copying the binary does not copy its certificate
-bundle or runtime user.
+To include `/takeoff` in your own image, use the standalone client for the same
+architecture and include native CA roots in the destination image.
 
 ### Forgejo image automation
 
-`.forgejo/workflows/docker.yml` tests, builds, and smoke-tests the images on
-version-tag pushes or manual runs against an existing version tag.
+`.github/workflows/docker.yml` runs workspace checks and builds and smoke-tests the
+server image on version-tag pushes or manual runs against an existing version tag.
 
-The local image tags are `takeoff-test:sha-<full-commit>`,
-`takeoff:sha-<full-commit>`, and `takeoffd:sha-<full-commit>`. To run the same
-smoke test locally:
+The local image tags are `takeoff-test:sha-<full-commit>` and
+`takeoffd:sha-<full-commit>`. To run the same smoke test locally:
 
 ```sh
 sh tools/run_image_tool.sh takeoff-test:local docker-smoke \
   --test-image takeoff-test:local \
-  --client-image takeoff:local --daemon-image takeoffd:local
+  --daemon-image takeoffd:local
 ```
 
-The smoke test requires a ready Docker daemon and all three source-built images
+The smoke test requires a ready Docker daemon and both source-built images
 already present on that daemon. The extraction helper copies `/out/xtask` from
 a labeled, never-started container and runs it on the native Linux runner;
 no host Rust is required. It preserves `DOCKER_HOST`, contexts, and TLS settings.
 With host Rust, the equivalent command is
-`cargo run --locked -p xtask -- docker-smoke --test-image takeoff-test:local --client-image takeoff:local --daemon-image takeoffd:local`.
+`cargo run --locked -p xtask -- docker-smoke --test-image takeoff-test:local --daemon-image takeoffd:local`.
 Default workspace tests do not invoke Docker.
 
-Image smoke checks nonroot image metadata and executes the real client and daemon
-`--help` entrypoints without network access. It does not claim upload or publication
-coverage. Authenticated Unix/TCP publication is exercised by the owned local Dash
+Image smoke checks nonroot server image metadata and executes `takeoffd --help`
+without network access. It does not claim upload or publication coverage.
+Authenticated Unix/TCP publication is exercised by the owned local Dash
 boundary fixture, not an unauthenticated Docker staging protocol. Failed commands
 print owned container logs; cleanup verifies unique ownership labels.
 
@@ -368,7 +323,7 @@ checksums from the trusted repository release.
 
 ### Forgejo binary release administration
 
-`.forgejo/workflows/release.yml` runs on version-tag pushes or manual dispatch
+`.github/workflows/release.yml` runs on version-tag pushes or manual dispatch
 against an existing version tag, never PRs or `main`. It runs its own tests
 and smoke checks before packaging and publishing, without depending on the
 Docker workflow.
@@ -377,9 +332,9 @@ Both workflows accept tags starting with `v` and a digit, followed by ASCII
 letters, digits, underscores, dots, or hyphens, up to 128 characters.
 
 The release job checks out the event's exact commit with the pinned checkout
-action and does not persist credentials. It builds `test`, `takeoff`, and
-`takeoffd` with `--platform linux/amd64`, runs the image smoke test, and copies
-binaries from those runtime images into the packages. Its local tags use
+action and does not persist credentials. It builds `test` and `takeoffd`
+with `--platform linux/amd64`, smoke-tests the server, then exports both
+standalone executables and checks the client's help. Its local tags use
 `release-sha-<full-commit>-linux-amd64` to avoid collisions with container builds.
 
 Use an isolated native Linux/amd64 runner with Docker, Bash, and Node as above.
@@ -400,21 +355,21 @@ The job passes the API URL, repository, tag, and full commit as quoted
 environment values, not shell source. The tag must already exist and point
 to that commit.
 
-To package locally, build all three targets with `--platform linux/amd64` and
-run the image smoke test above. Use a fresh output directory:
+To package locally, build the test and server images with `--platform linux/amd64`
+and run the image smoke test above. Export both standalone executables into a
+fresh directory and package them:
 
 ```sh
+docker buildx build --platform linux/amd64 --target release-artifacts \
+  --output type=local,dest=binary-release-inputs .
 sh tools/run_image_tool.sh takeoff-test:local package-binaries --version v1.2.3 \
-  --client-image takeoff:local --daemon-image takeoffd:local \
+  --binaries-dir binary-release-inputs \
   --output-dir binary-release-assets
 ```
 
-The source-built native tool resolves both images to immutable Linux/amd64 IDs
-and produces two reproducible archives and `SHA256SUMS`. It validates ELF headers,
-preserves executable bytes, and normalizes archive metadata. Reproducibility is
-between equivalent inputs to this tool, not the former Python compressor.
-It removes only its owned, never-started extraction containers and needs no Dash
-access or host Rust. Docker builds exclude `tools/` and the package output directory.
+The native tool validates the exported Linux/amd64 ELF headers and produces two
+reproducible archives and `SHA256SUMS`. It preserves executable bytes and
+normalizes archive metadata. The helper needs no Dash access or host Rust.
 
 To upload as an administrator, supply the Forgejo origin and API URL,
 `owner/repo`, existing tag, full commit, and package directory. Pass an

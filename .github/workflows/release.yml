@@ -39,23 +39,25 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Build and smoke exact Linux amd64 release images
+      - name: Build and smoke Linux amd64 server image
         shell: bash
         run: |
           set -euo pipefail
           docker build --platform linux/amd64 --target test --tag "takeoff-test:$IMAGE_TAG" .
-          for image in takeoff takeoffd; do
-            ref="$image:$IMAGE_TAG"
-            docker build --platform linux/amd64 --target "$image" --tag "$ref" .
-            docker image inspect --format 'ID={{.Id}} Platform={{.Os}}/{{.Architecture}}' "$ref"
-          done
-          sh tools/run_image_tool.sh "takeoff-test:$IMAGE_TAG" docker-smoke --client-image "takeoff:$IMAGE_TAG" --daemon-image "takeoffd:$IMAGE_TAG" --test-image "takeoff-test:$IMAGE_TAG"
-      - name: Package tested runtime executables
+          ref="takeoffd:$IMAGE_TAG"
+          docker build --platform linux/amd64 --target takeoffd --tag "$ref" .
+          docker image inspect --format 'ID={{.Id}} Platform={{.Os}}/{{.Architecture}}' "$ref"
+          sh tools/run_image_tool.sh "takeoff-test:$IMAGE_TAG" docker-smoke --daemon-image "$ref" --test-image "takeoff-test:$IMAGE_TAG"
+      - name: Export and package standalone executables
         shell: bash
         run: |
           set -euo pipefail
+          binaries_dir="$(mktemp -d)"
+          trap 'rm -rf -- "$binaries_dir"' EXIT
+          docker buildx build --platform linux/amd64 --target release-artifacts --output "type=local,dest=$binaries_dir" .
+          "$binaries_dir/takeoff" --help >/dev/null
           sh tools/run_image_tool.sh "takeoff-test:$IMAGE_TAG" package-binaries --version "$RELEASE_TAG" \
-            --client-image "takeoff:$IMAGE_TAG" --daemon-image "takeoffd:$IMAGE_TAG" \
+            --binaries-dir "$binaries_dir" \
             --output-dir binary-release-assets
       - name: Upload and finalize Forgejo binary release
         shell: bash

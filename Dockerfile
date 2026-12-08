@@ -29,38 +29,44 @@ RUN --mount=type=cache,id=takeoff-registry,target=/usr/local/cargo/registry,shar
     && mkdir -p /out \
     && cp "target/$target/debug/xtask" /out/xtask
 
-# Both runtime targets copy from this one compilation, never host artifacts.
-FROM build AS release
+FROM build AS daemon-binary
 RUN --mount=type=cache,id=takeoff-registry,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=takeoff-git,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,id=takeoff-musl-target-${TARGETARCH},target=/build/target,sharing=locked \
     target="$(cat /build-target)" \
-    && cargo build --locked --release --target "$target" --bin takeoff --bin takeoffd \
+    && cargo build --locked --release --target "$target" --bin takeoffd \
     && mkdir -p /out \
-    && cp "target/$target/release/takeoff" "target/$target/release/takeoffd" /out/ \
-    && strip --strip-unneeded /out/takeoff /out/takeoffd \
-    && readelf --program-headers --dynamic /out/takeoff /out/takeoffd > /out/elf.txt \
+    && cp "target/$target/release/takeoffd" /out/takeoffd \
+    && strip --strip-unneeded /out/takeoffd \
+    && readelf --program-headers --dynamic /out/takeoffd > /out/elf.txt \
     && ! grep -E 'INTERP|NEEDED' /out/elf.txt
-RUN mkdir -p /runtime/client/work \
-        /runtime/daemon/sites /runtime/daemon/transfer /runtime/daemon/run/takeoff \
-    && chown 65532:65532 /runtime/client/work \
-    && chmod 0755 /runtime/client/work \
+
+FROM build AS client-binary
+RUN --mount=type=cache,id=takeoff-registry,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=takeoff-git,target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,id=takeoff-musl-target-${TARGETARCH},target=/build/target,sharing=locked \
+    target="$(cat /build-target)" \
+    && cargo build --locked --release --target "$target" --bin takeoff \
+    && mkdir -p /out \
+    && cp "target/$target/release/takeoff" /out/takeoff \
+    && strip --strip-unneeded /out/takeoff \
+    && readelf --program-headers --dynamic /out/takeoff > /out/elf.txt \
+    && ! grep -E 'INTERP|NEEDED' /out/elf.txt
+
+FROM scratch AS release-artifacts
+COPY --from=client-binary /out/takeoff /takeoff
+COPY --from=daemon-binary /out/takeoffd /takeoffd
+
+FROM daemon-binary AS daemon-layout
+RUN mkdir -p /runtime/daemon/sites /runtime/daemon/transfer /runtime/daemon/run/takeoff \
     && chown 1000:1000 /runtime/daemon/sites /runtime/daemon/transfer /runtime/daemon/run/takeoff \
     && chmod 0750 /runtime/daemon/sites \
     && chmod 0700 /runtime/daemon/transfer \
     && chmod 0700 /runtime/daemon/run/takeoff
 
-FROM scratch AS takeoff
-COPY --from=release /out/takeoff /takeoff
-COPY --from=release /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
-COPY --from=release /runtime/client/ /
-USER 65532:65532
-WORKDIR /work
-ENTRYPOINT ["/takeoff"]
-
 FROM scratch AS takeoffd
-COPY --from=release /out/takeoffd /takeoffd
-COPY --from=release /runtime/daemon/ /
+COPY --from=daemon-binary /out/takeoffd /takeoffd
+COPY --from=daemon-layout /runtime/daemon/ /
 USER 1000:1000
 STOPSIGNAL SIGINT
 ENTRYPOINT ["/takeoffd"]

@@ -18,7 +18,7 @@ fn require(ok: bool, message: impl Into<String>) -> Result<()> {
 }
 
 // Inherit the CLI environment, including remote daemon/context/TLS settings.
-pub(super) fn docker(args: &[&str], timeout: u64, check: bool) -> Result<Output> {
+fn docker(args: &[&str], timeout: u64, check: bool) -> Result<Output> {
     let mut child = Command::new("docker")
         .args(args)
         .stdout(Stdio::piped())
@@ -170,10 +170,10 @@ impl Resources {
     }
 }
 
-pub fn run(client: &str, daemon: &str, test: &str) -> Result<()> {
+pub fn run(daemon: &str, test: &str) -> Result<()> {
     let mut resources = Resources::new();
     println!("Smoke ownership: {LABEL}={}", resources.owner);
-    let result = smoke(client, daemon, test, &mut resources);
+    let result = smoke(daemon, test, &mut resources);
     if result.is_err() {
         resources.diagnostics();
     }
@@ -185,8 +185,8 @@ pub fn run(client: &str, daemon: &str, test: &str) -> Result<()> {
     }
 }
 
-fn smoke(client: &str, daemon_image: &str, test: &str, r: &mut Resources) -> Result<()> {
-    for (image, runtime) in [(client, true), (daemon_image, true), (test, false)] {
+fn smoke(daemon_image: &str, test: &str, r: &mut Resources) -> Result<()> {
+    for (image, runtime) in [(daemon_image, true), (test, false)] {
         let metadata = value(&["image", "inspect", image])?;
         println!(
             "Image {image}: ID={} RepoDigests={}",
@@ -200,16 +200,11 @@ fn smoke(client: &str, daemon_image: &str, test: &str, r: &mut Resources) -> Res
             )?;
         }
     }
-    for (suffix, image, command) in [
-        ("client-help", client, "takeoff"),
-        ("daemon-help", daemon_image, "takeoffd"),
-    ] {
-        let help = r.run(suffix, &["--network=none", image, "--help"])?;
-        require(
-            help.contains(command) && help.contains("Usage:"),
-            "unexpected runtime help",
-        )?;
-    }
-    println!("Image packaging smoke passed: nonroot metadata and executable help only; authenticated publication requires the local boundary fixture");
+    let help = r.run("daemon-help", &["--network=none", daemon_image, "--help"])?;
+    require(
+        help.contains("takeoffd") && help.contains("Usage:"),
+        "unexpected runtime help",
+    )?;
+    println!("Server image smoke passed: nonroot metadata and executable help only; authenticated publication requires the local boundary fixture");
     Ok(())
 }

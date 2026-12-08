@@ -15,10 +15,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Smoke actual locally built images (requires Docker).
+    /// Smoke the locally built server image (requires Docker).
     DockerSmoke {
-        #[arg(long)]
-        client_image: String,
         #[arg(long)]
         daemon_image: String,
         #[arg(long)]
@@ -29,9 +27,7 @@ enum Command {
         #[arg(long)]
         version: String,
         #[arg(long)]
-        client_image: String,
-        #[arg(long)]
-        daemon_image: String,
+        binaries_dir: std::path::PathBuf,
         #[arg(long)]
         output_dir: std::path::PathBuf,
     },
@@ -86,16 +82,14 @@ enum Command {
 fn main() {
     let result = match Cli::parse().command {
         Command::DockerSmoke {
-            client_image,
             daemon_image,
             test_image,
-        } => docker_smoke::run(&client_image, &daemon_image, &test_image),
+        } => docker_smoke::run(&daemon_image, &test_image),
         Command::PackageBinaries {
             version,
-            client_image,
-            daemon_image,
+            binaries_dir,
             output_dir,
-        } => package_binaries::run(&version, &client_image, &daemon_image, &output_dir),
+        } => package_binaries::run(&version, &binaries_dir, &output_dir),
         Command::PublishRelease {
             api_url,
             repository,

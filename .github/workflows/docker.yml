@@ -23,7 +23,7 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Build locked workspace tests and runtime images
+      - name: Build locked workspace tests and server image
         shell: bash
         env:
           SOURCE_REF: ${{ github.ref }}
@@ -38,14 +38,11 @@ jobs:
           }
           docker version
           docker build --target test --tag "takeoff-test:sha-$COMMIT_SHA" .
-          for image in takeoff takeoffd; do
-            ref="$image:sha-$COMMIT_SHA"
-            docker build --target "$image" --tag "$ref" .
-            printf 'Built %s\n' "$ref"
-            docker image inspect --format 'ID={{.Id}} RepoDigests={{json .RepoDigests}}' "$ref"
-          done
-      - name: Smoke actual client and daemon images
+          ref="takeoffd:sha-$COMMIT_SHA"
+          docker build --target takeoffd --tag "$ref" .
+          docker image inspect --format 'ID={{.Id}} RepoDigests={{json .RepoDigests}}' "$ref"
+      - name: Smoke the server image
         shell: bash
         run: |
           set -euo pipefail
-          sh tools/run_image_tool.sh "takeoff-test:sha-$COMMIT_SHA" docker-smoke --client-image "takeoff:sha-$COMMIT_SHA" --daemon-image "takeoffd:sha-$COMMIT_SHA" --test-image "takeoff-test:sha-$COMMIT_SHA"
+          sh tools/run_image_tool.sh "takeoff-test:sha-$COMMIT_SHA" docker-smoke --daemon-image "takeoffd:sha-$COMMIT_SHA" --test-image "takeoff-test:sha-$COMMIT_SHA"
