@@ -179,7 +179,13 @@ async fn ready(State(policy): State<Arc<Policy>>, headers: HeaderMap, Json(body)
         response
     }
 }
-async fn website_metadata(Path(site): Path<String>, headers: HeaderMap) -> Response {
+async fn website_metadata(
+    Path(site): Path<String>,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
+    headers: HeaderMap,
+) -> Response {
+    assert_eq!(query.as_deref(), Some("include=branches"));
+    assert!(!headers.contains_key("x-dash-service-authorization"));
     if headers.get("authorization").and_then(|v| v.to_str().ok()) != Some("Bearer owner-token") {
         return problem_response(StatusCode::UNAUTHORIZED, "invalid_token", "Invalid or expired token");
     }
@@ -344,6 +350,36 @@ async fn code(response: reqwest::Response, status: StatusCode, code: &str) {
         code
     );
 }
+#[tokio::test]
+async fn discovers_site_through_dash_v1_before_creating_upload() {
+    let f = Fixture::new(Default::default()).await;
+    let response = f
+        .client
+        .get(format!("{}/v1/websites/example", f.origin))
+        .bearer_auth("owner-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let site: Value = response.json().await.unwrap();
+    assert_eq!(
+        site,
+        json!({
+            "id": 3,
+            "slug": "example",
+            "default_branch": "main",
+            "live_url": "https://example.test/",
+            "branches": [{"name": "main", "url": "https://example.test/"}]
+        })
+    );
+
+    let created = f.create().await;
+    let upload_id = created["upload_id"].as_str().unwrap();
+    let calls = f.policy.seen.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].1["deploy_id"], upload_id);
+}
+
 #[tokio::test]
 async fn authenticated_rejections_keep_timings_but_invalid_credentials_do_not() {
     let f = Fixture::new(Default::default()).await;
