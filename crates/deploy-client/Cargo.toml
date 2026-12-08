@@ -2,6 +2,7 @@
 name = "deploy-client"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [[bin]]
 name = "takeoff"
