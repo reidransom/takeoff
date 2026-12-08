@@ -260,8 +260,7 @@ bundle or runtime user.
 ### Forgejo image automation
 
 `.forgejo/workflows/docker.yml` tests, builds, and smoke-tests the images on
-version-tag pushes or manual runs against an existing version tag. Neither
-workflow builds PRs, `main` pushes, or manual branch runs.
+version-tag pushes or manual runs against an existing version tag.
 
 The local image tags are `takeoff-test:sha-<full-commit>`,
 `takeoff:sha-<full-commit>`, and `takeoffd:sha-<full-commit>`. To run the same
@@ -290,34 +289,15 @@ print owned container logs; cleanup verifies unique ownership labels.
 Register an isolated runner with the label in repository variable
 `DOCKER_RUNNER`, which defaults to `takeoff-docker`. Its job environment needs
 Docker CLI and daemon access, Bash, and Node compatible with the
-checkout action's Node 20 runtime. Image smoke, packaging, and publication use
-the source-built native tooling; no host Python or Rust is required. A remote
+checkout action's Node 20 runtime. Image smoke and binary packaging use the
+source-built native tooling; no host Python or Rust is required. A remote
 `DOCKER_HOST` works too.
 Don't use the generic `docker` label. It can select a shared runner without
 Docker installed, or a prod runner. Docker access is privileged, so keep this
 runner separate from prod and give it no Dash or deployment access.
 
-Registry publication requires a manual dispatch with `publish=true`. The
-default is `false`. Select an existing version tag that starts with `v` and a
-digit. Tags can contain ASCII letters, digits, underscores, dots, and hyphens,
-up to 128 characters. They don't have to follow strict SemVer.
-
-The registry defaults to `CONTAINER_REGISTRY=docker.r2box.app` and
-`CONTAINER_NAMESPACE=reid`. Override them with Forgejo repository variables.
-Use a registry host with an optional port, no scheme or path, and a lowercase
-namespace.
-
-The current registry allows anonymous publication. Leave `REGISTRY_USERNAME`
-and `REGISTRY_PASSWORD` unset. If the registry requires authentication, set
-both as repository secrets with push access. Setting only one fails.
-Registry login doesn't use the automatic Forgejo token. Publication writes
-credentials to a temporary Docker config, not the runner's cached config.
-
-Publication pushes the version tag and `sha-<full-commit>` under
-`docker.r2box.app/reid/takeoff` and `docker.r2box.app/reid/takeoffd` by default.
-Only the publication step receives registry credentials. Container publication
-and standalone binary releases are separate. Neither deploys to Dash, changes
-Dash, or uses a prod runtime.
+Release image publication is handled separately by downstream automation
+triggered by version-tag pushes on Forgejo.
 
 ### Standalone Linux/amd64 downloads
 
@@ -391,8 +371,7 @@ checksums from the trusted repository release.
 `.forgejo/workflows/release.yml` runs on version-tag pushes or manual dispatch
 against an existing version tag, never PRs or `main`. It runs its own tests
 and smoke checks before packaging and publishing, without depending on the
-Docker workflow. Container-registry publication is a separate manual dispatch
-of `.forgejo/workflows/docker.yml`.
+Docker workflow.
 
 Both workflows accept tags starting with `v` and a digit, followed by ASCII
 letters, digits, underscores, dots, or hyphens, up to 128 characters.
@@ -403,8 +382,7 @@ action and does not persist credentials. It builds `test`, `takeoff`, and
 binaries from those runtime images into the packages. Its local tags use
 `release-sha-<full-commit>-linux-amd64` to avoid collisions with container builds.
 
-Binary releases need no registry credentials. Use an isolated native
-Linux/amd64 runner with Docker, Bash, and Node as above.
+Use an isolated native Linux/amd64 runner with Docker, Bash, and Node as above.
 Cross-architecture emulation is not a supported release build.
 
 Enable Forgejo Actions and the repository Releases unit and API. Register the
