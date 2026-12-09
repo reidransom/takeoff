@@ -383,14 +383,14 @@ google_fonts = true
 url = "https://production.example"
 branch = "main"
 directory = "./_site"
-cdn_base_url = "https://cdn.r2ware.dev/pfly/prod/assets-rev/"
+cdn_base_url = "https://cdn.example.com/site/prod/assets-rev/"
 api_key_env = "PRODUCTION_TOKEN"
 [takeoff.dev]
 url = "http://localhost:9876"
 branch = "main"
 directory = "./_site-dev"
-cdn_base_url = "https://cdn.r2ware.dev/pfly/dev/assets-rev/"
-bucket_key_prefix = "pfly/dev/storage/"
+cdn_base_url = "https://cdn.example.com/site/dev/assets-rev/"
+bucket_key_prefix = "site/dev/storage/"
 api_key_env = "DEVELOPMENT_TOKEN"
 "#;
         config(&cwd, text);
@@ -404,8 +404,8 @@ api_key_env = "DEVELOPMENT_TOKEN"
         assert_eq!(shared.external_hosts.as_ref().unwrap(), &["fonts.example"]);
         assert_eq!(shared.google_fonts, Some(true));
         for (target, directory, url, prefix, key_prefix, token) in [
-            ("default", "./_site", "https://production.example", "https://cdn.r2ware.dev/pfly/prod/assets-rev/", None, "PRODUCTION_TOKEN"),
-            ("dev", "./_site-dev", "http://localhost:9876", "https://cdn.r2ware.dev/pfly/dev/assets-rev/", Some("pfly/dev/storage/"), "DEVELOPMENT_TOKEN"),
+            ("default", "./_site", "https://production.example", "https://cdn.example.com/site/prod/assets-rev/", None, "PRODUCTION_TOKEN"),
+            ("dev", "./_site-dev", "http://localhost:9876", "https://cdn.example.com/site/dev/assets-rev/", Some("site/dev/storage/"), "DEVELOPMENT_TOKEN"),
         ] {
             let selected = load_project(&cwd).unwrap().select(Some(target)).unwrap();
             assert_eq!(selected.cdn_base_url.as_deref(), Some(prefix));

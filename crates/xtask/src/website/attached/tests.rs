@@ -16,7 +16,7 @@ fn expected(revision: &str) -> Inventory {
 }
 fn observation() -> (Value, Inventory, Value, Value) {
     let expected = expected("A");
-    let descriptor = json!({"site":"owned","site_id":1,"branch":"release","default_branch":"release","provider":{"prefix":"owned/dev/assets-rev/","cdn_origin":"https://cdn.r2ware.dev"}});
+    let descriptor = json!({"site":"owned","site_id":1,"branch":"release","default_branch":"release","provider":{"prefix":"owned/dev/assets-rev/","cdn_origin":"https://cdn.example.com"}});
     let assets = canonical_assets(&descriptor, &expected).unwrap();
     let public = public_inventory(&expected, "site");
     let files: Vec<_> = public
@@ -82,7 +82,7 @@ fn fixture(args: &Args) -> Value {
         "dash_origin":args.dash_origin,"daemon_origin":"http://127.0.0.1:9417","ca_file":null,
         "site_origin":"https://owned.invalid","storage_environment":"dev","branch":"release","site":"owned",
         "site_id":1,"owner_id":2,"branch_id":3,"token_file":args.dash_root.join("token"),
-        "provider":{"prefix":"owned/dev/assets-rev/","cdn_origin":"https://cdn.r2ware.dev","bucket":"r2ware-public-html"},
+        "provider":{"prefix":"owned/dev/assets-rev/","cdn_origin":"https://cdn.example.com","bucket":"example-public-html"},
         "inspector":{"argv":[args.dash_root.join(".venv/bin/python"),args.dash_root.join("scripts/setup_takeoff_e2e.py"),"inspect","--instance","owned","--database","dashdb_owned","--descriptor",args.descriptor]}});
     bind_ownership(args, &descriptor);
     descriptor
