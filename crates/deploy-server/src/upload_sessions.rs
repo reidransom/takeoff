@@ -124,20 +124,18 @@ pub(crate) fn asset_indices(inventory: &Inventory) -> HashMap<String, usize> {
         .collect()
 }
 #[cfg(test)]
-fn save_counts() -> &'static std::sync::Mutex<HashMap<(u64, u64), u64>> {
-    static COUNTS: std::sync::OnceLock<std::sync::Mutex<HashMap<(u64, u64), u64>>> =
+fn save_counts() -> &'static std::sync::Mutex<HashMap<String, u64>> {
+    static COUNTS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, u64>>> =
         std::sync::OnceLock::new();
     COUNTS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
 #[cfg(test)]
-pub(crate) fn save_count(root: &File) -> u64 {
-    use std::os::unix::fs::MetadataExt;
-    let meta = root.metadata().expect("session root metadata");
+pub(crate) fn save_count(upload_id: &str) -> u64 {
     save_counts()
         .lock()
         .unwrap()
-        .get(&(meta.dev(), meta.ino()))
+        .get(upload_id)
         .copied()
         .unwrap_or(0)
 }
@@ -149,13 +147,12 @@ pub(crate) fn save(root: &File, record: &Record) -> std::io::Result<()> {
     temporary.install(root, "record.json")?;
     #[cfg(test)]
     {
-        use std::os::unix::fs::MetadataExt;
-        if let Ok(meta) = root.metadata() {
-            *save_counts()
-                .lock()
-                .unwrap()
-                .entry((meta.dev(), meta.ino()))
-                .or_insert(0) += 1;
+        // Temporary session directories can reuse inodes across tests.
+        let mut counts = save_counts().lock().unwrap();
+        if let Some(count) = counts.get_mut(&record.upload_id) {
+            *count += 1;
+        } else {
+            counts.insert(record.upload_id.clone(), 1);
         }
     }
     Ok(())

@@ -886,13 +886,13 @@ async fn plan_batches_record_save_tracks_planned_keys_and_merges_concurrent_file
         .join(id)
         .join("record.json");
     let before_ino = std::fs::metadata(&record_path).unwrap().ino();
-    assert_eq!(upload_sessions::save_count(&session.root), 1);
+    assert_eq!(upload_sessions::save_count(id), 1);
 
     let planned: Value = mutation(&f_miss, id, "plan").await.json().await.unwrap();
     for entry in planned["provider"].as_array().unwrap() {
         assert_eq!(entry["state"], "pending");
     }
-    assert_eq!(upload_sessions::save_count(&session.root), 1);
+    assert_eq!(upload_sessions::save_count(id), 1);
     assert_eq!(std::fs::metadata(&record_path).unwrap().ino(), before_ino);
     assert_eq!(session.record.read().await.planned_provider_keys.len(), 4);
     assert_eq!(missing_probe.state.heads.load(Ordering::SeqCst), 4);
@@ -908,7 +908,7 @@ async fn plan_batches_record_save_tracks_planned_keys_and_merges_concurrent_file
     let created = create_value(&f_ok, &value).await;
     let id = created["upload_id"].as_str().unwrap().to_owned();
     let session = f_ok.boundary.sessions.get("example", &id).await.unwrap();
-    assert_eq!(upload_sessions::save_count(&session.root), 1);
+    assert_eq!(upload_sessions::save_count(&id), 1);
 
     let plan_client = f_ok.client.clone();
     let plan_url = f_ok.url(&format!("/{id}/plan"));
@@ -951,7 +951,7 @@ async fn plan_batches_record_save_tracks_planned_keys_and_merges_concurrent_file
     assert_eq!(plan_body["received"][0]["path"], "index.html");
     assert_eq!(plan_body["missing_files"].as_array().unwrap().len(), 1);
     assert_eq!(plan_body["missing_files"][0]["path"], "_emails/receipt.html");
-    assert_eq!(upload_sessions::save_count(&session.root), 2);
+    assert_eq!(upload_sessions::save_count(&id), 2);
     assert_eq!(session.record.read().await.planned_provider_keys.len(), 4);
 
     // Restart verifies the single batched record.json save persisted all 4 blobs.
