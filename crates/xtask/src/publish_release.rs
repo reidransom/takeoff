@@ -1,4 +1,4 @@
-use crate::{package_binaries::validate_version, Result};
+use crate::{package_binaries::validate_version, release_targets::PACKAGES, Result};
 use flate2::read::GzDecoder;
 use reqwest::{blocking::Client, header, redirect::Policy, Method, Url};
 use serde_json::{json, Value};
@@ -74,29 +74,53 @@ fn validate_archive(bytes: &[u8], binary: &str) -> Result<()> {
     check().map_err(|_| "invalid package archive".into())
 }
 
+fn validate_zip(bytes: &[u8], binary: &str) -> Result<()> {
+    let check = || -> Result<()> {
+        let mut archive = zip::ZipArchive::new(io::Cursor::new(bytes))?;
+        require(
+            archive.len() == 1,
+            "ZIP must contain only its root executable",
+        )?;
+        let mut entry = archive.by_index(0)?;
+        let size = entry.size();
+        require(
+            entry.name_raw() == binary.as_bytes()
+                && entry.is_file()
+                && !entry.is_symlink()
+                && size > 0,
+            "ZIP must contain only its root executable",
+        )?;
+        require(
+            io::copy(&mut entry, &mut io::sink())? == size,
+            "truncated package executable",
+        )
+    };
+    check().map_err(|_| "invalid package archive".into())
+}
+
 fn load_assets(directory: &Path, tag: &str) -> Result<Assets> {
     let snapshot = || -> Result<Assets> {
         require(
             fs::symlink_metadata(directory)?.is_dir(),
             "assets directory must be a real directory",
         )?;
-        let names = [
-            format!("takeoff-{tag}-linux-amd64.tar.gz"),
-            format!("takeoffd-{tag}-linux-amd64.tar.gz"),
-            "SHA256SUMS".into(),
-        ];
+        let mut names: Vec<_> = PACKAGES
+            .iter()
+            .map(|package| package.filename(tag))
+            .collect();
+        names.push("SHA256SUMS".into());
         let actual = fs::read_dir(directory)?
             .map(|entry| Ok(entry?.file_name()))
             .collect::<io::Result<BTreeSet<_>>>()?;
         require(
             actual == names.iter().map(std::ffi::OsString::from).collect(),
-            "assets directory must contain exactly the two versioned archives and SHA256SUMS",
+            "assets directory must contain exactly the versioned release archives and SHA256SUMS",
         )?;
         let assets = names
             .iter()
             .map(|name| Ok((name.clone(), regular_bytes(&directory.join(name))?)))
             .collect::<Result<Assets>>()?;
-        let sums = &assets[2].1;
+        let sums = &assets.last().unwrap().1;
         require(sums.is_ascii(), "SHA256SUMS must be ASCII")?;
         let mut checksums = BTreeMap::new();
         for line in std::str::from_utf8(sums)
@@ -112,22 +136,29 @@ fn load_assets(directory: &Path, tag: &str) -> Result<Assets> {
                 "invalid SHA256SUMS entry",
             )?;
             require(
-                names[..2].iter().any(|expected| expected == name) && !checksums.contains_key(name),
+                names[..PACKAGES.len()]
+                    .iter()
+                    .any(|expected| expected == name)
+                    && !checksums.contains_key(name),
                 "unexpected or duplicate checksum filename",
             )?;
             checksums.insert(name, digest);
         }
         require(
-            checksums.len() == 2,
-            "SHA256SUMS must cover both archives exactly",
+            checksums.len() == PACKAGES.len(),
+            "SHA256SUMS must cover every release archive exactly",
         )?;
-        for ((name, bytes), binary) in assets[..2].iter().zip(["takeoff", "takeoffd"]) {
+        for ((name, bytes), package) in assets.iter().zip(PACKAGES) {
             require(
                 format!("{:x}", Sha256::digest(bytes)) == checksums[name.as_str()],
                 "package SHA256 does not match SHA256SUMS",
             )?;
-            // Publication validates layout and bytes, not ELF or reproducible headers.
-            validate_archive(bytes, binary)?;
+            // Publication validates layout and bytes, not executable headers.
+            if package.is_windows() {
+                validate_zip(bytes, package.entry())?;
+            } else {
+                validate_archive(bytes, package.entry())?;
+            }
         }
         Ok(assets)
     };
@@ -518,7 +549,10 @@ pub(super) fn run(
     let token = std::env::var("FORGEJO_TOKEN").unwrap_or_default();
     run_with_token(api_url, repository, tag, commit, directory, &token)
         .map_err(|error| format!("Release publication refused: {error}"))?;
-    println!("Verified release {tag}: two Linux/amd64 archives and SHA256SUMS");
+    println!(
+        "Verified release {tag}: {} archives and SHA256SUMS",
+        PACKAGES.len()
+    );
     Ok(())
 }
 

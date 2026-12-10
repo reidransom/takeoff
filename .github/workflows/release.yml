@@ -82,7 +82,4 @@ jobs:
           assets=binary-release-assets
           (cd "$assets" && sha256sum --check --strict SHA256SUMS)
           gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "Takeoff $RELEASE_TAG" --generate-notes \
-            "$assets/takeoff-$RELEASE_TAG-linux-amd64.tar.gz" \
-            "$assets/takeoffd-$RELEASE_TAG-linux-amd64.tar.gz" \
-            "$assets/SHA256SUMS"
+            --title "Takeoff $RELEASE_TAG" --generate-notes "$assets"/*

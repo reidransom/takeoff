@@ -12,7 +12,7 @@ use std::{
     io::{self, Read, Seek, SeekFrom, Take},
     path::Path,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
         Arc, Mutex,
     },
 };
@@ -28,7 +28,7 @@ pub(crate) struct Slice<'a> {
 }
 struct Reader {
     file: Take<File>,
-    count: Arc<AtomicU64>,
+    complete: Arc<AtomicBool>,
 }
 impl Read for Reader {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
@@ -39,7 +39,9 @@ impl Read for Reader {
                 "source slice shortened",
             ));
         }
-        self.count.fetch_add(n as u64, Ordering::Relaxed);
+        if self.file.limit() == 0 {
+            self.complete.store(true, Ordering::Relaxed);
+        }
         Ok(n)
     }
 }
@@ -85,7 +87,7 @@ fn once(
             .map_err(|e| PushError::new(slice.path, e))?;
         reader.set_limit(slice.length);
     }
-    let count = Arc::new(AtomicU64::new(0));
+    let complete = Arc::new(AtomicBool::new(slice.length == 0));
     let response = client
         .put(endpoint.route(&slice.route))
         .bearer_auth(endpoint.token)
@@ -94,7 +96,7 @@ fn once(
         .body(Body::sized(
             Reader {
                 file: reader,
-                count: count.clone(),
+                complete: Arc::clone(&complete),
             },
             slice.length,
         ))
@@ -105,7 +107,7 @@ fn once(
         let status = response.status();
         return Err(PushError::new(slice.path, HttpFailure(status, crate::endpoint::response_error(response))));
     }
-    if count.load(Ordering::Relaxed) != slice.length {
+    if !complete.load(Ordering::Relaxed) {
         return Err(PushError::new(slice.path, "short source slice"));
     }
     Ok(())

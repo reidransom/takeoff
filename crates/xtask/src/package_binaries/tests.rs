@@ -1,7 +1,24 @@
 use super::*;
 use flate2::read::GzDecoder;
-use std::{collections::BTreeSet, io::Read, os::unix::fs::symlink};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::Read,
+    os::unix::fs::symlink,
+};
 use tempfile::TempDir;
+
+const BINARIES: [&str; 2] = ["takeoff", "takeoffd"];
+type Binaries = BTreeMap<String, Binary>;
+
+fn package_binaries(version: &str, binaries: &Binaries, output: &Path) -> Result<()> {
+    package_with_writer(
+        version,
+        &PACKAGES[..2],
+        output,
+        |package| Ok(&binaries[package.binary]),
+        write_package,
+    )
+}
 
 fn elf(payload: &[u8]) -> Vec<u8> {
     // Synthetic headers, not runnable stand-ins for either application.
@@ -195,22 +212,35 @@ fn version_grammar_is_ascii_and_bounded() {
     }
 }
 
-#[test]
-fn exact_binary_set_is_required() {
-    let root = TempDir::new().unwrap();
-    let output = root.path().join("output");
-    let mut missing = binaries();
-    missing.remove("takeoffd");
-    let mut extra = binaries();
-    extra.insert(
-        "other".into(),
-        Binary {
-            data: elf(b""),
-            mode: 0o755,
-        },
-    );
-    for binaries in [BTreeMap::new(), missing, extra] {
-        assert_rejected_before_output("v1", &binaries, &output);
+fn executable_header(kind: Executable) -> Vec<u8> {
+    match kind {
+        Executable::Elf { machine, class } => {
+            let mut data = elf(b"");
+            data[4] = class;
+            data[18..20].copy_from_slice(&machine.to_le_bytes());
+            if class == 1 {
+                data.truncate(52);
+                data[40] = 52;
+            }
+            data
+        }
+        Executable::MachO(cpu) => {
+            let mut data = vec![0; 32];
+            data[..4].copy_from_slice(b"\xcf\xfa\xed\xfe");
+            data[4..8].copy_from_slice(&cpu.to_le_bytes());
+            data[12] = 2;
+            data
+        }
+        Executable::Pe(cpu) => {
+            let mut data = vec![0; 90];
+            data[..2].copy_from_slice(b"MZ");
+            data[60] = 64;
+            data[64..68].copy_from_slice(b"PE\0\0");
+            data[68..70].copy_from_slice(&cpu.to_le_bytes());
+            data[86] = 2;
+            data[88..90].copy_from_slice(&[0x0b, 0x02]);
+            data
+        }
     }
 }
 
@@ -287,6 +317,13 @@ fn exported_files_must_include_both_regular_executables() {
     let daemon = directory.join("takeoffd");
     fs::write(&client, &files["takeoff"].data).unwrap();
     fs::set_permissions(&client, fs::Permissions::from_mode(0o755)).unwrap();
+    for package in &PACKAGES[2..] {
+        let path = directory.join(package.platform);
+        fs::create_dir(&path).unwrap();
+        let path = path.join(package.entry());
+        fs::write(&path, executable_header(package.executable)).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
     assert!(run("v1", &directory, &output).is_err());
     symlink(&client, &daemon).unwrap();
     assert!(run("v1", &directory, &output).is_err());
@@ -296,6 +333,12 @@ fn exported_files_must_include_both_regular_executables() {
     assert!(run("v1", &directory, &output).is_err());
     assert!(!output.exists());
     fs::set_permissions(&daemon, fs::Permissions::from_mode(0o755)).unwrap();
+    let arm64 = directory.join("darwin-arm64/takeoff");
+    let original = fs::read(&arm64).unwrap();
+    fs::copy(directory.join("darwin-amd64/takeoff"), &arm64).unwrap();
+    assert!(run("v1", &directory, &output).is_err());
+    assert!(!output.exists());
+    fs::write(arm64, original).unwrap();
     run("v1", &directory, &output).unwrap();
     for name in BINARIES {
         let file = File::open(output.join(format!("{name}-v1-linux-amd64.tar.gz"))).unwrap();
@@ -305,6 +348,21 @@ fn exported_files_must_include_both_regular_executables() {
         entry.read_to_end(&mut data).unwrap();
         assert_eq!(data, files[name].data);
     }
+    let path = "takeoff-v1-windows-arm64.zip";
+    let bytes = fs::read(output.join(path)).unwrap();
+    let sums = fs::read_to_string(output.join("SHA256SUMS")).unwrap();
+    assert!(sums
+        .lines()
+        .any(|line| line == format!("{:x}  {path}", Sha256::digest(&bytes))));
+    let mut archive = zip::ZipArchive::new(io::Cursor::new(bytes)).unwrap();
+    assert_eq!(archive.len(), 1);
+    let mut entry = archive.by_name("takeoff.exe").unwrap();
+    let mut data = Vec::new();
+    entry.read_to_end(&mut data).unwrap();
+    assert_eq!(
+        data,
+        fs::read(directory.join("windows-arm64/takeoff.exe")).unwrap()
+    );
 }
 
 #[test]
@@ -312,14 +370,21 @@ fn output_failure_removes_only_created_files_and_owned_empty_directory() {
     let root = TempDir::new().unwrap();
     let output = root.path().join("output");
     let mut count = 0;
-    let result = package_with_writer("v1", &binaries(), &output, |file, name, binary| {
-        count += 1;
-        if count == 2 {
-            file.write_all(b"partial archive")?;
-            return Err("injected write failure".into());
-        }
-        write_archive(file, name, binary)
-    });
+    let binaries = binaries();
+    let result = package_with_writer(
+        "v1",
+        &PACKAGES[..2],
+        &output,
+        |p| Ok(&binaries[p.binary]),
+        |file, package, binary| {
+            count += 1;
+            if count == 2 {
+                file.write_all(b"partial archive")?;
+                return Err("injected write failure".into());
+            }
+            write_package(file, package, binary)
+        },
+    );
     assert!(result
         .unwrap_err()
         .to_string()
@@ -332,15 +397,22 @@ fn output_failure_preserves_unrelated_files_and_colliding_assets() {
     let root = TempDir::new().unwrap();
     for collision in ["unrelated", "takeoffd-v1-linux-amd64.tar.gz", "SHA256SUMS"] {
         let output = root.path().join(collision);
-        let result = package_with_writer("v1", &binaries(), &output, |file, name, binary| {
-            if name == "takeoff" {
-                fs::write(output.join(collision), b"unrelated bytes")?;
-            }
-            if collision == "unrelated" {
-                return Err("injected failure".into());
-            }
-            write_archive(file, name, binary)
-        });
+        let binaries = binaries();
+        let result = package_with_writer(
+            "v1",
+            &PACKAGES[..2],
+            &output,
+            |p| Ok(&binaries[p.binary]),
+            |file, package, binary| {
+                if package.binary == "takeoff" {
+                    fs::write(output.join(collision), b"unrelated bytes")?;
+                }
+                if collision == "unrelated" {
+                    return Err("injected failure".into());
+                }
+                write_package(file, package, binary)
+            },
+        );
         assert!(result.is_err());
         assert_eq!(
             fs::read(output.join(collision)).unwrap(),

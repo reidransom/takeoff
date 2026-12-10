@@ -1,4 +1,4 @@
-# Only Cargo inputs, the installer test input, and Docker definitions enter the context.
+# Only Cargo inputs, release scripts, and Docker definitions enter the context.
 **
 !Dockerfile
 !.dockerignore
@@ -7,6 +7,8 @@
 !install.sh
 !crates/
 !crates/**
+!tools/
+!tools/build_release_clients.sh
 
 # Never admit generated files or credentials nested in an allowed source tree.
 **/target

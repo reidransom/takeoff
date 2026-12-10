@@ -37,15 +37,30 @@ fn archive(entries: &[(&str, u8, u32, &[u8])]) -> Vec<u8> {
     tar.into_inner().unwrap().finish().unwrap()
 }
 
+fn zip_archive(name: &str, bytes: &[u8], symlink: bool) -> Vec<u8> {
+    let mut writer = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default();
+    if symlink {
+        writer.add_symlink(name, "outside", options).unwrap();
+    } else {
+        writer.start_file(name, options).unwrap();
+        writer.write_all(bytes).unwrap();
+    }
+    writer.finish().unwrap().into_inner()
+}
+
 fn write_packages(root: &Path) -> BTreeMap<String, Vec<u8>> {
     let mut expected = BTreeMap::new();
-    for binary in ["takeoff", "takeoffd"] {
-        // Binary MIME round-tripping, deliberately not ELF.
+    for package in PACKAGES {
+        let binary = package.entry();
+        // Binary MIME round-tripping, deliberately not a native executable.
         let payload: Vec<_> = binary.bytes().chain(0..=255).collect();
-        expected.insert(
-            format!("{binary}-{TAG}-linux-amd64.tar.gz"),
-            archive(&[(binary, b'0', 0o755, &payload)]),
-        );
+        let bytes = if package.is_windows() {
+            zip_archive(binary, &payload, false)
+        } else {
+            archive(&[(binary, b'0', 0o755, &payload)])
+        };
+        expected.insert(package.filename(TAG), bytes);
     }
     write_checksums(root, &mut expected);
     expected
@@ -553,9 +568,9 @@ fn first_publication_checks_binary_multipart_downloads_and_finalization() {
     assert_eq!(state.release.as_ref().unwrap()["draft"], false);
     assert_eq!(state.payloads, state.expected);
     let mutations = state.mutations();
-    assert_eq!(mutations.len(), 5);
+    assert_eq!(mutations.len(), state.expected.len() + 2);
     assert!(mutations[0].ends_with("/releases"));
-    assert!(mutations[4].starts_with("PATCH "));
+    assert!(mutations.last().unwrap().starts_with("PATCH "));
 }
 
 #[test]
@@ -576,7 +591,7 @@ fn partial_failure_leaves_draft_and_identical_rerun_resumes_without_retry() {
     let state = fixture.state.lock().unwrap();
     assert_eq!(state.release.as_ref().unwrap()["draft"], false);
     assert_eq!(state.payloads, state.expected);
-    assert_eq!(state.mutations().len(), 3); // two missing uploads and finalization
+    assert_eq!(state.mutations().len(), state.expected.len()); // one upload already done, then finalize
 }
 
 #[test]
@@ -852,6 +867,22 @@ fn archive_layout_mode_type_payload_and_checksums_fail_before_network() {
                 .is_err(),
             "{fault}"
         );
+        fixture.no_network();
+    }
+}
+
+#[test]
+fn windows_zip_rejects_wrong_entry_symlink_and_empty_payload() {
+    for bytes in [
+        zip_archive("../takeoff.exe", b"x", false),
+        zip_archive("takeoff.exe", b"x", true),
+        zip_archive("takeoff.exe", b"", false),
+    ] {
+        let fixture = Fixture::new();
+        let mut expected = fixture.state.lock().unwrap().expected.clone();
+        expected.insert("takeoff-v1.2.3-windows-arm64.zip".into(), bytes);
+        write_checksums(fixture.directory.path(), &mut expected);
+        assert!(fixture.invoke().is_err());
         fixture.no_network();
     }
 }

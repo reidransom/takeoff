@@ -142,6 +142,56 @@ impl Fixture {
         .unwrap();
     }
 
+    fn select_platform(&self, os: &str, machine: &str, platform: &str) {
+        let uname = self.bin.join("uname");
+        fs::remove_file(&uname).unwrap();
+        fs::write(
+            &uname,
+            format!(
+                "#!/bin/sh\ncase \"$1\" in -s) echo {os};; -m) echo {machine};; *) exit 1;; esac\n"
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(uname, fs::Permissions::from_mode(0o755)).unwrap();
+        let filename = format!("takeoff-{TAG}-{platform}.tar.gz");
+        let bytes = fs::read(self.assets.join(FILENAME)).unwrap();
+        fs::rename(self.assets.join(FILENAME), self.assets.join(&filename)).unwrap();
+        fs::write(
+            self.assets.join("SHA256SUMS"),
+            format!("{:x}  {filename}\n", Sha256::digest(bytes)),
+        )
+        .unwrap();
+
+        if os == "Darwin" {
+            let sha256sum = self.bin.join("sha256sum");
+            let gnu_sha256sum = fs::read_link(&sha256sum).unwrap();
+            fs::remove_file(sha256sum).unwrap();
+            let shasum = self.bin.join("shasum");
+            fs::write(
+                &shasum,
+                format!(
+                    "#!/bin/sh\n[ \"$*\" = '-a 256 -c -' ] || exit 1\nexec '{}' -c -\n",
+                    gnu_sha256sum.display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(shasum, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let mv = self.bin.join("mv");
+            let gnu_mv = fs::read_link(&mv).unwrap();
+            fs::remove_file(&mv).unwrap();
+            fs::write(
+                &mv,
+                format!(
+                    "#!/bin/sh\n[ \"$1\" = -fh ] || exit 1\nshift\nexec '{}' -fT \"$@\"\n",
+                    gnu_mv.display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(mv, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
     fn run(&self, args: &[&OsStr]) -> Output {
         let mut child = Command::new(self.bin.join("sh"))
             .args(["-s", "--"])
@@ -225,6 +275,40 @@ fn latest_atomically_replaces_client_and_sets_executable_permissions() {
     let mut bytes = Vec::new();
     previous.read_to_end(&mut bytes).unwrap();
     assert_eq!(bytes, OLD, "replacement must not overwrite the old inode");
+}
+
+#[test]
+fn selects_baseline_archive_for_each_supported_unix_platform() {
+    for (os, machine, platform) in [
+        ("Linux", "aarch64", "linux-arm64"),
+        ("Linux", "armv5tel", "linux-armv5"),
+        ("Linux", "armv6l", "linux-armv6"),
+        ("Linux", "armv7l", "linux-armv7"),
+        ("Linux", "riscv64", "linux-riscv64"),
+        ("Darwin", "x86_64", "darwin-amd64"),
+        ("Darwin", "arm64", "darwin-arm64"),
+    ] {
+        let fixture = Fixture::new();
+        fixture.select_platform(os, machine, platform);
+        let output = fixture.run(&[]);
+        assert!(output.status.success(), "{os}/{machine}: {output:?}");
+        fixture.installed(&fixture.destination);
+    }
+}
+
+#[test]
+fn unsupported_platforms_do_not_replace_the_client() {
+    for (os, machine) in [
+        ("Darwin", "riscv64"),
+        ("Windows", "x86_64"),
+        ("Linux", "i686"),
+    ] {
+        let fixture = Fixture::new();
+        fixture.select_platform(os, machine, "unused");
+        let output = fixture.run(&[]);
+        assert!(String::from_utf8_lossy(&output.stderr).contains("support"));
+        fixture.preserved(output);
+    }
 }
 
 #[test]

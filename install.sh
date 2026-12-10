@@ -22,11 +22,30 @@ takeoff_install() (
         esac
     done
     [ -n "$destination" ] || fail 'empty install directory'
-    for tool in curl uname mktemp tar sha256sum mkdir chmod mv rm; do
+    for tool in curl uname mktemp tar mkdir chmod mv rm; do
         command -v "$tool" >/dev/null 2>&1 || fail "$tool is required"
     done
-    [ "$(uname -s)" = Linux ] || fail 'only Linux/amd64 packages are available'
-    case "$(uname -m)" in x86_64|amd64) ;; *) fail 'only Linux/amd64 packages are available' ;; esac
+    case "$(uname -s)" in
+        Linux) os=linux ;;
+        Darwin) os=darwin ;;
+        *) fail 'installer supports Linux and macOS; see GitHub Releases for Windows ZIPs' ;;
+    esac
+    case "$os:$(uname -m)" in
+        *:x86_64|*:amd64) arch=amd64 ;;
+        *:aarch64|*:arm64) arch=arm64 ;;
+        linux:armv5*) arch=armv5 ;;
+        linux:armv6*) arch=armv6 ;;
+        linux:armv7*|linux:armv8l) arch=armv7 ;;
+        linux:riscv64) arch=riscv64 ;;
+        *) fail "unsupported architecture on $os" ;;
+    esac
+    if command -v sha256sum >/dev/null 2>&1; then
+        verify_sha256() { sha256sum -c -; }
+    elif command -v shasum >/dev/null 2>&1; then
+        verify_sha256() { shasum -a 256 -c -; }
+    else
+        fail 'sha256sum or shasum is required'
+    fi
     # Prevent relative paths starting with a dash from becoming utility options.
     case "$destination" in /*) ;; *) destination=$PWD/$destination ;; esac
     work=$(mktemp -d)
@@ -48,7 +67,7 @@ takeoff_install() (
     case "$version" in v[0-9]*) ;; *) fail 'expected a version tag starting with v and a digit' ;; esac
     case "$version" in *[!A-Za-z0-9_.-]*) fail 'invalid version tag' ;; esac
     [ "${#version}" -le 128 ] || fail 'version tag exceeds 128 characters'
-    filename=takeoff-$version-linux-amd64.tar.gz
+    filename=takeoff-$version-$os-$arch.tar.gz
     base=$repository/releases/download/$version
     download --output "$work/archive.tar.gz" "$base/$filename"
     download --output "$work/SHA256SUMS" "$base/SHA256SUMS"
@@ -65,7 +84,7 @@ takeoff_install() (
         esac
     done < "$work/SHA256SUMS"
     [ "$count" -eq 1 ] || fail 'expected exactly one checksum for the client archive'
-    (cd "$work" && printf '%s  archive.tar.gz\n' "$expected" | sha256sum -c -) || fail 'SHA-256 verification failed'
+    (cd "$work" && printf '%s  archive.tar.gz\n' "$expected" | verify_sha256) || fail 'SHA-256 verification failed'
     names=$(tar -tzf "$work/archive.tar.gz")
     [ "$names" = takeoff ] || fail 'archive must contain only takeoff'
     details=$(LC_ALL=C tar -tvzf "$work/archive.tar.gz")
@@ -76,7 +95,14 @@ takeoff_install() (
     tar -xOzf "$work/archive.tar.gz" takeoff > "$staging"
     [ -s "$staging" ] || fail 'takeoff executable is empty'
     chmod 0755 "$staging"
-    mv -fT "$staging" "$destination/takeoff"
+    if [ "$os" = darwin ]; then
+        # BSD mv -h replaces symlinks instead of moving into their targets.
+        [ ! -d "$destination/takeoff" ] || [ -L "$destination/takeoff" ] ||
+            fail 'takeoff destination is a directory'
+        mv -fh "$staging" "$destination/takeoff"
+    else
+        mv -fT "$staging" "$destination/takeoff"
+    fi
     staging=
     printf 'Installed takeoff %s to %s/takeoff\n' "$version" "$destination"
     case ":${PATH-}:" in

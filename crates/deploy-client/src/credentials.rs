@@ -60,7 +60,10 @@ impl Credentials {
 }
 
 fn load() -> Result<Credentials, &'static str> {
-    match std::env::var_os("HOME").filter(|home| !home.is_empty()) {
+    let home = std::env::var_os("HOME").filter(|home| !home.is_empty());
+    #[cfg(windows)]
+    let home = home.or_else(|| std::env::home_dir().map(std::path::PathBuf::into_os_string));
+    match home {
         Some(home) => Credentials::load(&Path::new(&home).join(".config/dash/credentials.toml")),
         None => Ok(Credentials::default()),
     }

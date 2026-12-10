@@ -1,6 +1,7 @@
 mod docker_smoke;
 mod package_binaries;
 mod publish_release;
+mod release_targets;
 use xtask::website;
 
 use clap::{Parser, Subcommand};
@@ -22,7 +23,9 @@ enum Command {
         #[arg(long)]
         test_image: String,
     },
-    /// Package tested Linux/amd64 runtime executables into reproducible assets.
+    /// Print the client cross-build matrix for the release builder.
+    ReleaseTargets,
+    /// Package the complete standalone release into reproducible assets.
     PackageBinaries {
         #[arg(long)]
         version: String,
@@ -85,6 +88,21 @@ fn main() {
             daemon_image,
             test_image,
         } => docker_smoke::run(&daemon_image, &test_image),
+        Command::ReleaseTargets => {
+            for package in release_targets::PACKAGES
+                .iter()
+                .filter(|p| p.target.is_some())
+            {
+                println!(
+                    "{} {} {} {}",
+                    package.platform,
+                    package.target.unwrap(),
+                    package.cpu.unwrap_or("-"),
+                    package.binary
+                );
+            }
+            Ok(())
+        }
         Command::PackageBinaries {
             version,
             binaries_dir,

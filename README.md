@@ -12,7 +12,7 @@ With [mise](https://mise.jdx.dev/):
 mise use -g github:reidransom/takeoff
 ```
 
-On Linux/amd64 with curl and standard Linux utilities:
+On macOS (Intel or Apple Silicon) or Linux (x86-64, ARM64, ARMv5–v7, RISC-V 64):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/reidransom/takeoff/main/install.sh | sh
@@ -21,8 +21,9 @@ curl -fsSL https://raw.githubusercontent.com/reidransom/takeoff/main/install.sh 
 Installs the latest client to `~/.local/bin` after SHA-256 verification.
 Add that directory to `PATH`, then run `takeoff --help`.
 The script and release assets must be publicly accessible.
-See [installation options](USAGE.md#standalone-linuxamd64-downloads) for
-version pinning, signed-in manual downloads, or the private transfer service.
+
+On Windows (x86-64 or ARM64), extract `takeoff.exe` from the matching
+[release ZIP](https://github.com/reidransom/takeoff/releases) and put it on `PATH`.
 
 ## Deploy
 

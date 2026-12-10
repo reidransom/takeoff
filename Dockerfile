@@ -53,9 +53,23 @@ RUN --mount=type=cache,id=takeoff-registry,target=/usr/local/cargo/registry,shar
     && readelf --program-headers --dynamic /out/takeoff > /out/elf.txt \
     && ! grep -E 'INTERP|NEEDED' /out/elf.txt
 
+FROM ghcr.io/rust-cross/cargo-zigbuild:0.23.0@sha256:b8364c2c60cdcc9b95c402d17654bff517410926a35678bd89dd924b8158d6ae AS cross-client
+WORKDIR /build
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends gcc-arm-linux-gnueabi libc6-dev-armel-cross \
+    && rm -rf /var/lib/apt/lists/*
+COPY Cargo.toml Cargo.lock ./
+COPY crates/ ./crates/
+COPY tools/build_release_clients.sh ./tools/
+COPY --from=test /out/xtask /usr/local/bin/takeoff-xtask
+RUN --mount=type=cache,id=takeoff-cross-registry,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=takeoff-cross-target,target=/build/target,sharing=locked \
+    sh tools/build_release_clients.sh /out
+
 FROM scratch AS release-artifacts
 COPY --from=client-binary /out/takeoff /takeoff
 COPY --from=daemon-binary /out/takeoffd /takeoffd
+COPY --from=cross-client /out/ /
 
 FROM daemon-binary AS daemon-layout
 RUN mkdir -p /runtime/daemon/sites /runtime/daemon/transfer /runtime/daemon/run/takeoff \

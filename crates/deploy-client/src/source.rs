@@ -8,16 +8,33 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::File,
     io::{self, Read},
-    os::unix::fs::OpenOptionsExt,
     path::{Component, Path},
 };
 
 pub(crate) fn open(path: &Path) -> io::Result<(File, u64)> {
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT: open the link itself, not its target.
+        options.custom_flags(0x0020_0000);
+    }
+    let file = options.open(path)?;
     let metadata = file.metadata()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // FILE_ATTRIBUTE_REPARSE_POINT also covers non-symlink reparse points.
+        if metadata.file_attributes() & 0x400 != 0 {
+            return Err(io::Error::other("source is a reparse point"));
+        }
+    }
     if !metadata.is_file() {
         return Err(io::Error::other("source is not regular"));
     }
@@ -183,8 +200,13 @@ mod tests {
         let request = scan(root.path(), &options).unwrap();
         assert_eq!(request.files[0].role, FileRole::Private);
         assert!(request.cdn_blobs.is_empty());
-        std::os::unix::fs::symlink("index.html", root.path().join("link")).unwrap();
-        assert!(scan(root.path(), &options).is_err());
+        #[cfg(unix)]
+        {
+            let link = root.path().join("link");
+            std::os::unix::fs::symlink("index.html", &link).unwrap();
+            assert!(open(&link).is_err());
+            assert!(scan(root.path(), &options).is_err());
+        }
     }
     #[test]
     fn oversized_files_require_explicit_asset_scope() {
