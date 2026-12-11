@@ -6,7 +6,7 @@ use deploy_client::{dry_run_directory, operations, push_directory};
 #[command(
     name = "takeoff",
     about = "Deploy a site using a named environment and the current Git branch",
-    after_help = "Settings: CLI flags override [takeoff.<target>] in ./project.toml; --target defaults to default. --branch defaults to the configured branch, then the current Git branch. Authentication: configured api_key_env selects a required token variable; otherwise DASH_API_TOKEN overrides api_key in ~/.config/dash/credentials.toml. With no subcommand, deploy using push."
+    after_help = "Settings: CLI flags override [takeoff.<target>] in ./project.toml; --target defaults to default. --branch defaults to the configured branch, then the current Git branch. Authentication: configured api_key_env selects a required token variable; otherwise DASH_API_TOKEN overrides api_key in ~/.config/dash/credentials.toml, falling back to git-credential-r2ware. With no subcommand, deploy using push."
 )]
 struct Cli {
     #[command(flatten)]
@@ -49,6 +49,10 @@ impl Cli {
 enum Command {
     /// Deploy using flags, project.toml [takeoff.<target>] settings, or built-in defaults
     Push(config::PushArgs),
+    /// Print the current branch's authorized CDN base URL
+    CdnUrl(CdnUrlArgs),
+    /// Report local preview, shared preview, and live website status
+    SiteStatus(SiteStatusArgs),
     /// Inspect retained releases and the current selection/generation snapshot
     Releases(config::ConnectionArgs),
     /// Observe a historical Dash publication or rollback; never performs recovery
@@ -57,6 +61,25 @@ enum Command {
     Recover(RecoverArgs),
     /// Select an explicit retained release using a generation-bound operation UUID
     Rollback(RollbackArgs),
+}
+#[derive(Args)]
+struct CdnUrlArgs {
+    #[command(flatten)]
+    connection: config::ConnectionArgs,
+    /// Emit a single JSON object instead of a bare URL
+    #[arg(long)]
+    json: bool,
+}
+#[derive(Args)]
+struct SiteStatusArgs {
+    #[command(flatten)]
+    connection: config::ConnectionArgs,
+    /// Emit a single compact JSON object matching pfly's status contract
+    #[arg(long)]
+    json: bool,
+    /// Path to local preview status JSON (use '-' to read from stdin)
+    #[arg(long, value_name = "PATH")]
+    local_preview: Option<std::path::PathBuf>,
 }
 #[derive(Args)]
 #[group(required = true, multiple = false)]
@@ -106,6 +129,53 @@ struct RollbackArgs {
     #[arg(long)]
     operation_id: Option<uuid::Uuid>,
 }
+const MAX_LOCAL_PREVIEW_BYTES: u64 = 1024 * 1024;
+
+fn read_local_preview(
+    path: &std::path::Path,
+) -> Result<operations::LocalPreviewStatus, Box<dyn std::error::Error>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    if path == std::path::Path::new("-") {
+        std::io::stdin()
+            .take(MAX_LOCAL_PREVIEW_BYTES + 1)
+            .read_to_end(&mut bytes)?;
+    } else {
+        std::fs::File::open(path)?
+            .take(MAX_LOCAL_PREVIEW_BYTES + 1)
+            .read_to_end(&mut bytes)?;
+    }
+    if bytes.len() as u64 > MAX_LOCAL_PREVIEW_BYTES {
+        return Err("local preview JSON exceeds 1 MiB limit".into());
+    }
+    let text =
+        String::from_utf8(bytes).map_err(|_| "local preview input must be valid UTF-8 JSON")?;
+    Ok(operations::parse_local_preview(&text)?)
+}
+
+fn format_remote_env(label: &str, env: Option<&operations::RemoteEnvironmentStatus>) -> String {
+    match env {
+        Some(status) => {
+            let deployed = if status.deployed {
+                "deployed"
+            } else {
+                "not deployed"
+            };
+            match &status.deployed_at {
+                Some(ts) => format!(
+                    "{label}: {} ({}) — {deployed} ({}, at {ts})",
+                    status.branch, status.url, status.state
+                ),
+                None => format!(
+                    "{label}: {} ({}) — {deployed} ({})",
+                    status.branch, status.url, status.state
+                ),
+            }
+        }
+        None => format!("{label}: unavailable"),
+    }
+}
+
 fn print_json(value: &impl serde::Serialize) -> Result<(), Box<dyn std::error::Error>> {
     println!("{}", serde_json::to_string_pretty(value)?);
     Ok(())
@@ -115,25 +185,100 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     match Cli::parse().into_command() {
         Command::Push(args) => {
             let resolved = args.resolve(&cwd)?;
+            if resolved.verify_git {
+                deploy_client::git_guard::verify(&cwd, &resolved.options.branch)?;
+            }
             if resolved.dry_run {
-                print_json(&dry_run_directory(
+                let summary = dry_run_directory(
                     &resolved.directory,
                     &resolved.url,
                     &resolved.options,
-                )?)?;
+                )?;
+                if resolved.json {
+                    println!("{}", serde_json::to_string(&summary)?);
+                } else {
+                    print_json(&summary)?;
+                }
             } else {
                 let summary =
                     push_directory(&resolved.directory, &resolved.url, &resolved.options)?;
+                if resolved.json {
+                    println!("{}", serde_json::to_string(&summary.json_output())?);
+                } else {
+                    println!(
+                        "published site: {}; branch: {}; release: {}; live URL: {}; CDN uploaded: {}; reused: {}; upload_id: {}; operation_id: {}",
+                        summary.site,
+                        summary.branch,
+                        summary.release_id,
+                        summary.live_url,
+                        summary.cdn_uploaded,
+                        summary.cdn_reused,
+                        summary.upload_id,
+                        summary.operation_id,
+                    );
+                }
+            }
+        }
+        Command::CdnUrl(args) => {
+            let c = args.connection.resolve(&cwd)?;
+            let branches = operations::branches(
+                &c.url,
+                &c.site,
+                c.api_key_env.as_deref(),
+                c.target.as_deref(),
+            )?;
+            let cdn_base_url = operations::branch_cdn_url(&branches, &c.branch)?;
+            if args.json {
+                #[derive(serde::Serialize)]
+                struct CdnUrlJson<'a> {
+                    branch: &'a str,
+                    cdn_base_url: &'a str,
+                }
                 println!(
-                    "published site: {}; branch: {}; release: {}; live URL: {}; CDN uploaded: {}; reused: {}; upload_id: {}; operation_id: {}",
-                    summary.site,
-                    summary.branch,
-                    summary.release_id,
-                    summary.live_url,
-                    summary.cdn_uploaded,
-                    summary.cdn_reused,
-                    summary.upload_id,
-                    summary.operation_id,
+                    "{}",
+                    serde_json::to_string(&CdnUrlJson {
+                        branch: &c.branch,
+                        cdn_base_url: &cdn_base_url,
+                    })?
+                );
+            } else {
+                println!("{cdn_base_url}");
+            }
+        }
+        Command::SiteStatus(args) => {
+            let local_preview = match args.local_preview.as_deref() {
+                Some(path) => Some(read_local_preview(path)?),
+                None => None,
+            };
+            let c = args.connection.resolve_optional_branch(&cwd)?;
+            let report = operations::site_status(
+                &c.url,
+                &c.site,
+                c.branch.as_deref(),
+                c.api_key_env.as_deref(),
+                c.target.as_deref(),
+                local_preview,
+            );
+            if let Some(warning) = &report.warning {
+                eprintln!("warning: {warning}");
+            }
+            if args.json {
+                println!("{}", serde_json::to_string(&report.status)?);
+            } else {
+                if let Some(local) = &report.status.local_preview {
+                    match (local.running, &local.url) {
+                        (true, Some(url)) => println!("local preview: running ({url})"),
+                        (true, None) => println!("local preview: running"),
+                        (false, _) => println!("local preview: stopped"),
+                    }
+                }
+                println!(
+                    "{}",
+                    format_remote_env("shared preview", report.status.shared_preview.as_ref())
+                );
+                println!(
+                    "{}",
+                    format_remote_env("live website", report.status.live_website.as_ref())
                 );
             }
         }
@@ -261,6 +406,8 @@ mod tests {
             "--dry-run",
             "--checksum",
             "--timings",
+            "--json",
+            "--verify-git",
         ])
         .unwrap()
         .into_command() else {
@@ -278,6 +425,8 @@ mod tests {
         assert!(args.dry_run);
         assert!(args.checksum);
         assert!(args.timings);
+        assert!(args.json);
+        assert!(args.verify_git);
     }
 
     #[test]
@@ -338,6 +487,26 @@ mod tests {
                 .into_command(),
             Command::Rollback(_)
         ));
+        let Command::CdnUrl(cdn_args) = parse(&["cdn-url", "--site", "example", "--json"])
+            .unwrap()
+            .into_command()
+        else {
+            panic!("cdn-url must dispatch CdnUrl");
+        };
+        assert_eq!(cdn_args.connection.site.as_deref(), Some("example"));
+        assert!(cdn_args.json);
+        let Command::SiteStatus(status_args) =
+            parse(&["site-status", "--json", "--local-preview", "-"])
+                .unwrap()
+                .into_command()
+        else {
+            panic!("site-status must dispatch SiteStatus");
+        };
+        assert!(status_args.json);
+        assert_eq!(
+            status_args.local_preview.as_deref(),
+            Some(std::path::Path::new("-"))
+        );
     }
 
     #[test]
@@ -376,6 +545,8 @@ mod tests {
             vec!["--timings", "push"],
             vec!["--timings", "releases"],
             vec!["--concurrency", "4", "push"],
+            vec!["--json", "cdn-url"],
+            vec!["--verify-git", "site-status"],
         ] {
             assert!(parse(&values).is_err(), "{values:?}");
         }
@@ -407,6 +578,8 @@ mod tests {
             vec!["status", "--help"],
             vec!["recover", "--help"],
             vec!["rollback", "--help"],
+            vec!["cdn-url", "--help"],
+            vec!["site-status", "--help"],
         ] {
             assert_eq!(
                 parse(&values).err().unwrap().kind(),

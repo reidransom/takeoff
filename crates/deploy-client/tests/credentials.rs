@@ -848,3 +848,168 @@ fn dash_operations_use_api_v1_sites_paths_and_reject_api_v2_base() {
     assert!(!output.status.success());
     assert_eq!(fixture.calls.lock().unwrap().len(), calls_before);
 }
+
+#[cfg(unix)]
+mod git_credential_r2ware_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn write_mock_helper(dir: &std::path::Path, script: &str) -> std::ffi::OsString {
+        let helper = dir.join("git-credential-r2ware");
+        std::fs::write(&helper, script).unwrap();
+        let mut perms = std::fs::metadata(&helper).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&helper, perms).unwrap();
+        let mut path = std::ffi::OsString::from(dir.as_os_str());
+        path.push(":");
+        path.push(std::env::var_os("PATH").unwrap_or_default());
+        path
+    }
+
+    #[test]
+    fn explicit_api_key_env_never_falls_back_to_git_credential_r2ware() {
+        let fixture = Fixture::new("success");
+        std::fs::remove_file(fixture.home.path().join(".config/dash/credentials.toml")).unwrap();
+        let bin_dir = tempfile::tempdir().unwrap();
+        let log_file = bin_dir.path().join("invocations.log");
+        let path = write_mock_helper(
+            bin_dir.path(),
+            &format!(
+                "#!/bin/sh\necho \"$@\" >> '{}'\nprintf 'password=file-token\\n\\n'\n",
+                log_file.display()
+            ),
+        );
+        let mut cmd = fixture.command();
+        cmd.env("PATH", &path)
+            .args(["--api-key-env", "REQUIRED_CUSTOM_TOKEN"]);
+        let output = cmd.output().unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("REQUIRED_CUSTOM_TOKEN"));
+        assert!(!log_file.exists(), "helper must never be invoked when api_key_env is set");
+        assert!(fixture.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn env_and_credentials_file_take_precedence_over_git_credential_r2ware() {
+        for (fault, with_env) in [("environment", true), ("success", false)] {
+            let fixture = Fixture::new(fault);
+            let bin_dir = tempfile::tempdir().unwrap();
+            let log_file = bin_dir.path().join("invocations.log");
+            let path = write_mock_helper(
+                bin_dir.path(),
+                &format!(
+                    "#!/bin/sh\necho \"$@\" >> '{}'\nprintf 'password=helper-token\\n\\n'\n",
+                    log_file.display()
+                ),
+            );
+            let mut cmd = fixture.command_for(Some("releases"));
+            cmd.env("PATH", &path);
+            if with_env {
+                cmd.env("DASH_API_TOKEN", "environment-token");
+            }
+            let output = cmd.output().unwrap();
+            assert!(
+                output.status.success(),
+                "{fault}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                !log_file.exists(),
+                "helper must not be invoked when DASH_API_TOKEN or credentials.toml provides token"
+            );
+        }
+    }
+
+    #[test]
+    fn fallback_succeeds_when_env_and_credentials_file_are_absent() {
+        let fixture = Fixture::new("success");
+        std::fs::remove_file(fixture.home.path().join(".config/dash/credentials.toml")).unwrap();
+        let bin_dir = tempfile::tempdir().unwrap();
+        let log_file = bin_dir.path().join("invocations.log");
+        let stdin_file = bin_dir.path().join("stdin.txt");
+        let path = write_mock_helper(
+            bin_dir.path(),
+            &format!(
+                "#!/bin/sh\necho \"$@\" >> '{}'\nif [ \"$1\" = \"whoami\" ]; then\n  printf '{{\"authenticated\":true}}\\n'\n  exit 0\nfi\ncat > '{}'\nprintf 'protocol=http\\nhost=localhost\\nusername=test\\npassword=file-token\\n\\n'\n",
+                log_file.display(),
+                stdin_file.display(),
+            ),
+        );
+
+        // ReadOnly command (`releases`) runs `whoami --json <origin>` then `get`
+        let mut releases_cmd = fixture.command_for(Some("releases"));
+        releases_cmd.env("PATH", &path);
+        let output = releases_cmd.output().unwrap();
+        assert!(
+            output.status.success(),
+            "releases fallback failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let log = std::fs::read_to_string(&log_file).unwrap();
+        let lines: Vec<&str> = log.lines().collect();
+        assert_eq!(lines.len(), 2, "expected whoami then get: {lines:?}");
+        assert_eq!(lines[0], format!("whoami --json {}", fixture.origin));
+        assert_eq!(lines[1], "get");
+        let stdin_seen = std::fs::read_to_string(&stdin_file).unwrap();
+        let expected_host = fixture.origin.strip_prefix("http://").unwrap();
+        assert_eq!(stdin_seen, format!("protocol=http\nhost={expected_host}\n\n"));
+
+        // Interactive command (`push`) invokes `get` directly without `whoami`
+        std::fs::remove_file(&log_file).unwrap();
+        let mut push_cmd = fixture.command();
+        push_cmd.env("PATH", &path);
+        let output = push_cmd.output().unwrap();
+        assert!(
+            output.status.success(),
+            "push fallback failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let log = std::fs::read_to_string(&log_file).unwrap();
+        assert_eq!(log.lines().collect::<Vec<_>>(), vec!["get"]);
+    }
+
+    #[test]
+    fn readonly_mode_skips_get_when_whoami_exits_nonzero() {
+        let fixture = Fixture::new("success");
+        std::fs::remove_file(fixture.home.path().join(".config/dash/credentials.toml")).unwrap();
+        let bin_dir = tempfile::tempdir().unwrap();
+        let log_file = bin_dir.path().join("invocations.log");
+        let path = write_mock_helper(
+            bin_dir.path(),
+            &format!(
+                "#!/bin/sh\necho \"$@\" >> '{}'\nif [ \"$1\" = \"whoami\" ]; then\n  exit 1\nfi\nprintf 'password=file-token\\n\\n'\n",
+                log_file.display()
+            ),
+        );
+        let mut cmd = fixture.command_for(Some("releases"));
+        cmd.env("PATH", &path);
+        let output = cmd.output().unwrap();
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert!(fixture.calls.lock().unwrap().is_empty());
+        let log = std::fs::read_to_string(&log_file).unwrap();
+        let lines: Vec<&str> = log.lines().collect();
+        assert_eq!(lines, vec![format!("whoami --json {}", fixture.origin)]);
+    }
+
+    #[test]
+    fn invalid_helper_token_never_leaks_secret_in_error_messages() {
+        let fixture = Fixture::new("success");
+        std::fs::remove_file(fixture.home.path().join(".config/dash/credentials.toml")).unwrap();
+        let bin_dir = tempfile::tempdir().unwrap();
+        let secret = "super-secret-value with-space";
+        let path = write_mock_helper(
+            bin_dir.path(),
+            &format!("#!/bin/sh\nprintf 'password={secret}\\n\\n'\n"),
+        );
+        let mut cmd = fixture.command();
+        cmd.env("PATH", &path);
+        let output = cmd.output().unwrap();
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!stderr.contains("super-secret-value"), "secret leaked: {stderr}");
+        assert!(stderr.contains("git-credential-r2ware"), "{stderr}");
+        assert!(fixture.calls.lock().unwrap().is_empty());
+    }
+}

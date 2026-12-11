@@ -1,5 +1,6 @@
 pub mod credentials;
 mod endpoint;
+pub mod git_guard;
 pub mod operations;
 mod outcomes;
 mod responses;
@@ -45,10 +46,46 @@ pub struct PushSummary {
     pub operation_id: String,
     pub site: String,
     pub branch: String,
+    pub default_branch: String,
     pub release_id: u64,
     pub live_url: String,
     pub cdn_uploaded: usize,
     pub cdn_reused: usize,
+}
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct PushJson<'a> {
+    pub url: &'a str,
+    pub branch: &'a str,
+    pub environment: &'a str,
+    pub site: &'a str,
+    pub release_id: u64,
+    pub cdn_uploaded: usize,
+    pub cdn_reused: usize,
+    pub upload_id: &'a str,
+    pub operation_id: &'a str,
+}
+impl PushSummary {
+    pub fn environment(&self) -> &'static str {
+        if self.branch == self.default_branch {
+            "live"
+        } else {
+            "preview"
+        }
+    }
+
+    pub fn json_output(&self) -> PushJson<'_> {
+        PushJson {
+            url: &self.live_url,
+            branch: &self.branch,
+            environment: self.environment(),
+            site: &self.site,
+            release_id: self.release_id,
+            cdn_uploaded: self.cdn_uploaded,
+            cdn_reused: self.cdn_reused,
+            upload_id: &self.upload_id,
+            operation_id: &self.operation_id,
+        }
+    }
 }
 #[derive(Debug)]
 pub struct PushOptions {
@@ -80,8 +117,12 @@ pub fn dry_run_directory(
     let scan_started = std::time::Instant::now();
     let request = source::scan(directory.as_ref(), options)?;
     let scan_elapsed = scan_started.elapsed();
-    let token = credentials::token(options.api_key_env.as_deref())
-        .map_err(|e| PushError::new("credentials", e))?;
+    let token = credentials::token_for_origin(
+        options.api_key_env.as_deref(),
+        base_url,
+        credentials::TokenMode::ReadOnly,
+    )
+    .map_err(|e| PushError::new("credentials", e))?;
     let endpoint = endpoint::Endpoint::daemon(base_url, &options.site, &token)?
         .context(options.target.as_deref(), options.api_key_env.as_deref());
     let inspect_started = std::time::Instant::now();
@@ -113,8 +154,12 @@ pub fn push_directory(
     let scan_started = std::time::Instant::now();
     let request = source::scan(directory.as_ref(), options)?;
     let scan_elapsed = scan_started.elapsed();
-    let token = credentials::token(options.api_key_env.as_deref())
-        .map_err(|e| PushError::new("credentials", e))?;
+    let token = credentials::token_for_origin(
+        options.api_key_env.as_deref(),
+        base_url,
+        credentials::TokenMode::Interactive,
+    )
+    .map_err(|e| PushError::new("credentials", e))?;
     let endpoint = endpoint::Endpoint::daemon(base_url, &options.site, &token)?
         .context(options.target.as_deref(), options.api_key_env.as_deref());
     upload::push(

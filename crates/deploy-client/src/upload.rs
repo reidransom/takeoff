@@ -308,6 +308,7 @@ pub(crate) fn push(
         operation_id: initial.operation_id,
         site: endpoint.site.to_owned(),
         branch: initial.branch,
+        default_branch: website.default_branch,
         release_id: finalize
             .publication
             .release_id

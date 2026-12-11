@@ -49,6 +49,12 @@ pub(super) struct PushArgs {
     /// Print per-phase timing breakdown and Server-Timing headers to stderr
     #[arg(long)]
     pub timings: bool,
+    /// Emit a single compact JSON object on stdout upon successful push
+    #[arg(long)]
+    pub json: bool,
+    /// Verify clean Git worktree, matching non-detached branch, and HEAD == origin/<branch> before pushing
+    #[arg(long)]
+    pub verify_git: bool,
 }
 
 #[derive(Default, Deserialize)]
@@ -191,10 +197,49 @@ pub(super) struct Connection {
     pub api_key_env: Option<String>,
     pub target: Option<String>,
 }
+pub(super) struct OptionalBranchConnection {
+    pub url: String,
+    pub site: String,
+    pub branch: Option<String>,
+    pub api_key_env: Option<String>,
+    pub target: Option<String>,
+}
 impl ConnectionArgs {
     pub fn resolve(self, cwd: &Path) -> Result<Connection, String> {
         let config = load_project(cwd)?.select(self.target.as_deref())?;
         self.resolve_with(cwd, config)
+    }
+
+    pub fn resolve_optional_branch(
+        self,
+        cwd: &Path,
+    ) -> Result<OptionalBranchConnection, String> {
+        let config = load_project(cwd)?.select(self.target.as_deref())?;
+        let site = match self.site.or(config.site) {
+            Some(site) => site,
+            None => cwd
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or("cannot infer site from working directory; use --site")?
+                .to_owned(),
+        };
+        deploy_core::validate_site(&site)
+            .map_err(|_| "invalid site slug; use --site with a valid website slug")?;
+        let branch = self
+            .branch
+            .or(config.branch)
+            .filter(|branch| !branch.is_empty())
+            .or_else(|| git_branch(cwd).ok());
+        Ok(OptionalBranchConnection {
+            url: match self.url.or(config.url) {
+                Some(url) => url,
+                None => deploy_client::credentials::default_url().map_err(str::to_owned)?,
+            },
+            site,
+            branch,
+            api_key_env: self.api_key_env.or(config.api_key_env),
+            target: self.target,
+        })
     }
 
     fn resolve_with(self, cwd: &Path, config: TakeoffConfig) -> Result<Connection, String> {
@@ -272,6 +317,8 @@ pub(super) struct Resolved {
     pub url: String,
     pub options: PushOptions,
     pub dry_run: bool,
+    pub json: bool,
+    pub verify_git: bool,
 }
 impl PushArgs {
     pub fn resolve(self, cwd: &Path) -> Result<Resolved, String> {
@@ -320,6 +367,8 @@ impl PushArgs {
                 timings: self.timings,
             },
             dry_run: self.dry_run,
+            json: self.json,
+            verify_git: self.verify_git,
         })
     }
 }
