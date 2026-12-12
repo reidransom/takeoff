@@ -1,4 +1,4 @@
-//! Pre-deploy Git safety checks for `takeoff push --verify-git`.
+//! Pre-deploy Git safety checks for preparation and push.
 use crate::PushError;
 use std::{path::Path, process::Command};
 
@@ -71,6 +71,10 @@ pub fn verify(cwd: &Path, expected_branch: &str) -> Result<(), PushError> {
     let local_sha = local_sha.trim();
     if local_sha.is_empty() || !local_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(PushError::new("git", "invalid commit SHA from git rev-parse HEAD"));
+    }
+
+    if std::env::var_os("PFLY_REVISION").is_some_and(|expected| expected != local_sha) {
+        return Err(PushError::new("git", "HEAD does not match PFLY_REVISION"));
     }
 
     let remote_ref = format!("refs/heads/{expected_branch}");

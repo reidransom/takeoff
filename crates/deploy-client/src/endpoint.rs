@@ -164,9 +164,19 @@ pub(crate) fn timed_json_reply<T: DeserializeOwned>(
     request: RequestBuilder,
     phase: Option<&str>,
 ) -> Result<Reply<T>, PushError> {
-    let response = request
+    parse_json_reply(send(request)?, phase)
+}
+
+pub(crate) fn send(request: RequestBuilder) -> Result<reqwest::blocking::Response, PushError> {
+    request
         .send()
-        .map_err(|_| PushError::new("HTTP", "transport unavailable or timed out"))?;
+        .map_err(|_| PushError::new("HTTP", "transport unavailable or timed out"))
+}
+
+pub(crate) fn parse_json_reply<T: DeserializeOwned>(
+    response: reqwest::blocking::Response,
+    phase: Option<&str>,
+) -> Result<Reply<T>, PushError> {
     let status = response.status();
     let retry_after = parse_retry_after(response.headers());
     report_timing(response.headers(), phase);
@@ -189,9 +199,7 @@ pub(crate) fn timed_json_reply<T: DeserializeOwned>(
         .map_err(|_| PushError::new("HTTP", "invalid protocol response"))
 }
 pub(crate) fn empty(request: RequestBuilder, phase: Option<&str>) -> Result<(), PushError> {
-    let response = request
-        .send()
-        .map_err(|_| PushError::new("HTTP", "transport unavailable or timed out"))?;
+    let response = send(request)?;
     report_timing(response.headers(), phase);
     if response.status() != reqwest::StatusCode::NO_CONTENT {
         return Err(response_error(response));

@@ -3,6 +3,7 @@ mod endpoint;
 pub mod git_guard;
 pub mod operations;
 mod outcomes;
+pub mod prepare;
 mod responses;
 mod source;
 mod transfer;
@@ -150,6 +151,7 @@ pub fn push_directory(
     base_url: &str,
     options: &PushOptions,
 ) -> Result<PushSummary, PushError> {
+    let expected = prepare::Expected::from_env(base_url, &options.branch)?;
     let total_started = std::time::Instant::now();
     let scan_started = std::time::Instant::now();
     let request = source::scan(directory.as_ref(), options)?;
@@ -169,5 +171,6 @@ pub fn push_directory(
         &request,
         scan_elapsed,
         total_started,
+        expected.as_ref(),
     )
 }

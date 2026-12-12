@@ -49,6 +49,8 @@ impl Cli {
 enum Command {
     /// Deploy using flags, project.toml [takeoff.<target>] settings, or built-in defaults
     Push(config::PushArgs),
+    /// Check the deployment destination and provision only a missing preview
+    PrepareDeploy(PrepareDeployArgs),
     /// Print the current branch's authorized CDN base URL
     CdnUrl(CdnUrlArgs),
     /// Report local preview, shared preview, and live website status
@@ -61,6 +63,14 @@ enum Command {
     Recover(RecoverArgs),
     /// Select an explicit retained release using a generation-bound operation UUID
     Rollback(RollbackArgs),
+}
+#[derive(Args)]
+struct PrepareDeployArgs {
+    #[command(flatten)]
+    connection: config::ConnectionArgs,
+    /// Require a clean checkout matching the current origin branch
+    #[arg(long)]
+    verify_git: bool,
 }
 #[derive(Args)]
 struct CdnUrlArgs {
@@ -218,6 +228,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     );
                 }
             }
+        }
+        Command::PrepareDeploy(args) => {
+            let c = args.connection.resolve(&cwd)?;
+            deploy_client::prepare::prepare_deploy(
+                &cwd, &c.url, &c.site, &c.branch, c.api_key_env.as_deref(), args.verify_git,
+            )?;
         }
         Command::CdnUrl(args) => {
             let c = args.connection.resolve(&cwd)?;
@@ -579,6 +595,7 @@ mod tests {
             vec!["recover", "--help"],
             vec!["rollback", "--help"],
             vec!["cdn-url", "--help"],
+            vec!["prepare-deploy", "--help"],
             vec!["site-status", "--help"],
         ] {
             assert_eq!(

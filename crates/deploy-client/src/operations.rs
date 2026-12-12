@@ -335,9 +335,19 @@ fn branches_with_token(
     target: Option<&str>,
 ) -> Result<ExternalBranches, PushError> {
     let endpoint = Endpoint::dash(url, site, token)?.context(target, api_key_env);
-    let response: ExternalBranches =
-        endpoint::json(endpoint.get(&endpoint::client()?, "external/branches"))?;
-    response.validate(site)?;
+    list_branches(&endpoint::client()?, &endpoint)
+}
+
+pub(crate) fn list_branches(
+    client: &Client,
+    endpoint: &Endpoint<'_>,
+) -> Result<ExternalBranches, PushError> {
+    let reply = endpoint::send(endpoint.get(client, "external/branches"))?;
+    if reply.status() != reqwest::StatusCode::OK {
+        return Err(endpoint::response_error(reply));
+    }
+    let response: ExternalBranches = endpoint::parse_json_reply(reply, None)?.value;
+    response.validate(endpoint.site)?;
     Ok(response)
 }
 

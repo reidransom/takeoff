@@ -31,6 +31,8 @@ struct ServerConfig {
     fail_push: bool,
     branches_status: u16,
     branches_payload: Value,
+    creation: Option<(u16, Value, Value)>,
+    after_upload: Option<Value>,
 }
 
 impl Default for ServerConfig {
@@ -40,6 +42,8 @@ impl Default for ServerConfig {
             fail_push: false,
             branches_status: 200,
             branches_payload: sample_branches_payload(),
+            creation: None,
+            after_upload: None,
         }
     }
 }
@@ -115,7 +119,7 @@ fn sample_branches_payload() -> Value {
 }
 
 impl MockServer {
-    fn start(config: ServerConfig) -> Self {
+    fn start(mut config: ServerConfig) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -189,6 +193,9 @@ impl MockServer {
                         ]
                     })
                 } else if route == "POST /v1/websites/expfly/uploads" {
+                    if let Some(changed) = config.after_upload.take() {
+                        config.branches_payload = changed;
+                    }
                     if config.fail_push {
                         code = 409;
                         json!({
@@ -265,7 +272,13 @@ impl MockServer {
                         "original_evidence": null
                     });
                     view.clone()
-                } else if route == "GET /api/v1/sites/expfly/external/branches" {
+                } else if route == CREATE {
+                    assert_eq!(strict_json::<Value>(&bytes).unwrap(), json!({"version": 1, "name":"preview"}));
+                    let (status, reply, next) = config.creation.take().expect("unexpected creation");
+                    code = status;
+                    config.branches_payload = next;
+                    reply
+                } else if route == LIST {
                     code = config.branches_status;
                     config.branches_payload.clone()
                 } else {
@@ -1043,4 +1056,220 @@ fn site_status_merges_local_preview_selects_branches_and_degrades_gracefully() {
         assert!(output.stdout.is_empty(), "stdout must be empty on invalid local preview");
         assert!(!output.stderr.is_empty());
     }
+}
+
+const LIST: &str = "GET /api/v1/sites/expfly/external/branches";
+const CREATE: &str = "POST /api/v1/sites/expfly/external/branches";
+
+fn without_preview() -> Value {
+    let mut branches = sample_branches_payload();
+    branches["branches"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|b| b["name"] != "preview");
+    branches
+}
+
+fn deployment(work: &Path, origin: &str, command: &str, branch: &str) -> Command {
+    let head = Command::new("git")
+        .current_dir(work)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    assert!(head.status.success());
+    let mut cmd = takeoff_cmd(work, work);
+    cmd.env("DASH_API_TOKEN", "test-token")
+        .env(
+            "PFLY_REVISION",
+            String::from_utf8(head.stdout).unwrap().trim(),
+        )
+        .env("PFLY_BRANCH", branch)
+        .env(
+            "PFLY_ENVIRONMENT",
+            if branch == "main" { "live" } else { "preview" },
+        )
+        .args([command, "--url", origin, "--verify-git"]);
+    if branch == "main" {
+        cmd.env("PFLY_TARGET_URL", "https://EXPFLY.com:443/");
+    }
+    cmd
+}
+
+#[test]
+fn first_share_creates_once_and_requires_an_exact_enabled_target_after_creation_or_conflict() {
+    let (_root, work) = setup_git_repo();
+    run_git(&work, &["switch", "-c", "preview"]);
+    run_git(&work, &["push", "origin", "preview"]);
+    let created = json!({"version":1, "name":"preview", "host":"expfly-preview.r2ware.app"});
+    let mut disabled = sample_branches_payload();
+    disabled["branches"][2]["enabled"] = json!(false);
+    let mut missing_cdn = sample_branches_payload();
+    missing_cdn["branches"][2]["cdn_base_url"] = Value::Null;
+
+    for (code, reply, next, ok) in [
+        (201, created.clone(), sample_branches_payload(), true),
+        (409, json!({}), sample_branches_payload(), true),
+        (
+            409,
+            json!({"error":"hostname_conflict"}),
+            without_preview(),
+            false,
+        ),
+        (409, json!({}), disabled, false),
+        (201, created.clone(), missing_cdn, false),
+        (201, created, without_preview(), false),
+        (403, json!({}), sample_branches_payload(), false),
+        (201, json!({}), sample_branches_payload(), false),
+    ] {
+        let reread = code == 409 || (code == 201 && reply["version"] == 1);
+        let server = MockServer::start(ServerConfig {
+            branches_payload: without_preview(),
+            creation: Some((code, reply, next)),
+            ..Default::default()
+        });
+        let run = || {
+            deployment(&work, &server.origin, "prepare-deploy", "preview")
+                .output()
+                .unwrap()
+        };
+        let out = run();
+        assert_eq!(
+            out.status.success(),
+            ok,
+            "{code}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.stdout.is_empty());
+        let mut expected = vec![LIST, CREATE];
+        if reread {
+            expected.push(LIST);
+        }
+        if ok {
+            assert!(run().status.success());
+            expected.push(LIST);
+        }
+        assert_eq!(*server.calls.lock().unwrap(), expected);
+    }
+}
+
+#[test]
+fn prepare_never_creates_on_unknown_list_role_mismatch_or_missing_custom_target() {
+    let work = tempfile::tempdir().unwrap();
+    let mut wrong_default = without_preview();
+    wrong_default["default_branch"] = json!("staging");
+    wrong_default["branches"][1]["is_default"] = json!(false);
+    wrong_default["branches"][2]["is_default"] = json!(true);
+    let mut disabled = sample_branches_payload();
+    disabled["branches"][2]["enabled"] = json!(false);
+    let mut collision = sample_branches_payload();
+    collision["branches"][2]["host"] = json!("expfly.com");
+    collision["branches"][2]["url"] = json!("https://expfly.com");
+    let mut no_live = without_preview();
+    no_live["branches"].as_array_mut().unwrap().remove(1);
+    let mut custom = sample_branches_payload();
+    custom["branches"][3]["cdn_base_url"] = json!("https://cdn.example.test/staging/");
+    for (status, payload, branch, ok) in [
+        (401, without_preview(), "preview", false),
+        (206, without_preview(), "preview", false),
+        (200, json!({}), "preview", false),
+        (200, no_live, "preview", false),
+        (200, wrong_default, "preview", false),
+        (200, disabled, "preview", false),
+        (200, collision, "preview", false),
+        (200, sample_branches_payload(), "feature", false),
+        (200, sample_branches_payload(), "staging", false),
+        (200, custom, "staging", true),
+        (200, without_preview(), "main", true),
+    ] {
+        let server = MockServer::start(ServerConfig {
+            branches_status: status,
+            branches_payload: payload,
+            ..Default::default()
+        });
+        let out = takeoff_cmd(work.path(), work.path())
+            .env("DASH_API_TOKEN", "test-token")
+            .args([
+                "prepare-deploy",
+                "--site",
+                "expfly",
+                "--url",
+                &server.origin,
+                "--branch",
+                branch,
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.success(),
+            ok,
+            "{branch}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(*server.calls.lock().unwrap(), [LIST]);
+    }
+    let stopped = MockServer::start(ServerConfig::default()).origin.clone();
+    let out = takeoff_cmd(work.path(), work.path())
+        .env("DASH_API_TOKEN", "test-token")
+        .args([
+            "prepare-deploy",
+            "--url",
+            &stopped,
+            "--site",
+            "expfly",
+            "--branch",
+            "preview",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("transport unavailable"));
+}
+
+#[test]
+fn expected_revision_branch_environment_and_live_url_bind_each_write() {
+    let (_root, work) = setup_git_repo();
+    let server = MockServer::start(ServerConfig::default());
+    for command in ["prepare-deploy", "push"] {
+        for (name, value) in [
+            ("PFLY_BRANCH", "preview"),
+            ("PFLY_ENVIRONMENT", "preview"),
+            ("PFLY_REVISION", &"0".repeat(40)),
+            ("PFLY_TARGET_URL", "https://expfly.com/other"),
+            ("PFLY_TARGET_URL", "https://expfly.com/?secret"),
+        ] {
+            let out = deployment(&work, &server.origin, command, "main")
+                .env(name, value)
+                .output()
+                .unwrap();
+            assert!(!out.status.success(), "{command} {name}");
+            assert!(out.stdout.is_empty());
+        }
+    }
+    assert!(server
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|call| call.starts_with("GET ")));
+    let mut changed = sample_branches_payload();
+    changed["branches"][1]["url"] = json!("https://changed.test");
+    changed["branches"][1]["host"] = json!("changed.test");
+    let moved = MockServer::start(ServerConfig {
+        after_upload: Some(changed),
+        ..Default::default()
+    });
+    assert!(deployment(&work, &moved.origin, "prepare-deploy", "main")
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let out = deployment(&work, &moved.origin, "push", "main")
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let calls = moved.calls.lock().unwrap();
+    assert!(calls.iter().any(|call| call.ends_with("/uploads")));
+    assert!(!calls.iter().any(|call| call.ends_with("/finalize")));
+    assert_eq!(calls.last().unwrap(), LIST);
 }
