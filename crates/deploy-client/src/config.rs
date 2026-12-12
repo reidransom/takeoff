@@ -274,6 +274,7 @@ fn git_branch(cwd: &Path) -> Result<String, String> {
         "cannot infer publication branch from Git (detached HEAD or no repository); use --branch or configure branch in project.toml".to_owned()
     };
     let output = Command::new("git")
+        .env_remove("R2WARE_PUBLISH_INTENT")
         .args(["symbolic-ref", "--quiet", "HEAD"])
         .current_dir(cwd)
         .output()

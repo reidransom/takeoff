@@ -32,11 +32,26 @@ impl Boundary {
         action: Action,
     ) -> Result<()> {
         let b = &session.binding;
+        if Dash::intent_digest(headers)? != b.intent_digest {
+            return Err(Error::new(
+                StatusCode::FORBIDDEN,
+                "deploy_forbidden",
+                "authorization",
+                "Publication approval does not match the upload",
+            ));
+        }
         let decision = self
             .dash
             .authorize(headers, &b.website, &b.branch, &session.upload_id, action)
             .await?;
         b.check(&decision, action)
+    }
+    /// A long stream or lock wait can outlive a short-lived approval.
+    pub async fn recheck_upload(&self, headers: &HeaderMap, session: &Session) -> Result<()> {
+        if session.binding.intent_digest.is_some() {
+            self.authorize_bound(headers, session, Action::Upload).await?;
+        }
+        Ok(())
     }
     pub async fn session(&self, headers: &HeaderMap, website: &str, id: &str) -> Result<Arc<Session>> {
         Dash::client_header(headers)?;
@@ -91,8 +106,17 @@ impl Boundary {
         }
         let mut request = parsed?;
         let id = upload_sessions::uuid();
+        // Do not bind an approval to an invalid inventory.
+        let validate = |request: &mut UploadRequest| {
+            validate_upload(website, request).map_err(|_| Error::invalid())
+        };
+        let checked = headers.contains_key(PUBLISH_INTENT)
+            .then(|| validate(&mut request)).transpose()?;
         let authorization = self.dash.authorize(headers, website, &request.branch, &id, action).await?;
-        let size = validate_upload(website, &mut request).map_err(|_| Error::invalid())?;
+        let size = match checked {
+            Some(size) => size,
+            None => validate(&mut request)?,
+        };
         Ok((request, authorization, size, id))
     }
 }
@@ -210,7 +234,7 @@ async fn create(
     let storage_started = Instant::now();
     let session = state
         .sessions
-        .create(&website, request, authorization, id, size)
+        .create(&website, request, authorization, Dash::intent_digest(&headers)?, id, size)
         .await?;
     let record = session.record.read().await;
     let body = view(&session, &record)?;
@@ -236,7 +260,7 @@ async fn status(
     let mut retry_after = None;
     if record.submission_started {
         let publish_started = Instant::now();
-        retry_after = crate::daemon_publication::observe(&state, &record, &mut response).await;
+        retry_after = crate::daemon_publication::observe(&state, &headers, &record, &mut response).await;
         server_timing::record("dash_publish", publish_started.elapsed());
     }
     let pending = response["publication"]
@@ -327,6 +351,7 @@ async fn write(
     )
     .await?;
     let record = session.record.write().await;
+    state.recheck_upload(&headers, &session).await?;
     session.open(&record)?;
     let payload = session.build()?;
     temporary

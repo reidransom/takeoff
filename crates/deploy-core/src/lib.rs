@@ -8,6 +8,12 @@ pub mod publication;
 #[cfg(test)]
 mod publication_tests;
 mod storage_policy;
+
+/// Validate a public CDN prefix before using it to rewrite build output.
+pub fn validate_cdn_base_url(value: &str) -> Result<(), PathError> {
+    storage_policy::public_prefix_path(value).map(drop)
+}
+
 pub mod transfer;
 #[cfg(test)]
 mod transfer_tests;

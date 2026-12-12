@@ -3,6 +3,7 @@ mod endpoint;
 pub mod git_guard;
 pub mod operations;
 mod outcomes;
+pub mod prepare;
 mod responses;
 mod source;
 mod transfer;
@@ -117,14 +118,11 @@ pub fn dry_run_directory(
     let scan_started = std::time::Instant::now();
     let request = source::scan(directory.as_ref(), options)?;
     let scan_elapsed = scan_started.elapsed();
-    let token = credentials::token_for_origin(
-        options.api_key_env.as_deref(),
-        base_url,
-        credentials::TokenMode::ReadOnly,
-    )
-    .map_err(|e| PushError::new("credentials", e))?;
-    let endpoint = endpoint::Endpoint::daemon(base_url, &options.site, &token)?
-        .context(options.target.as_deref(), options.api_key_env.as_deref());
+    let endpoint = endpoint::Endpoint::publication(
+        base_url, &options.site, &options.branch, options.api_key_env.as_deref(),
+        credentials::TokenMode::ReadOnly, true,
+    )?
+    .context(options.target.as_deref(), options.api_key_env.as_deref());
     let inspect_started = std::time::Instant::now();
     let reply = endpoint::timed_json_reply::<DryRunSummary>(
         endpoint.post(&endpoint::client()?, "plan").json(&request),
@@ -150,18 +148,16 @@ pub fn push_directory(
     base_url: &str,
     options: &PushOptions,
 ) -> Result<PushSummary, PushError> {
+    let expected = prepare::Expected::from_env(base_url, &options.branch)?;
     let total_started = std::time::Instant::now();
     let scan_started = std::time::Instant::now();
     let request = source::scan(directory.as_ref(), options)?;
     let scan_elapsed = scan_started.elapsed();
-    let token = credentials::token_for_origin(
-        options.api_key_env.as_deref(),
-        base_url,
-        credentials::TokenMode::Interactive,
-    )
-    .map_err(|e| PushError::new("credentials", e))?;
-    let endpoint = endpoint::Endpoint::daemon(base_url, &options.site, &token)?
-        .context(options.target.as_deref(), options.api_key_env.as_deref());
+    let endpoint = endpoint::Endpoint::publication(
+        base_url, &options.site, &options.branch, options.api_key_env.as_deref(),
+        credentials::TokenMode::Interactive, true,
+    )?
+    .context(options.target.as_deref(), options.api_key_env.as_deref());
     upload::push(
         directory.as_ref(),
         &endpoint,
@@ -169,5 +165,7 @@ pub fn push_directory(
         &request,
         scan_elapsed,
         total_started,
+        expected.as_ref(),
     )
+    .map_err(|error| endpoint.publication_error(error))
 }

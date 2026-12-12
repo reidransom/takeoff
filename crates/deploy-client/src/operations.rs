@@ -108,9 +108,14 @@ pub fn status(
     target: Option<&str>,
 ) -> Result<OperationResult, PushError> {
     identifier(id)?;
-    let token = credentials::token_for_origin(api_key_env, url, TokenMode::ReadOnly)
-        .map_err(|e| PushError::new("credentials", e))?;
-    let endpoint = Endpoint::dash(url, site, &token)?.context(target, api_key_env);
+    let endpoint = if rollback {
+        let token = credentials::token_for_origin(api_key_env, url, TokenMode::ReadOnly)
+            .map_err(|e| PushError::new("credentials", e))?;
+        Endpoint::dash(url, site, &token)?
+    } else {
+        Endpoint::publication(url, site, branch, api_key_env, TokenMode::ReadOnly, false)?
+    }
+    .context(target, api_key_env);
     let client = endpoint::client()?;
     let outcome = if rollback {
         let response: crate::responses::Rollback = endpoint::json(endpoint.get(&client, &format!("rollbacks/{id}")))?;
@@ -156,9 +161,8 @@ pub fn recover(
     identifier(id)?;
     identifier(deploy_id)?;
     validate_digest(manifest_id).map_err(|e| PushError::new("Dash", e))?;
-    let token = credentials::token_for_origin(api_key_env, url, TokenMode::Interactive)
-        .map_err(|e| PushError::new("credentials", e))?;
-    let endpoint = Endpoint::dash(url, site, &token)?.context(target, api_key_env);
+    let endpoint = Endpoint::publication(url, site, branch, api_key_env, TokenMode::Interactive, false)?
+        .context(target, api_key_env);
     let client = endpoint::client()?;
     // Inspect first so a wrong supplied build/digest can never trigger recovery.
     let original = publication_status(&client, &endpoint, branch, id)?;
@@ -289,9 +293,8 @@ pub fn upload_status(
     target: Option<&str>,
 ) -> Result<Value, PushError> {
     identifier(id)?;
-    let token = credentials::token_for_origin(api_key_env, url, TokenMode::ReadOnly)
-        .map_err(|e| PushError::new("credentials", e))?;
-    let endpoint = Endpoint::daemon(url, site, &token)?.context(target, api_key_env);
+    let endpoint = Endpoint::publication(url, site, branch, api_key_env, TokenMode::ReadOnly, true)?
+        .context(target, api_key_env);
     let client = endpoint::client()?;
     let view = bound_upload(&client, &endpoint, branch, id)?;
     Ok(
@@ -308,12 +311,12 @@ pub fn recover_upload(
     target: Option<&str>,
 ) -> Result<Publication, PushError> {
     identifier(id)?;
-    let token = credentials::token_for_origin(api_key_env, url, TokenMode::Interactive)
-        .map_err(|e| PushError::new("credentials", e))?;
-    let endpoint = Endpoint::daemon(url, site, &token)?.context(target, api_key_env);
+    let endpoint = Endpoint::publication(url, site, branch, api_key_env, TokenMode::Interactive, true)?
+        .context(target, api_key_env);
     let client = endpoint::client()?;
     let view = bound_upload(&client, &endpoint, branch, id)?;
     outcomes::mutate(&client, &endpoint, &view, "/recover")
+        .map_err(|error| endpoint.publication_error(error))
 }
 
 /// Observe immutable publication history without recovery, rehashing or replacement IDs.
@@ -335,9 +338,19 @@ fn branches_with_token(
     target: Option<&str>,
 ) -> Result<ExternalBranches, PushError> {
     let endpoint = Endpoint::dash(url, site, token)?.context(target, api_key_env);
-    let response: ExternalBranches =
-        endpoint::json(endpoint.get(&endpoint::client()?, "external/branches"))?;
-    response.validate(site)?;
+    list_branches(&endpoint::client()?, &endpoint)
+}
+
+pub(crate) fn list_branches(
+    client: &Client,
+    endpoint: &Endpoint<'_>,
+) -> Result<ExternalBranches, PushError> {
+    let reply = endpoint::send(endpoint.get(client, "external/branches"))?;
+    if reply.status() != reqwest::StatusCode::OK {
+        return Err(endpoint::response_error(reply));
+    }
+    let response: ExternalBranches = endpoint::parse_json_reply(reply, None)?.value;
+    response.validate(endpoint.site)?;
     Ok(response)
 }
 

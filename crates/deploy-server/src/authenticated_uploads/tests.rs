@@ -13,7 +13,10 @@ use std::{
 use tokio::task::JoinHandle;
 
 const SECRET: &str = "synthetic-service-secret-longer-than-32-characters";
+const INTENT: &str = "32317240-4c86-4a90-beb2-b2d5edf55617";
 struct Policy {
+    approved: AtomicBool,
+    bound_upload: Mutex<Option<Value>>,
     storage_policy: Mutex<Option<Value>>,
     denied: AtomicBool,
     generation: AtomicU64,
@@ -102,6 +105,23 @@ async fn authorize(
     if policy.denied.load(Ordering::SeqCst) || headers["authorization"] == "Bearer invalid" {
         return (StatusCode::UNAUTHORIZED,Json(json!({"version":1,"error":{"code":"invalid_token","stage":"authorization","message":"Invalid client credential","details":{}}}))).into_response();
     }
+    if policy.approved.load(Ordering::SeqCst) {
+        assert_eq!(headers[PUBLISH_INTENT], INTENT);
+        assert_eq!(body["branch"], "main");
+        assert_eq!(body.as_object().unwrap().len(), 4);
+        let mut bound = policy.bound_upload.lock().unwrap();
+        if headers["authorization"] != "Bearer owner-token"
+            || bound.as_ref().is_some_and(|id| id != &body["deploy_id"])
+        {
+            return (StatusCode::FORBIDDEN, Json(json!({"version":1,"error":{
+                "code":"deploy_forbidden","stage":"authorization",
+                "message":"Publication approval is not valid","details":{}
+            }}))).into_response();
+        }
+        if body["action"] == "upload" {
+            *bound = Some(body["deploy_id"].clone());
+        }
+    }
     let user_id = if headers["authorization"] == "Bearer another-owner" {
         2
     } else {
@@ -122,7 +142,13 @@ fn append_retry_after(policy: &Policy, response: &mut Response) {
 }
 async fn publication(State(policy): State<Arc<Policy>>, headers: HeaderMap) -> Response {
     assert_eq!(headers["x-website-protocol-version"], "1");
-    assert!(!headers.contains_key("authorization"));
+    if policy.approved.load(Ordering::SeqCst) {
+        assert_eq!(headers[PUBLISH_INTENT], INTENT);
+        assert_eq!(headers["authorization"], "Bearer owner-token");
+    } else {
+        assert!(!headers.contains_key("authorization"));
+        assert!(!headers.contains_key(PUBLISH_INTENT));
+    }
     assert!(!headers.contains_key("x-dash-service-id"));
     assert_eq!(
         headers["x-dash-service-authorization"],
@@ -139,6 +165,9 @@ async fn publication(State(policy): State<Arc<Policy>>, headers: HeaderMap) -> R
     }
 }
 async fn ready(State(policy): State<Arc<Policy>>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if policy.approved.load(Ordering::SeqCst) {
+        assert_eq!(headers[PUBLISH_INTENT], INTENT);
+    }
     assert_eq!(headers["x-website-protocol-version"], "1");
     assert_eq!(headers["x-dash-service-authorization"], format!("Bearer {SECRET}"));
     assert_eq!(headers["authorization"], "Bearer owner-token");
@@ -180,10 +209,15 @@ async fn ready(State(policy): State<Arc<Policy>>, headers: HeaderMap, Json(body)
     }
 }
 async fn website_metadata(
+    State(policy): State<Arc<Policy>>,
     Path(site): Path<String>,
     axum::extract::RawQuery(query): axum::extract::RawQuery,
     headers: HeaderMap,
 ) -> Response {
+    if policy.approved.load(Ordering::SeqCst) {
+        assert_eq!(headers[PUBLISH_INTENT], INTENT);
+        assert_eq!(headers["x-website-protocol-version"], "1");
+    }
     assert_eq!(query.as_deref(), Some("include=branches"));
     assert!(!headers.contains_key("x-dash-service-authorization"));
     if headers.get("authorization").and_then(|v| v.to_str().ok()) != Some("Bearer owner-token") {
@@ -203,6 +237,9 @@ async fn selected(
     axum::extract::RawQuery(query): axum::extract::RawQuery,
     headers: HeaderMap,
 ) -> Response {
+    if policy.approved.load(Ordering::SeqCst) {
+        assert_eq!(headers[PUBLISH_INTENT], INTENT);
+    }
     assert_eq!(query.as_deref(), Some("branch=main"));
     assert_eq!(headers["x-website-protocol-version"], "1");
     assert_eq!(headers["x-dash-service-authorization"], format!("Bearer {SECRET}"));
@@ -213,6 +250,9 @@ async fn selected(
     }))).into_response()
 }
 async fn recovery(State(policy): State<Arc<Policy>>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if policy.approved.load(Ordering::SeqCst) {
+        assert_eq!(headers[PUBLISH_INTENT], INTENT);
+    }
     assert_eq!(headers["x-website-protocol-version"], "1");
     assert_eq!(headers["x-dash-service-authorization"], format!("Bearer {SECRET}"));
     assert_eq!(headers["authorization"], "Bearer owner-token");
@@ -245,6 +285,8 @@ impl Fixture {
     async fn with_provider(limits: crate::limits::Limits, provider: Arc<crate::provider::Provider>) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let policy = Arc::new(Policy {
+            approved: AtomicBool::new(false),
+            bound_upload: Mutex::new(None),
             storage_policy: Mutex::new(None),
             denied: AtomicBool::new(false),
             generation: AtomicU64::new(0),
@@ -298,6 +340,16 @@ impl Fixture {
             server,
             client: reqwest::Client::builder().default_headers(HeaderMap::from_iter([(axum::http::HeaderName::from_static("x-website-protocol-version"), axum::http::HeaderValue::from_static("1"))])).build().unwrap(),
         }
+    }
+    fn approve(&mut self) {
+        self.policy.approved.store(true, Ordering::SeqCst);
+        self.client = reqwest::Client::builder()
+            .default_headers(HeaderMap::from_iter([
+                ("x-website-protocol-version".parse().unwrap(), "1".parse().unwrap()),
+                (PUBLISH_INTENT.parse().unwrap(), INTENT.parse().unwrap()),
+            ]))
+            .build()
+            .unwrap();
     }
     fn url(&self, path: &str) -> String {
         format!("{}/v1/websites/example/uploads{path}", self.origin)

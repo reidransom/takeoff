@@ -91,6 +91,7 @@ pub async fn plan(
     let wanted = session.record.read().await.request.files.clone();
     let sources = sources(&state, &session.binding, &wanted, &session.upload_id).await?;
     let record = session.record.write().await;
+    state.recheck_upload(&headers, &session).await?;
     session.open(&record)?;
     let payload = session.build()?;
     let mut dirty_dirs: HashMap<(u64, u64), File> = HashMap::new();
@@ -171,6 +172,7 @@ pub async fn plan(
 
     let post_started = Instant::now();
     let mut record = session.record.write().await;
+    state.recheck_upload(&headers, &session).await?;
     session.open(&record)?;
     let mut next: Option<upload_sessions::Record> = None;
     let mut checked_keys = Vec::with_capacity(probe_results.len());

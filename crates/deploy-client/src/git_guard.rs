@@ -1,13 +1,40 @@
-//! Pre-deploy Git safety checks for `takeoff push --verify-git`.
+//! Pre-deploy Git safety checks for preparation and push.
 use crate::PushError;
 use std::{path::Path, process::Command};
 
 fn run_git(cwd: &Path, args: &[&str]) -> Result<std::process::Output, PushError> {
     Command::new("git")
+        .env_remove("R2WARE_PUBLISH_INTENT")
         .args(args)
         .current_dir(cwd)
         .output()
         .map_err(|e| PushError::new("git", format!("failed to run git: {e}")))
+}
+
+/// Compare Git's effective origin with the configured Dash destination before
+/// giving the service either half of the one-time credential.
+pub(crate) fn verify_destination(origin: &str, site: &str) -> Result<(), PushError> {
+    let mismatch = || PushError::new("git", "One-time publication requires the same HTTPS Dash origin and /git/<site>.git repository");
+    let dash = reqwest::Url::parse(origin).map_err(|_| mismatch())?;
+    let output = run_git(Path::new("."), &["remote", "get-url", "--all", "origin"])?;
+    let raw = std::str::from_utf8(&output.stdout).map_err(|_| mismatch())?;
+    let raw = raw.strip_suffix('\n').unwrap_or(raw);
+    let repo = reqwest::Url::parse(raw).map_err(|_| mismatch())?;
+    let path = format!("git/{site}.git");
+    if !output.status.success()
+        || dash.scheme() != "https"
+        || repo.origin() != dash.origin()
+        || raw.chars().any(|c| c.is_control() || c.is_whitespace())
+        || raw.contains(['@', '?', '#', '\\'])
+        || !raw.split_once("://").is_some_and(|(_, rest)| {
+            rest.split_once('/').is_some_and(|(host, suffix)| {
+                !host.is_empty() && suffix == path
+            })
+        })
+    {
+        return Err(mismatch());
+    }
+    Ok(())
 }
 
 fn short_sha(sha: &str) -> &str {
@@ -71,6 +98,10 @@ pub fn verify(cwd: &Path, expected_branch: &str) -> Result<(), PushError> {
     let local_sha = local_sha.trim();
     if local_sha.is_empty() || !local_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(PushError::new("git", "invalid commit SHA from git rev-parse HEAD"));
+    }
+
+    if std::env::var_os("PFLY_REVISION").is_some_and(|expected| expected != local_sha) {
+        return Err(PushError::new("git", "HEAD does not match PFLY_REVISION"));
     }
 
     let remote_ref = format!("refs/heads/{expected_branch}");

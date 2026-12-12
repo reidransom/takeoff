@@ -1137,3 +1137,96 @@ async fn plan_reuses_multichunk_file_and_fails_closed_on_corrupted_file() {
     )
     .await;
 }
+
+#[tokio::test]
+async fn one_approval_covers_plan_transfer_restart_lost_reply_and_recovery() {
+    let provider = ProviderFixture::for_object(false, "example/test/assets-rev/asset.bin").await;
+    let mut f = Fixture::with_provider(Default::default(), provider.provider.clone()).await;
+    f.approve();
+    let value = single_request(false, b"abc");
+    let site = format!("{}/v1/websites/example", f.origin);
+    assert_eq!(
+        f.client.get(site).bearer_auth("owner-token").send().await.unwrap().status(),
+        StatusCode::OK
+    );
+    assert_eq!(inspect_assets(&f, &value).await.status(), StatusCode::OK);
+    assert!(f.policy.bound_upload.lock().unwrap().is_none());
+
+    let created = create_value(&f, &value).await;
+    let id = created["upload_id"].as_str().unwrap();
+    let op = created["operation_id"].as_str().unwrap();
+    let entry = created["inventory"]["cdn_blobs"][0]["entry_id"].as_str().unwrap();
+    assert_eq!(f.policy.bound_upload.lock().unwrap().as_ref(), Some(&json!(id)));
+    code(
+        f.client.post(f.url("")).bearer_auth("owner-token").json(&value).send().await.unwrap(),
+        StatusCode::FORBIDDEN, "deploy_forbidden",
+    ).await;
+    assert_eq!(mutation(&f, id, "plan").await.status(), StatusCode::OK);
+    upload(&f, id).await;
+    let asset = format!("/{id}/assets/{entry}/single");
+    assert_eq!(asset_part(&f, &asset, "abc").await.status(), StatusCode::NO_CONTENT);
+    assert!(provider.object_is(b"abc"));
+    let record = f.directory.path().join(format!("sessions/{id}/record.json"));
+    let persisted = std::fs::read_to_string(record).unwrap();
+    for secret in [INTENT, "owner-token", SECRET] {
+        assert!(!persisted.contains(secret));
+    }
+    f.restart().await;
+    f.policy.publish_success.store(true, Ordering::SeqCst);
+    f.policy.lose_publish_response.store(true, Ordering::SeqCst);
+    for action in ["finalize", "finalize", "recover"] {
+        let result: Value = mutation(&f, id, action).await.json().await.unwrap();
+        let publication = &result["publication"];
+        assert_eq!(publication["result"], "succeeded");
+        assert_eq!(publication["deploy_id"], id);
+        assert_eq!(publication["operation_id"], op);
+        assert!(!result.to_string().contains(INTENT));
+    }
+    assert_eq!(f.policy.publishes.lock().unwrap().len(), 1);
+    assert_eq!(f.policy.ack_reads.load(Ordering::SeqCst), 2);
+    assert_eq!(f.policy.recoveries.lock().unwrap()[0]["deploy_id"], id);
+}
+
+#[tokio::test]
+async fn approved_upload_rejects_changed_or_missing_metadata_and_expiry_during_lock_wait() {
+    let mut f = Fixture::new(Default::default()).await;
+    f.approve();
+    let created = f.create().await;
+    let id = created["upload_id"].as_str().unwrap();
+    f.restart().await;
+    let path = f.url(&format!("/{id}"));
+    let status = || reqwest::Client::new().get(&path)
+        .header("x-website-protocol-version", "1")
+        .bearer_auth("owner-token");
+    for request in [status(), status().header(PUBLISH_INTENT, upload_sessions::uuid())] {
+        code(request.send().await.unwrap(), StatusCode::FORBIDDEN, "deploy_forbidden").await;
+    }
+    for request in [
+        status().header(PUBLISH_INTENT, "bad"),
+        status().header(PUBLISH_INTENT, INTENT).header(PUBLISH_INTENT, INTENT),
+    ] {
+        code(request.send().await.unwrap(), StatusCode::UNPROCESSABLE_ENTITY, "invalid_request").await;
+    }
+    code(
+        f.client.get(&path).bearer_auth("substituted").send().await.unwrap(),
+        StatusCode::FORBIDDEN, "deploy_forbidden",
+    ).await;
+
+    let session = f.boundary.sessions.get("example", id).await.unwrap();
+    let gate = session.active_writes.write().await;
+    let before = f.policy.seen.lock().unwrap().len();
+    let put = f.client.put(format!("{path}/files/public/index.html"))
+        .bearer_auth("owner-token").body("abc");
+    let pending = tokio::spawn(put.send());
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while f.policy.seen.lock().unwrap().len() == before {
+            tokio::task::yield_now().await;
+        }
+    }).await.unwrap();
+    f.policy.denied.store(true, Ordering::SeqCst);
+    drop(gate);
+    code(pending.await.unwrap().unwrap(), StatusCode::UNAUTHORIZED, "invalid_token").await;
+    assert_eq!(f.policy.seen.lock().unwrap().len(), before + 2);
+    assert!(!f.directory.path().join(format!("sites/example/builds/{id}/public/index.html")).exists());
+    assert!(f.policy.publishes.lock().unwrap().is_empty());
+}

@@ -44,9 +44,9 @@ pub(crate) fn attach_retry_after(
     response
 }
 
-pub async fn observe(state: &Boundary, record: &Record, response: &mut Value) -> Option<u64> {
+pub async fn observe(state: &Boundary, headers: &HeaderMap, record: &Record, response: &mut Value) -> Option<u64> {
     if record.submission_started {
-        match state.dash.publication(record).await {
+        match state.dash.publication(headers, record).await {
             Ok(Some(observed)) => {
                 response["publication"] =
                     serde_json::to_value(observed.publication).expect("publication serialization");
@@ -66,7 +66,7 @@ async fn submit(
     let snapshot = session.record.read().await.clone();
     if snapshot.submission_started {
         let publish_started = Instant::now();
-        let observed = state.dash.publication(&snapshot).await;
+        let observed = state.dash.publication(headers, &snapshot).await;
         timing.record("dash_publish", publish_started.elapsed());
         match observed {
             Ok(Some(observed)) => {
@@ -115,7 +115,7 @@ async fn submit(
         }
         Err(error) => {
             let observe_started = Instant::now();
-            let observed = state.dash.publication(&snapshot).await;
+            let observed = state.dash.publication(headers, &snapshot).await;
             timing.record("dash_publish", observe_started.elapsed());
             if let Ok(Some(observed)) = observed {
                 return Ok((
@@ -157,7 +157,7 @@ pub async fn finalize(
         let mut timing = ServerTiming::new();
         let result = async {
             let seal_started = Instant::now();
-            let sealed = crate::build_completion::finalize(&state, &session).await;
+            let sealed = crate::build_completion::finalize(&state, &session, &headers).await;
             timing.record("seal", seal_started.elapsed());
             sealed?;
             let (publication, retry_after) = submit(&state, &headers, &session, &mut timing).await?;
@@ -213,7 +213,7 @@ pub async fn recover(
             let mut response = view(&session, &record)?;
             server_timing::record("storage", storage_started.elapsed());
             let observe_started = Instant::now();
-            let retry_after = observe(&state, &record, &mut response).await;
+            let retry_after = observe(&state, &headers, &record, &mut response).await;
             server_timing::record("dash_publish", observe_started.elapsed());
             let pending =
                 response["publication"].get("result").and_then(Value::as_str) == Some("pending");

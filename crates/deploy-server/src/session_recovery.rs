@@ -155,6 +155,9 @@ fn validate_record(id: &str, record: &mut Record) -> std::result::Result<(), &'s
         || !valid_uuid(&record.operation_id)
         || record.operation_id == id
         || record.submission_started && record.state != UploadState::Completed
+        || b.intent_digest.as_ref().is_some_and(|digest| {
+            b.branch != "main" || deploy_core::validate_digest(digest).is_err()
+        })
         || b.user_id == 0
         || b.website_id == 0
         || b.user_id > MAX_SAFE_INTEGER

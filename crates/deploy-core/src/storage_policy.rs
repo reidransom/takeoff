@@ -79,7 +79,7 @@ pub(crate) fn validate_basename(name: &str) -> Result<(), PathError> {
     Ok(())
 }
 
-fn public_prefix_path(value: &str) -> Result<Cow<'_, str>, PathError> {
+pub(crate) fn public_prefix_path(value: &str) -> Result<Cow<'_, str>, PathError> {
     let invalid = PathError("invalid canonical CDN base URL");
     // Inspect the original path, not a URL parser's dot-normalized path.
     let (scheme, rest) = value.split_once("://").ok_or(invalid)?;

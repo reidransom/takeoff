@@ -64,13 +64,12 @@ pub async fn inspect(
     bytes: std::result::Result<Bytes, axum::extract::rejection::BytesRejection>,
 ) -> Result<Response> {
     let auth_started = Instant::now();
-    let credential = Dash::client_header(&headers)?;
     let (mut request, a, _, id) = state
         .upload_request(&headers, &website, bytes, Action::Inspect)
         .await?;
     let inventory = prepare_inventory(&website, &id, &mut request, &a.storage_policy)
         .map_err(|_| Error::invalid())?;
-    let response = state
+    let manifest = state
         .dash
         .client
         .get(
@@ -79,9 +78,8 @@ pub async fn inspect(
                 .origin
                 .join(&format!("api/v1/sites/{website}/manifest"))
                 .map_err(|_| Error::unavailable())?,
-        )
-        .header("authorization", credential)
-        .header("x-website-protocol-version", "1")
+        );
+    let response = Dash::client_request(manifest, &headers)?
         .header(
             "x-dash-service-authorization",
             &state.dash.service_authorization,
@@ -105,6 +103,7 @@ pub async fn inspect(
         return Err(Error::unavailable());
     }
     let binding = Binding {
+        intent_digest: None,
         user_id: a.user_id,
         website_id: a.website_id,
         website,

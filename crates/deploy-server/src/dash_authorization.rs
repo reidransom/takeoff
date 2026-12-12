@@ -1,7 +1,8 @@
 use crate::boundary_error::{Error, Result};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use deploy_core::{boundary::*, validate_site};
-use reqwest::{redirect::Policy, Client, Url};
+use reqwest::{redirect::Policy, Client, RequestBuilder, Url};
+use sha2::{Digest, Sha256};
 use std::{
     path::PathBuf,
     time::Duration,
@@ -104,14 +105,43 @@ impl Dash {
         }
         Ok(())
     }
+    // Only the digest survives a request. Dash validates the session (including
+    // refreshed tokens) and atomically binds the actual upload and operation IDs.
+    pub fn intent_digest(headers: &HeaderMap) -> Result<Option<String>> {
+        Ok(Self::intent(headers)?.map(|v| format!("{:x}", Sha256::digest(v.as_bytes()))))
+    }
+    fn intent(headers: &HeaderMap) -> Result<Option<HeaderValue>> {
+        let mut values = headers.get_all(PUBLISH_INTENT).iter();
+        let Some(mut intent) = values.next().cloned() else {
+            return Ok(None);
+        };
+        if values.next().is_some()
+            || !intent.to_str().is_ok_and(deploy_core::publication::canonical_uuid)
+        {
+            return Err(Error::invalid());
+        }
+        intent.set_sensitive(true);
+        Ok(Some(intent))
+    }
+    pub(crate) fn client_request(
+        request: RequestBuilder,
+        headers: &HeaderMap,
+    ) -> Result<RequestBuilder> {
+        let mut request = request
+            .header("authorization", Self::client_header(headers)?)
+            .header("x-website-protocol-version", "1");
+        if let Some(intent) = Self::intent(headers)? {
+            request = request.header(PUBLISH_INTENT, intent);
+        }
+        Ok(request)
+    }
     /// Read existing owner-scoped website metadata with the client credential only.
     pub async fn website(&self, headers: &HeaderMap, website: &str) -> Result<serde_json::Value> {
-        let credential = Self::client_header(headers)?;
         validate_site(website).map_err(|_| Error::invalid())?;
-        let mut response = self.client
+        let request = self.client
             .get(self.origin.join(&format!("api/v1/sites/{website}?include=branches"))
-                .map_err(|_| Error::unavailable())?)
-            .header("authorization", credential)
+                .map_err(|_| Error::unavailable())?);
+        let mut response = Self::client_request(request, headers)?
             .send().await.map_err(|_| Error::unavailable())?;
         let status = response.status();
         if response.content_length().is_some_and(|n| n > 65536) {
@@ -208,7 +238,9 @@ impl Dash {
         deploy_id: &str,
         action: Action,
     ) -> Result<Authorization> {
-        let credential = Self::client_header(headers)?;
+        if headers.contains_key(PUBLISH_INTENT) && branch != "main" {
+            return Err(Error::invalid());
+        }
         validate_site(website).map_err(|_| Error::invalid())?;
         if !deploy_core::publication::canonical_uuid(deploy_id) {
             return Err(Error::invalid());
@@ -219,15 +251,14 @@ impl Dash {
             branch: branch.into(),
             deploy_id: deploy_id.into(),
         };
-        let mut response = self
+        let post = self
             .client
             .post(
                 self.origin
                     .join(&format!("api/v1/sites/{website}/authorize"))
                     .map_err(|_| Error::unavailable())?,
-            )
-            .header("authorization", credential)
-            .header("x-website-protocol-version", "1")
+            );
+        let mut response = Self::client_request(post, headers)?
             .header(
                 "x-dash-service-authorization",
                 self.service_authorization.clone(),

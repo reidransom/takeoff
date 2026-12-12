@@ -75,6 +75,8 @@ async fn handle(State(objects): State<Objects>, request: Request) -> AxumRespons
     assert!(!url.as_str().contains(ACCESS));
     assert!(!url.as_str().contains(SECRET));
     assert!(!parts.headers.contains_key("cookie"));
+    assert!(!parts.headers.contains_key(deploy_core::boundary::PUBLISH_INTENT));
+    assert_eq!(parts.headers.get_all("authorization").iter().count(), 1);
     assert!(!parts
         .headers
         .keys()

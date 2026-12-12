@@ -1,8 +1,8 @@
 # Deploy an existing project with Takeoff
 
 Takeoff deploys built static files to an existing external-build website in
-Dash. Build your project, create the website, and enable its target before
-deploying.
+Dash. Create the website and enable its target before deploying. Takeoff can
+also prepare a missing `preview` target on the first share.
 
 ## Install
 
@@ -76,6 +76,21 @@ Use their canonical CDN URLs in your pages. If your pages expect the original
 paths, pass `takeoff --no-cdn` for both previews and pushes. Site-local files
 cannot exceed 16 MiB.
 
+## Prepare a Git deployment
+
+Run `takeoff prepare-deploy --verify-git` before building or calling
+`takeoff cdn-url`. Preparation checks the configured site and branch, requires
+an enabled default `main`, and creates only a missing `preview`. Other branches
+must already exist. A retry reads the target again. Neither `cdn-url` nor
+`site-status` provisions a target.
+
+After building and rewriting assets, run `takeoff push --json --verify-git`.
+Both Git checks require a clean checkout at the current origin tip. For pFly,
+Takeoff also checks `PFLY_REVISION`, `PFLY_BRANCH`, `PFLY_ENVIRONMENT` and the
+confirmed live `PFLY_TARGET_URL` when provided. The upload and final activation
+each recheck the pFly destination and checkout. Preparation grants no additional
+publication permissions.
+
 ## Optional overrides
 
 CLI options override the selected `[takeoff.<environment>]` in `project.toml`,
@@ -143,5 +158,20 @@ A successful push prints `published`. Later pushes upload only missing content.
 Files you remove disappear from the new release. Everything in the output
 directory becomes public, so keep credentials, logs, and private configuration
 elsewhere.
+
+## One-time live approval
+
+For a one-time `pfly publish`, Takeoff uses the existing Git session for the
+same HTTPS Dash origin and `/git/<site>.git` repository. An API key selected
+by `api_key_env`, `DASH_API_TOKEN` or the credentials file blocks this flow.
+Keep `R2WARE_PUBLISH_INTENT` local to the approved deployment process. pFly
+supplies the live branch, target URL and revision for that process.
+
+If the result is uncertain, inspect the original operation with
+`takeoff status --publication <operation-id>` before starting another upload.
+Within the original approval environment, `takeoff status --upload <upload-id>`
+and `takeoff recover --upload <upload-id>` use the same Git session and
+transfer. If approval expired or was denied, check the current release before
+confirming a fresh `pfly publish` plan.
 
 See [USAGE.md](USAGE.md) for CDN routing, rollback, and recovery.
