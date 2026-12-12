@@ -1,0 +1,30 @@
+name: Tag merged pull requests
+
+# Forgejo receives PR events and mirrors pushed tags to GitHub.
+on:
+  pull_request_target:
+    types: [closed]
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  tag:
+    if: >-
+      github.server_url != 'https://github.com' &&
+      github.event.pull_request.merged == true &&
+      github.event.pull_request.base.ref == 'main'
+    runs-on: ${{ vars.DOCKER_RUNNER || 'takeoff-docker' }}
+    steps:
+      # Run only main's script, never a PR head. Use the release credential
+      # so the tag push can also start the existing Forgejo workflows.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.RELEASE_TOKEN }}
+      - name: Tag the merged commit
+        env:
+          MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+        run: bash tools/tag_merge.sh "$MERGE_SHA"
