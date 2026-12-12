@@ -4,10 +4,37 @@ use std::{path::Path, process::Command};
 
 fn run_git(cwd: &Path, args: &[&str]) -> Result<std::process::Output, PushError> {
     Command::new("git")
+        .env_remove("R2WARE_PUBLISH_INTENT")
         .args(args)
         .current_dir(cwd)
         .output()
         .map_err(|e| PushError::new("git", format!("failed to run git: {e}")))
+}
+
+/// Compare Git's effective origin with the configured Dash destination before
+/// giving the service either half of the one-time credential.
+pub(crate) fn verify_destination(origin: &str, site: &str) -> Result<(), PushError> {
+    let mismatch = || PushError::new("git", "One-time publication requires the same HTTPS Dash origin and /git/<site>.git repository");
+    let dash = reqwest::Url::parse(origin).map_err(|_| mismatch())?;
+    let output = run_git(Path::new("."), &["remote", "get-url", "--all", "origin"])?;
+    let raw = std::str::from_utf8(&output.stdout).map_err(|_| mismatch())?;
+    let raw = raw.strip_suffix('\n').unwrap_or(raw);
+    let repo = reqwest::Url::parse(raw).map_err(|_| mismatch())?;
+    let path = format!("git/{site}.git");
+    if !output.status.success()
+        || dash.scheme() != "https"
+        || repo.origin() != dash.origin()
+        || raw.chars().any(|c| c.is_control() || c.is_whitespace())
+        || raw.contains(['@', '?', '#', '\\'])
+        || !raw.split_once("://").is_some_and(|(_, rest)| {
+            rest.split_once('/').is_some_and(|(host, suffix)| {
+                !host.is_empty() && suffix == path
+            })
+        })
+    {
+        return Err(mismatch());
+    }
+    Ok(())
 }
 
 fn short_sha(sha: &str) -> &str {

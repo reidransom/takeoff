@@ -159,4 +159,19 @@ Files you remove disappear from the new release. Everything in the output
 directory becomes public, so keep credentials, logs, and private configuration
 elsewhere.
 
+## One-time live approval
+
+For a one-time `pfly publish`, Takeoff uses the existing Git session for the
+same HTTPS Dash origin and `/git/<site>.git` repository. An API key selected
+by `api_key_env`, `DASH_API_TOKEN` or the credentials file blocks this flow.
+Keep `R2WARE_PUBLISH_INTENT` local to the approved deployment process. pFly
+supplies the live branch, target URL and revision for that process.
+
+If the result is uncertain, inspect the original operation with
+`takeoff status --publication <operation-id>` before starting another upload.
+Within the original approval environment, `takeoff status --upload <upload-id>`
+and `takeoff recover --upload <upload-id>` use the same Git session and
+transfer. If approval expired or was denied, check the current release before
+confirming a fresh `pfly publish` plan.
+
 See [USAGE.md](USAGE.md) for CDN routing, rollback, and recovery.

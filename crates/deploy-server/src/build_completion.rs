@@ -55,7 +55,11 @@ fn complete_inputs(session: &Session, record: &Record) -> Result<()> {
     }
     Ok(())
 }
-pub async fn finalize(state: &Boundary, session: &Session) -> Result<()> {
+pub async fn finalize(
+    state: &Boundary,
+    session: &Session,
+    headers: &axum::http::HeaderMap,
+) -> Result<()> {
     // This gate drains file/provider writers and excludes cleanup while sealing.
     let mut record = session.record.write().await;
     if record.state == UploadState::Completed {
@@ -63,6 +67,7 @@ pub async fn finalize(state: &Boundary, session: &Session) -> Result<()> {
         let _drain = session.active_writes.write().await;
         return Ok(());
     }
+    state.recheck_upload(headers, session).await?;
     let root = session.build()?;
     if record.state != UploadState::Finalizing {
         session.open(&record)?;

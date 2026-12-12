@@ -142,6 +142,7 @@ pub async fn single(
     let provider_started = Instant::now();
     let reusable = state.provider.reusable(&blob).await?;
     server_timing::record("provider", provider_started.elapsed());
+    state.recheck_upload(&headers, &session).await?;
     if reusable {
         let storage_started = Instant::now();
         checkpoint(&session, &mut record, i, Operation::Available)?;
@@ -206,6 +207,7 @@ pub async fn part(
         let provider_started = Instant::now();
         let reusable = state.provider.reusable(&blob).await?;
         server_timing::record("provider", provider_started.elapsed());
+        state.recheck_upload(&headers, &session).await?;
         if reusable {
             let storage_started = Instant::now();
             checkpoint(&session, &mut record, i, Operation::Available)?;
@@ -248,6 +250,7 @@ pub async fn part(
         return Err(Error::conflict("provider_unresolved"));
     };
     let provider_started = Instant::now();
+    state.recheck_upload(&headers, &session).await?;
     etags[part_index] = state
         .provider
         .part(&blob, &upload_id, number, temp.file, &payload)
@@ -311,6 +314,7 @@ pub async fn complete(
     // upload, or our own completion may have succeeded without a response.
     let provider_started = Instant::now();
     let reusable = state.provider.reusable(&blob).await?;
+    state.recheck_upload(&headers, &session).await?;
     if reusable {
         state.provider.abort(&blob, &upload_id).await?;
         server_timing::record("provider", provider_started.elapsed());

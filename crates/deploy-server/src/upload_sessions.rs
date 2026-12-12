@@ -42,6 +42,8 @@ pub enum UploadState {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Binding {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent_digest: Option<String>,
     pub user_id: u64,
     pub website_id: u64,
     pub website: String,
@@ -163,6 +165,7 @@ impl Sessions {
         website: &str,
         mut request: UploadRequest,
         authorization: Authorization,
+        intent_digest: Option<String>,
         upload_id: String,
         bytes: u64,
     ) -> Result<Arc<Session>> {
@@ -201,6 +204,7 @@ impl Sessions {
             manifest_id: manifest_digest(&inventory.manifest),
             build_identity: crate::build_paths::allocate(&self.sites, website, &upload_id)?,
             binding: Binding {
+                intent_digest,
                 user_id: authorization.user_id,
                 website_id: authorization.website_id,
                 website: website.into(),

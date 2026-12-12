@@ -166,6 +166,7 @@ fn git_credential_r2ware_token(origin: &str, mode: TokenMode) -> Result<Option<S
     };
     if mode == TokenMode::ReadOnly {
         let status = match Command::new(GIT_CREDENTIAL_HELPER)
+            .env_remove("R2WARE_PUBLISH_INTENT")
             .args(["whoami", "--json", &normalized.origin])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -180,6 +181,7 @@ fn git_credential_r2ware_token(origin: &str, mode: TokenMode) -> Result<Option<S
         }
     }
     let mut child = match Command::new(GIT_CREDENTIAL_HELPER)
+        .env_remove("R2WARE_PUBLISH_INTENT")
         .arg("get")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -206,6 +208,19 @@ fn git_credential_r2ware_token(origin: &str, mode: TokenMode) -> Result<Option<S
     parse_credential_password(&output.stdout)
 }
 
+/// An approval belongs to the existing Git session. Never fall back to an
+/// interactive login or silently override a configured higher-priority key.
+pub(crate) fn approved_token(api_key_env: Option<&str>, origin: &str) -> Result<String, String> {
+    if api_key_env.is_some()
+        || std::env::var_os("DASH_API_TOKEN").is_some()
+        || load()?.api_key.is_some()
+    {
+        return Err("One-time publication requires the approved Git session. Remove api_key_env, DASH_API_TOKEN and the Dash credentials file API key before retrying.".into());
+    }
+    git_credential_r2ware_token(origin, TokenMode::ReadOnly)?
+        .ok_or_else(|| "Approved Git session unavailable. Sign in again and confirm a fresh pfly publish plan.".into())
+}
+
 /// Resolve an optional Dash token for `origin`, returning `Ok(None)` when unauthenticated.
 ///
 /// Precedence:
@@ -219,6 +234,9 @@ pub fn optional_token_for_origin(
     mode: TokenMode,
 ) -> Result<Option<String>, String> {
     if let Some(name) = api_key_env {
+        if name == "R2WARE_PUBLISH_INTENT" {
+            return Err("A publication intent cannot be used as an API key".into());
+        }
         let mut bytes = name.bytes();
         if !bytes
             .next()

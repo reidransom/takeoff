@@ -237,13 +237,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         Command::CdnUrl(args) => {
             let c = args.connection.resolve(&cwd)?;
-            let branches = operations::branches(
+            let cdn_base_url = deploy_client::prepare::cdn_url(
                 &c.url,
                 &c.site,
+                &c.branch,
                 c.api_key_env.as_deref(),
-                c.target.as_deref(),
             )?;
-            let cdn_base_url = operations::branch_cdn_url(&branches, &c.branch)?;
             if args.json {
                 #[derive(serde::Serialize)]
                 struct CdnUrlJson<'a> {

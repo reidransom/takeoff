@@ -1,6 +1,6 @@
 //! Exact deployment targets, independent of the fallback selection used by site-status.
 use crate::{
-    credentials::{self, TokenMode},
+    credentials::TokenMode,
     endpoint::{self, Endpoint},
     git_guard,
     operations::{branch_cdn_url, list_branches, ExternalBranchSummary, ExternalBranches},
@@ -77,6 +77,16 @@ impl<'a> Expected<'a> {
         }))
     }
 
+    pub(crate) fn is_live(&self) -> bool {
+        self.branch == "main"
+            && self.target.as_ref().is_some_and(|url| url.scheme() == "https")
+            && env::var("PFLY_REVISION").is_ok_and(|id| {
+                matches!(id.len(), 40 | 64)
+                    && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                    && id.bytes().any(|b| b != b'0')
+            })
+    }
+
     pub(crate) fn verify_write(
         &self,
         client: &Client,
@@ -87,7 +97,7 @@ impl<'a> Expected<'a> {
         if default_branch != "main" {
             return Err(invalid_target());
         }
-        let dash = Endpoint::dash(self.url, daemon.site, daemon.token)?;
+        let dash = daemon.dash_for_upload(self.url)?;
         let branches = list_branches(client, &dash)?;
         let selected = exact_target(&branches, self.branch, self.target.as_ref())?;
         if destination(selected_url)? != destination(&selected.url)? {
@@ -168,9 +178,7 @@ pub fn prepare_deploy(
         Ok(())
     };
     verify()?;
-    let token = credentials::token_for_origin(api_key_env, url, TokenMode::Interactive)
-        .map_err(|e| PushError::new("credentials", e))?;
-    let dash = Endpoint::dash(url, site, &token)?;
+    let dash = Endpoint::publication(url, site, branch, api_key_env, TokenMode::Interactive, false)?;
     let client = endpoint::client()?;
     let mut branches = list_branches(&client, &dash)?;
     live_branch(&branches)?;
@@ -200,4 +208,19 @@ pub fn prepare_deploy(
         return Err(invalid_target());
     }
     Ok(())
+}
+
+/// Resolve the CDN using the very same approval and target as preflight.
+pub fn cdn_url(
+    url: &str,
+    site: &str,
+    branch: &str,
+    api_key_env: Option<&str>,
+) -> Result<String, PushError> {
+    let dash = Endpoint::publication(url, site, branch, api_key_env, TokenMode::ReadOnly, false)?;
+    let branches = list_branches(&endpoint::client()?, &dash)?;
+    if let Some(expected) = Expected::from_env(url, branch)? {
+        exact_target(&branches, branch, expected.target.as_ref())?;
+    }
+    branch_cdn_url(&branches, branch)
 }

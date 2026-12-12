@@ -160,7 +160,7 @@ async fn completion_rejects_changed_inventory_hardlinks_and_substituted_builds()
                 .unwrap();
             }
         }
-        assert!(crate::build_completion::finalize(&f.boundary, &session)
+        assert!(crate::build_completion::finalize(&f.boundary, &session, &HeaderMap::new())
             .await
             .is_err());
         assert!(!session.record.read().await.submission_started);

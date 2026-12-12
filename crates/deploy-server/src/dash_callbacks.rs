@@ -189,18 +189,17 @@ impl Dash {
         url: Url,
         headers: Option<&HeaderMap>,
     ) -> Result<RequestBuilder> {
-        let mut request = self
+        let request = self
             .client
             .request(method, url)
-            .header("x-website-protocol-version", "1")
             .header(
                 "x-dash-service-authorization",
                 self.service_authorization.clone(),
             );
-        if let Some(headers) = headers {
-            request = request.header("authorization", Self::client_header(headers)?);
+        match headers {
+            Some(headers) => Self::client_request(request, headers),
+            None => Ok(request.header("x-website-protocol-version", "1")),
         }
-        Ok(request)
     }
 
     pub async fn publish(
@@ -235,11 +234,13 @@ impl Dash {
         })
     }
 
-    /// Service-only observation of the original operation; never repairs state.
-    pub async fn publication(&self, record: &Record) -> Result<Option<DashPublication>> {
+    /// Ordinary observations are service-only. Approved uploads also need
+    /// the same client session and intent, even when observing a lost reply.
+    pub async fn publication(&self, headers: &HeaderMap, record: &Record) -> Result<Option<DashPublication>> {
         let url = self.publication_url(record, &format!("publications/{}", record.operation_id))?;
+        let client = record.binding.intent_digest.as_ref().map(|_| headers);
         let meta =
-            bounded_response_meta(self.publication_request(Method::GET, url, None)?).await?;
+            bounded_response_meta(self.publication_request(Method::GET, url, client)?).await?;
         if meta.status == StatusCode::NOT_FOUND
             && safe_denial(meta.status, &meta.bytes)
                 .is_some_and(|e| e.body.code == "operation_not_found")

@@ -88,10 +88,8 @@ fn once(
         reader.set_limit(slice.length);
     }
     let complete = Arc::new(AtomicBool::new(slice.length == 0));
-    let response = client
-        .put(endpoint.route(&slice.route))
-        .bearer_auth(endpoint.token)
-        .header("X-Website-Protocol-Version", "1")
+    let response = endpoint
+        .put(client, &slice.route)
         .header("content-type", "application/octet-stream")
         .body(Body::sized(
             Reader {

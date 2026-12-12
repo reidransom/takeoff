@@ -867,6 +867,55 @@ mod git_credential_r2ware_tests {
     }
 
     #[test]
+    fn one_time_publication_requires_the_matching_live_origin_and_existing_git_session() {
+        let fixture = Fixture::new("success");
+        let home = fixture.home.path();
+        let intent = "32317240-4c86-4a90-beb2-b2d5edf55617";
+        let path = write_mock_helper(home, r#"#!/bin/sh
+test -z "$R2WARE_PUBLISH_INTENT" || exit 7
+echo "$@" >> calls
+exit 1
+"#);
+        for args in [
+            vec!["init", "-q"],
+            vec!["remote", "add", "origin", "https://dash.test/git/site.git"],
+        ] {
+            assert!(Command::new("git").current_dir(home).args(args).status().unwrap().success());
+        }
+        let invoke = |site: &str, url: &str| {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_takeoff"));
+            cmd.current_dir(home).env_clear().env("HOME", home).env("PATH", &path)
+                .env("R2WARE_PUBLISH_INTENT", intent)
+                .env("PFLY_BRANCH", "main").env("PFLY_ENVIRONMENT", "live")
+                .env("PFLY_REVISION", "a".repeat(40))
+                .env("PFLY_TARGET_URL", "https://live.example.org")
+                .args(["cdn-url", "--site", site, "--branch", "main", "--url", url]);
+            cmd
+        };
+        let rejected = |cmd: &mut Command, expected: &str| {
+            let result = cmd.output().unwrap();
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            assert!(!result.status.success() && result.stdout.is_empty());
+            assert!(stderr.contains(expected), "{stderr}");
+            for secret in [intent, "file-token", "api-token"] {
+                assert!(!stderr.contains(secret));
+            }
+        };
+        let valid = || invoke("site", "https://dash.test");
+        rejected(&mut invoke("site", "https://other.test"), "same HTTPS Dash");
+        rejected(&mut invoke("other", "https://dash.test"), "same HTTPS Dash");
+        rejected(valid().env_remove("PFLY_TARGET_URL"), "original live");
+        rejected(valid().env("R2WARE_PUBLISH_INTENT", "malformed"), "original live");
+        rejected(&mut valid(), "approved Git session");
+        std::fs::remove_file(home.join(".config/dash/credentials.toml")).unwrap();
+        rejected(valid().env("DASH_API_TOKEN", "api-token"), "approved Git session");
+        rejected(valid().args(["--api-key-env", "MY_TOKEN"]), "approved Git session");
+        assert!(!home.join("calls").exists());
+        rejected(&mut valid(), "Git session unavailable");
+        assert_eq!(std::fs::read_to_string(home.join("calls")).unwrap(), "whoami --json https://dash.test\n");
+    }
+
+    #[test]
     fn explicit_api_key_env_never_falls_back_to_git_credential_r2ware() {
         let fixture = Fixture::new("success");
         std::fs::remove_file(fixture.home.path().join(".config/dash/credentials.toml")).unwrap();
