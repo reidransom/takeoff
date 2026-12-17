@@ -120,7 +120,7 @@ pub(crate) fn validate_manifest_inventory(manifest: &BoundaryManifest) -> Result
     for (private, files) in [(false, &manifest.files), (true, &manifest.private_files)] {
         let mut prior: Option<&str> = None;
         let mut prior_alias: Option<&str> = None;
-        if private && files.len() > 100 {
+        if private && files.iter().filter(|f| f.path.starts_with("_emails/")).count() > 100 {
             return Err(PathError("too many private inputs"));
         }
         for file in files {
@@ -129,7 +129,8 @@ pub(crate) fn validate_manifest_inventory(manifest: &BoundaryManifest) -> Result
                 || prior.is_some_and(|p| p >= file.path.as_str()
                     || file.path.strip_prefix(p).is_some_and(|rest| rest.starts_with('/')))
             { return Err(PathError("invalid manifest inventory")); }
-            if private {
+            crate::boundary::check_page_role(&file.path, private)?;
+            if private && !crate::boundary::private_page_path(&file.path) {
                 let name = file.path.strip_prefix("_emails/")
                     .ok_or(PathError("invalid private input path"))?;
                 let alias = name.strip_suffix(".html").or_else(|| name.strip_suffix(".mjml"))

@@ -265,6 +265,8 @@ fn rejects_unsafe_paths_and_cross_role_directory_collisions() {
         "_emails",
         "_emails/body.html",
         "nested/_emails/body.html",
+        "private/guests/plan.pdf",
+        "Private/lost",
     ] {
         assert!(
             prepare(&mut request(vec![asset(path, 3)])).is_err(),

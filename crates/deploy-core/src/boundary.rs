@@ -103,6 +103,27 @@ impl From<&UploadFile> for BoundaryFile {
     }
 }
 
+/// The first segment is reserved even when a CDN selector overlaps it.
+pub fn private_page_path(path: &str) -> bool {
+    path.split('/').next().is_some_and(|part| part.eq_ignore_ascii_case("private"))
+}
+
+pub(crate) fn check_page_role(path: &str, private: bool) -> Result<(), PathError> {
+    if !private_page_path(path) {
+        return Ok(());
+    }
+    let valid = private && path.starts_with("private/") && path.split('/').skip(1).all(|part| {
+        !matches!(part, "" | "_emails" | "_redirects")
+            && !part.starts_with('.')
+            && !part.contains(['%', '?', '#', ':'])
+            && !part.bytes().any(|b| b.is_ascii_control())
+    });
+    if !valid {
+        return Err(PathError("invalid private page path or role"));
+    }
+    Ok(())
+}
+
 pub fn validate_upload(site: &str, request: &mut UploadRequest) -> Result<u64, PathError> {
     validate_site(site)?;
     crate::validate_branch(&request.branch)?;
@@ -114,6 +135,7 @@ pub fn validate_upload(site: &str, request: &mut UploadRequest) -> Result<u64, P
     let mut sizes = BTreeMap::new();
     let mut bytes = 0u64;
     for f in &request.files {
+        check_page_role(&f.path, f.role == FileRole::Private)?;
         validate_digest(&f.sha256)?;
         if f.size > MAX_SITE_FILE_BYTES {
             return Err(PathError("oversized site file"));

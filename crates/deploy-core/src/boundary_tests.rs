@@ -140,3 +140,42 @@ fn branch_identity_and_revision_are_digest_inputs_not_aliases() {
         "522923944c7bbb794324ddc20a0c64e58547eb415e6ce90be7c12e71174816d0");
     assert!(strict_json::<BoundaryManifest>(original).is_err());
 }
+
+#[test]
+fn private_pages_have_distinct_roots_and_no_email_quota() {
+    let mut request = UploadRequest {
+        version: 1,
+        branch: "main".into(),
+        checksum: false,
+        files: vec![
+            file(FileRole::Private, "_emails/receipt.html"),
+            file(FileRole::Private, "private/staff/index.html"),
+            file(FileRole::Private, "private/guests/index.html"),
+            file(FileRole::Private, "private/guests/files/plan.pdf"),
+            file(FileRole::Public, "privateer/index.html"),
+        ],
+        cdn_blobs: vec![],
+    };
+    let id = "7ce8d243-dbad-4e16-85ba-4c0ff94527f9";
+    validate_upload("example", &mut request).unwrap();
+    let manifest = upload_manifest("example", id, &request);
+    assert_eq!(manifest.private_files.len(), 4);
+    crate::inspection::validate_manifest_inventory(&manifest).unwrap();
+    assert_eq!(manifest_digest(&manifest), "ecc417a77353c6f59225bcb30b6a72f91b3130a33def62abce03884dddf6257b");
+    for i in 0..101 {
+        request.files.push(file(FileRole::Private, &format!("private/guests/{i}.html")));
+    }
+    validate_upload("example", &mut request).unwrap();
+    crate::inspection::validate_manifest_inventory(&upload_manifest("example", id, &request)).unwrap();
+    for (role, name) in [
+        (FileRole::Public, "private/staff/report"),
+        (FileRole::Private, "Private/staff/data"),
+        (FileRole::Private, "private/staff/.env"),
+        (FileRole::Private, "private/a/%2F"),
+        (FileRole::Private, "private/guests/_emails/receipt.html"),
+    ] {
+        request.files = vec![file(role, name)];
+        assert!(validate_upload("example", &mut request).is_err());
+        assert!(crate::inspection::validate_manifest_inventory(&upload_manifest("example", id, &request)).is_err());
+    }
+}

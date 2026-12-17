@@ -1,6 +1,6 @@
 use crate::{PushError, PushOptions};
 use deploy_core::{
-    boundary::{validate_upload, FileRole, UploadFile, UploadRequest},
+    boundary::{private_page_path, validate_upload, FileRole, UploadFile, UploadRequest},
     transfer::{AssetUpload, PART_BYTES},
     validate_relative_path, MAX_SITE_FILE_BYTES,
 };
@@ -132,11 +132,14 @@ pub(crate) fn scan(directory: &Path, options: &PushOptions) -> Result<UploadRequ
             ));
         }
         let path = wire_path(relative)?;
-        // Private email input never becomes public/CDN, even for a broad CDN prefix.
-        let private = path == "_emails" || path.starts_with("_emails/");
+        // Classify protected files before any configured CDN prefix can select them.
+        let private = private_page_path(&path) || path == "_emails" || path.starts_with("_emails/");
         let cdn = !private && options.cdn_prefixes.iter().any(|p| path.starts_with(p));
         let (source, size) = open(entry.path()).map_err(|e| PushError::new(relative, e))?;
         if !cdn && size > MAX_SITE_FILE_BYTES {
+            if private {
+                return Err(PushError::new(relative, "private file exceeds 16 MiB"));
+            }
             return Err(PushError::new(relative, "file exceeds 16 MiB and is outside every --cdn-prefix; add a matching --cdn-prefix"));
         }
         if cdn {
@@ -208,6 +211,51 @@ mod tests {
             assert!(scan(root.path(), &options).is_err());
         }
     }
+    #[test]
+    fn private_tree_overrides_cdn_prefixes_and_obeys_site_size_limit() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let options = PushOptions {
+            site: "site".into(),
+            branch: "main".into(),
+            cdn_prefixes: vec!["private".into(), "private/guests/files/".into()],
+            checksum: false,
+            concurrency: 1,
+            api_key_env: None,
+            target: None,
+            timings: false,
+        };
+        let private = [
+            "private/guests/files/guide.pdf",
+            "private/guests/index.html",
+            "private/index.html",
+            "private/staff/index.html",
+        ];
+        for path in private.into_iter().chain(["privateer/logo.png"]) {
+            let file = dir.join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, path).unwrap();
+        }
+        let pdf = File::create(dir.join(private[0])).unwrap();
+        pdf.set_len(MAX_SITE_FILE_BYTES).unwrap();
+        let request = scan(dir, &options).unwrap();
+        assert_eq!(request.cdn_blobs.len(), 1);
+        assert_eq!(request.cdn_blobs[0].path, "privateer/logo.png");
+        assert_eq!(request.files.len(), private.len());
+        for (file, path) in request.files.iter().zip(private) {
+            assert_eq!(file.role, FileRole::Private);
+            assert_eq!(file.path, path);
+        }
+
+        pdf.set_len(MAX_SITE_FILE_BYTES + 1).unwrap();
+        let error = scan(dir, &options).unwrap_err().to_string();
+        assert!(error.contains("private file exceeds 16 MiB"));
+        pdf.set_len(0).unwrap();
+        // Invalid private paths must fail preflight instead of entering another role.
+        std::fs::write(dir.join("private/guests/_redirects"), "invalid").unwrap();
+        assert!(scan(dir, &options).is_err());
+    }
+
     #[test]
     fn oversized_files_require_explicit_asset_scope() {
         let root = tempfile::tempdir().unwrap();

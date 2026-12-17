@@ -112,6 +112,7 @@ fn valid_content_type(value: &str) -> bool {
 pub(crate) fn validate_assets(assets: &[AssetUpload], checksum: bool) -> Result<(), PathError> {
     let mut basenames = BTreeSet::new();
     for asset in assets {
+        crate::boundary::check_page_role(&asset.path, false)?;
         if asset.path.split('/').any(|part| part == "_emails") {
             return Err(PathError("private input cannot be CDN content"));
         }
