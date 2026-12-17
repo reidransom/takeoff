@@ -1230,3 +1230,70 @@ async fn approved_upload_rejects_changed_or_missing_metadata_and_expiry_during_l
     assert!(!f.directory.path().join(format!("sites/example/builds/{id}/public/index.html")).exists());
     assert!(f.policy.publishes.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn private_page_resume_and_reuse_never_touch_public_storage() {
+    let provider = ProviderFixture::for_object(true, "example/test/assets-rev/plan.pdf").await;
+    let mut f = Fixture::with_provider(Default::default(), provider.provider.clone()).await;
+    let path = "private/guests/files/plan.pdf";
+    let mut inventory = request();
+    let file = json!({"role":"private","path":path,"size":3,
+                      "sha256":format!("{:x}",Sha256::digest(b"pdf"))});
+    inventory["files"].as_array_mut().unwrap().push(file.clone());
+    for role in ["public", "cdn"] {
+        let mut wrong = inventory.clone();
+        if role == "cdn" {
+            wrong["files"].as_array_mut().unwrap().pop();
+            wrong["cdn_blobs"] = json!([{"path":path,"size":3,"content_type":"application/pdf"}]);
+        } else {
+            wrong["files"][2]["role"] = json!(role);
+        }
+        let result = f.client.post(f.url("")).bearer_auth("owner-token")
+            .json(&wrong).send().await.unwrap();
+        assert!(result.status().is_client_error());
+    }
+    let initial = create_value(&f, &inventory).await;
+    let id = initial["upload_id"].as_str().unwrap();
+    upload(&f, id).await;
+    code(mutation(&f, id, "finalize").await, StatusCode::CONFLICT, "transfer_incomplete").await;
+    f.restart().await;
+    for (role, data, accepted) in [
+        ("public", "pdf", false), ("private", "bad", false), ("private", "pdf", true)
+    ] {
+        let response = f.client.put(f.url(&format!("/{id}/files/{role}/{path}")))
+            .bearer_auth("owner-token").body(data).send().await.unwrap();
+        assert_eq!(response.status() == StatusCode::NO_CONTENT, accepted);
+    }
+    let result: Value = mutation(&f, id, "finalize").await.json().await.unwrap();
+    assert_eq!(result["state"], "completed", "{result}");
+    let root = f.directory.path().join("sites/example/builds").join(id);
+    let manifest: Value = serde_json::from_slice(&std::fs::read(root.join("release.json")).unwrap()).unwrap();
+    assert_eq!(manifest["private_files"][1]["path"], path);
+    assert_eq!(manifest["private_files"][1]["sha256"], file["sha256"]);
+    assert_eq!(std::fs::read(root.join(path)).unwrap(), b"pdf");
+    assert_eq!(root.join(path).metadata().unwrap().permissions().mode() & 0o777, 0o440);
+    assert!(!root.join("public/private").exists());
+    let next = create_value(&f, &inventory).await;
+    let id = next["upload_id"].as_str().unwrap();
+    let warm: Value = mutation(&f, id, "plan").await.json().await.unwrap();
+    assert_eq!(warm["missing_files"], json!([]));
+    assert!(provider.methods().is_empty());
+}
+
+#[tokio::test]
+async fn private_only_site_keeps_an_empty_public_root() {
+    let f = Fixture::new(Default::default()).await;
+    let mut inventory = request();
+    inventory["files"].as_array_mut().unwrap().remove(0);
+    inventory["files"][0]["path"] = json!("private/team/index.html");
+    let created = create_value(&f, &inventory).await;
+    let id = created["upload_id"].as_str().unwrap();
+    let result = f.client.put(f.url(&format!("/{id}/files/private/private/team/index.html")))
+        .bearer_auth("owner-token").body("def").send().await.unwrap();
+    assert_eq!(result.status(), StatusCode::NO_CONTENT);
+    let result: Value = mutation(&f, id, "finalize").await.json().await.unwrap();
+    assert_eq!(result["state"], "completed");
+    let root = f.directory.path().join("sites/example/builds").join(id);
+    assert_eq!(std::fs::read_dir(root.join("public")).unwrap().count(), 0);
+    assert_eq!(std::fs::read(root.join("private/team/index.html")).unwrap(), b"def");
+}

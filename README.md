@@ -76,6 +76,20 @@ Use their canonical CDN URLs in your pages. If your pages expect the original
 paths, pass `takeoff --no-cdn` for both previews and pushes. Site-local files
 cannot exceed 16 MiB.
 
+## Publish PIN-protected pages
+
+Place protected output in `private/<group>/` beneath your build directory.
+For example, `_site/private/guests/index.html` and
+`_site/private/guests/files/schedule.pdf` belong to the same group. Publish
+using the usual command and manage PINs in Dash. A group without a PIN stays
+locked. The root index and files directly in `private/` have no visitor group.
+
+These files use the existing private transfer role. The daemon stores them
+outside `public/` and never sends them to the CDN, even when a CDN prefix
+overlaps. The 16 MiB local file limit applies. Exclude private entries from
+public discovery files during the site build and keep private files out of
+asset preparation. Use matching client, daemon and Dash builds.
+
 ## Prepare a Git deployment
 
 Run `takeoff prepare-deploy --verify-git` before building or calling
