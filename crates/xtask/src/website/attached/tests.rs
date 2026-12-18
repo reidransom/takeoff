@@ -132,7 +132,7 @@ fn prepared(root: &Path) -> AttachedRun {
     write_private(&args.descriptor, &descriptor.to_string());
     write_private(&root.join("token"), "private-token\n");
     let releases = listing(&descriptor, &inspection(&descriptor)["selection"]);
-    script(&args.client, &format!("test \"$1\" = releases\ntest -n \"$DASH_API_TOKEN\"\nprintf '%s\\n' '{releases}'"));
+    script(&args.client, &format!("test \"$1\" = releases\ntest -n \"$TAKEOFF_API_TOKEN\"\nprintf '%s\\n' '{releases}'"));
     let overmind = root.join("overmind");
     write_private(
         &root.join("inspection.json"),
@@ -141,7 +141,7 @@ fn prepared(root: &Path) -> AttachedRun {
     // Use a path relative to the command's recorded checkout, not PATH mutation in concurrent tests.
     script(
         &overmind,
-        "test \"${DASH_API_TOKEN-unset}\" = unset\ntest \"$1\" = run\ncat inspection.json",
+        "test \"${TAKEOFF_API_TOKEN-unset}\" = unset\ntest \"$1\" = run\ncat inspection.json",
     );
     let mut run = AttachedRun::new(args).unwrap();
     run.overmind = overmind;
@@ -573,7 +573,16 @@ fn command_environment_uses_verified_ca_no_proxy_and_scoped_authentication() {
     let mut run = prepared(temporary.path());
     run.token = "private-token".into();
     let check = temporary.path().join("environment");
-    script(&check,"test \"${HTTP_PROXY-unset}\" = unset\ntest \"${https_proxy-unset}\" = unset\ntest \"$REQUESTS_CA_BUNDLE\" = /etc/ssl/certs/ca-certificates.crt\ntest \"$SSL_CERT_FILE\" = \"$REQUESTS_CA_BUNDLE\"\ntest \"$AWS_CA_BUNDLE\" = \"$REQUESTS_CA_BUNDLE\"\nprintf '%s' \"${DASH_API_TOKEN-unset}\"");
+    script(
+        &check,
+        r#"test "${HTTP_PROXY-unset}" = unset
+test "${https_proxy-unset}" = unset
+test "$REQUESTS_CA_BUNDLE" = /etc/ssl/certs/ca-certificates.crt
+test "$SSL_CERT_FILE" = "$REQUESTS_CA_BUNDLE"
+test "$AWS_CA_BUNDLE" = "$REQUESTS_CA_BUNDLE"
+test "${DASH_API_TOKEN-unset}" = unset
+printf '%s' "${TAKEOFF_API_TOKEN-unset}""#,
+    );
     let argv = vec![check.display().to_string()];
     assert_eq!(
         run.command(&argv, temporary.path(), false).unwrap(),
@@ -714,7 +723,7 @@ fn test_config_preflight_launches_original_inspector_without_overmind_or_dotenv(
     fs::create_dir_all(temporary.path().join(".venv/bin")).unwrap();
     script(
         &temporary.path().join(".venv/bin/python"),
-        "test \"$1\" = \"$PWD/scripts/setup_takeoff_e2e.py\"\ntest \"$2\" = inspect\ntest \"$5\" = --database\ntest \"$6\" = dashdb_test_takeoff_boundary_owned\ntest \"${DASH_API_TOKEN-unset}\" = unset\ncat inspection.json",
+        "test \"$1\" = \"$PWD/scripts/setup_takeoff_e2e.py\"\ntest \"$2\" = inspect\ntest \"$5\" = --database\ntest \"$6\" = dashdb_test_takeoff_boundary_owned\ntest \"${TAKEOFF_API_TOKEN-unset}\" = unset\ncat inspection.json",
     );
     script(&run.overmind, "touch overmind-called\nexit 9");
     run.execute().unwrap();

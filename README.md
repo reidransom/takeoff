@@ -27,16 +27,19 @@ On Windows (x86-64 or ARM64), extract `takeoff.exe` from the matching
 
 ## Deploy
 
-Create `~/.config/dash/credentials.toml` with an API key for the website owner
-or an authorized superuser:
+Set `TAKEOFF_API_TOKEN` to an API key for the website owner or an authorized
+superuser. Use your CI secret store or enter the token in Bash without
+putting it in your shell history.
 
-```toml
-api_endpoint = "https://r2ware.dev/api/v1"
-api_key = "your-api-key"
+```bash
+read -rsp 'Takeoff API token: ' TAKEOFF_API_TOKEN
+echo
+export TAKEOFF_API_TOKEN
 ```
 
-Keep credentials outside your project's public output. Restrict access with
-`chmod 600 ~/.config/dash/credentials.toml`.
+If you're upgrading, rename `DASH_API_TOKEN` to `TAKEOFF_API_TOKEN`.
+Takeoff no longer reads `~/.config/dash/credentials.toml`. Move any custom
+`api_endpoint` to the target's `url` or use `--url`, omitting `/api/v1`.
 
 For a project with built output in `_site/`:
 
@@ -62,7 +65,7 @@ Without project configuration, the defaults are:
 
 | Setting | Default | Command-line override |
 | --- | --- | --- |
-| Dash URL | Credential `api_endpoint`, or `https://r2ware.dev` if unset | `--url https://dash.example` |
+| Takeoff URL | `https://r2ware.dev` | `--url https://dash.example` |
 | Website | Current working directory name, such as `my-project` | `--site existing-site` |
 | Target / branch | `default` / current Git branch | `--target dev` / `--branch preview` |
 | Source directory | `./_site` | `--directory ./dist` or positional `./dist` |
@@ -206,9 +209,11 @@ Use `--branch` or the table's `branch` outside Git or in detached HEAD.
 The obsolete `[tool.takeoff]` namespace is rejected.
 
 When using the example dev table, set `DEV_API_TOKEN` to that instance's API
-key. A configured `api_key_env` must name a valid token variable. Without it,
-Takeoff checks `DASH_API_TOKEN`, the credentials file and then
-`git-credential-r2ware`. Keep secrets out of `project.toml` and built output.
+key. The `--api-key-env NAME` option overrides the target's `api_key_env`.
+Either selection requires a valid token in that variable. Otherwise Takeoff
+checks `TAKEOFF_API_TOKEN`, then `git-credential-r2ware`. A global token
+applies to every server, including `--url` overrides and dry runs. Keep
+secrets out of `project.toml` and built output.
 
 A successful push prints `published`. Later pushes upload only missing content.
 Files you remove disappear from the new release. Everything in the output
@@ -219,7 +224,7 @@ elsewhere.
 
 For a one-time `pfly publish`, Takeoff uses the existing Git session for the
 same HTTPS Dash origin and `/git/<site>.git` repository. An API key selected
-by `api_key_env`, `DASH_API_TOKEN` or the credentials file blocks this flow.
+by `--api-key-env`, `api_key_env` or `TAKEOFF_API_TOKEN` blocks this flow.
 Keep `R2WARE_PUBLISH_INTENT` local to the approved deployment process. pFly
 supplies the live branch, target URL and revision for that process.
 

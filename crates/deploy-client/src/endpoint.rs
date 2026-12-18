@@ -46,7 +46,7 @@ impl<'a> Endpoint<'a> {
             return Err(PushError::new("endpoint", "use an HTTPS service origin (loopback HTTP permitted), without credentials, query or fragment; /v0 is unsupported"));
         }
         if token.is_empty() || token.len() > 8192 || !token.bytes().all(|b| b.is_ascii_graphic()) {
-            return Err(PushError::new("credentials", "Dash API key required: set DASH_API_TOKEN or api_key in ~/.config/dash/credentials.toml"));
+            return Err(PushError::new("credentials", "A valid Takeoff API token is required"));
         }
         url.set_path("/");
         let origin = url.as_str().trim_end_matches('/');

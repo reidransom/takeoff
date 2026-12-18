@@ -344,7 +344,7 @@ fn push_json_emits_single_line_contract_for_live_and_preview_and_empty_stdout_on
 
     // 1. `takeoff push --json` on default branch (`main`) -> environment == "live"
     let output = takeoff_cmd(work.path(), work.path())
-        .env("DASH_API_TOKEN", "test-token")
+        .env("TAKEOFF_API_TOKEN", "test-token")
         .args([
             "push",
             "--url",
@@ -384,7 +384,7 @@ fn push_json_emits_single_line_contract_for_live_and_preview_and_empty_stdout_on
 
     // 2. Root `takeoff --json` on non-default branch (`preview`) -> environment == "preview"
     let output = takeoff_cmd(work.path(), work.path())
-        .env("DASH_API_TOKEN", "test-token")
+        .env("TAKEOFF_API_TOKEN", "test-token")
         .args([
             "--url",
             &server.origin,
@@ -414,7 +414,7 @@ fn push_json_emits_single_line_contract_for_live_and_preview_and_empty_stdout_on
 
     // 3. Plaintext push without `--json` preserves existing format
     let output = takeoff_cmd(work.path(), work.path())
-        .env("DASH_API_TOKEN", "test-token")
+        .env("TAKEOFF_API_TOKEN", "test-token")
         .args([
             "push",
             "--url",
@@ -438,7 +438,7 @@ fn push_json_emits_single_line_contract_for_live_and_preview_and_empty_stdout_on
         ..Default::default()
     });
     let output = takeoff_cmd(work.path(), work.path())
-        .env("DASH_API_TOKEN", "test-token")
+        .env("TAKEOFF_API_TOKEN", "test-token")
         .args([
             "push",
             "--url",
@@ -518,7 +518,7 @@ fn push_verify_git_guards_real_repo_before_network_and_allows_synced_push() {
     let (_root, work) = setup_git_repo();
     let server = MockServer::start(ServerConfig::default());
     let output = takeoff_cmd(&work, &work)
-        .env("DASH_API_TOKEN", "test-token")
+        .env("TAKEOFF_API_TOKEN", "test-token")
         .args([
             "push",
             "--url",
@@ -546,7 +546,7 @@ fn push_verify_git_guards_real_repo_before_network_and_allows_synced_push() {
     let assert_rejected_before_network = |dir: &Path, extra_args: &[&str], expected_err: &str| {
         let server = MockServer::start(ServerConfig::default());
         let mut cmd = takeoff_cmd(dir, dir);
-        cmd.env("DASH_API_TOKEN", "test-token").args([
+        cmd.env("TAKEOFF_API_TOKEN", "test-token").args([
             "push",
             "--url",
             &server.origin,
@@ -584,7 +584,7 @@ fn push_verify_git_guards_real_repo_before_network_and_allows_synced_push() {
         // Without `--verify-git`, dirty tree still deploys normally
         let server = MockServer::start(ServerConfig::default());
         let output = takeoff_cmd(&dir, &dir)
-            .env("DASH_API_TOKEN", "test-token")
+            .env("TAKEOFF_API_TOKEN", "test-token")
             .args([
                 "push",
                 "--url",
@@ -646,7 +646,7 @@ fn cdn_url_command_returns_branch_specific_urls_and_enforces_validation() {
 
     // `main` bare output (single trailing newline)
     let output = takeoff_cmd(work.path(), work.path())
-        .env("DASH_API_TOKEN", "test-token")
+        .env("TAKEOFF_API_TOKEN", "test-token")
         .args([
             "cdn-url",
             "--url",
@@ -670,7 +670,7 @@ fn cdn_url_command_returns_branch_specific_urls_and_enforces_validation() {
 
     // `preview` bare output and `--json` output
     let output = takeoff_cmd(work.path(), work.path())
-        .env("DASH_API_TOKEN", "test-token")
+        .env("TAKEOFF_API_TOKEN", "test-token")
         .args([
             "cdn-url",
             "--url",
@@ -689,7 +689,7 @@ fn cdn_url_command_returns_branch_specific_urls_and_enforces_validation() {
     );
 
     let output = takeoff_cmd(work.path(), work.path())
-        .env("DASH_API_TOKEN", "test-token")
+        .env("TAKEOFF_API_TOKEN", "test-token")
         .args([
             "cdn-url",
             "--url",
@@ -721,7 +721,7 @@ fn cdn_url_command_returns_branch_specific_urls_and_enforces_validation() {
         ("nonexistent", "not configured"),
     ] {
         let output = takeoff_cmd(work.path(), work.path())
-            .env("DASH_API_TOKEN", "test-token")
+            .env("TAKEOFF_API_TOKEN", "test-token")
             .args([
                 "cdn-url",
                 "--url",
@@ -747,7 +747,7 @@ fn cdn_url_command_returns_branch_specific_urls_and_enforces_validation() {
         ..Default::default()
     });
     let output = takeoff_cmd(work.path(), work.path())
-        .env("DASH_API_TOKEN", "test-token")
+        .env("TAKEOFF_API_TOKEN", "test-token")
         .args([
             "cdn-url",
             "--url",
@@ -827,7 +827,7 @@ fn site_status_merges_local_preview_selects_branches_and_degrades_gracefully() {
 
     // 1. Pipe `jigyll status --json` into `--local-preview -` (no Git repo, no --branch -> selects `preview` fallback)
     let mut child = takeoff_cmd(work.path(), work.path())
-        .env("DASH_API_TOKEN", "test-token")
+        .env("TAKEOFF_API_TOKEN", "test-token")
         .args([
             "site-status",
             "--url",
@@ -886,7 +886,7 @@ fn site_status_merges_local_preview_selects_branches_and_degrades_gracefully() {
     // 2. Matching current non-default branch (`staging`) selects it and omits null `deployed_at`;
     //    omitting `--local-preview` omits `local_preview` key.
     let output = takeoff_cmd(work.path(), work.path())
-        .env("DASH_API_TOKEN", "test-token")
+        .env("TAKEOFF_API_TOKEN", "test-token")
         .args([
             "site-status",
             "--url",
@@ -917,7 +917,7 @@ fn site_status_merges_local_preview_selects_branches_and_degrades_gracefully() {
     let preview_file = work.path().join("preview.json");
     std::fs::write(&preview_file, r#"{"running":true,"url":"http://127.0.0.1:4000/"}"#).unwrap();
     let output = takeoff_cmd(work.path(), work.path())
-        .env("DASH_API_TOKEN", "test-token")
+        .env("TAKEOFF_API_TOKEN", "test-token")
         .args([
             "site-status",
             "--url",
@@ -1006,7 +1006,7 @@ fn site_status_merges_local_preview_selects_branches_and_degrades_gracefully() {
     let closed_origin = format!("http://{}", closed_listener.local_addr().unwrap());
     drop(closed_listener);
     let output = takeoff_cmd(work.path(), work.path())
-        .env("DASH_API_TOKEN", "test-token")
+        .env("TAKEOFF_API_TOKEN", "test-token")
         .args([
             "site-status",
             "--url",
@@ -1034,7 +1034,7 @@ fn site_status_merges_local_preview_selects_branches_and_degrades_gracefully() {
     // 6. Invalid `--local-preview` JSON fails cleanly with empty stdout and stderr error
     for bad in ["not-json", "{}", r#"{"running":"true"}"#] {
         let mut child = takeoff_cmd(work.path(), work.path())
-            .env("DASH_API_TOKEN", "test-token")
+            .env("TAKEOFF_API_TOKEN", "test-token")
             .args([
                 "site-status",
                 "--url",
@@ -1078,7 +1078,7 @@ fn deployment(work: &Path, origin: &str, command: &str, branch: &str) -> Command
         .unwrap();
     assert!(head.status.success());
     let mut cmd = takeoff_cmd(work, work);
-    cmd.env("DASH_API_TOKEN", "test-token")
+    cmd.env("TAKEOFF_API_TOKEN", "test-token")
         .env(
             "PFLY_REVISION",
             String::from_utf8(head.stdout).unwrap().trim(),
@@ -1187,7 +1187,7 @@ fn prepare_never_creates_on_unknown_list_role_mismatch_or_missing_custom_target(
             ..Default::default()
         });
         let out = takeoff_cmd(work.path(), work.path())
-            .env("DASH_API_TOKEN", "test-token")
+            .env("TAKEOFF_API_TOKEN", "test-token")
             .args([
                 "prepare-deploy",
                 "--site",
@@ -1209,7 +1209,7 @@ fn prepare_never_creates_on_unknown_list_role_mismatch_or_missing_custom_target(
     }
     let stopped = MockServer::start(ServerConfig::default()).origin.clone();
     let out = takeoff_cmd(work.path(), work.path())
-        .env("DASH_API_TOKEN", "test-token")
+        .env("TAKEOFF_API_TOKEN", "test-token")
         .args([
             "prepare-deploy",
             "--url",

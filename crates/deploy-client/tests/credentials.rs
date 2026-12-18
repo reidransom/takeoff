@@ -29,7 +29,6 @@ struct Fixture {
 impl Fixture {
     fn new(fault: &'static str) -> Self {
         let home = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(home.path().join(".config/dash")).unwrap();
         std::fs::create_dir_all(home.path().join("_site/_emails")).unwrap();
         std::fs::create_dir_all(home.path().join("_site/assets")).unwrap();
         std::fs::write(home.path().join("_site/index.html"), "public").unwrap();
@@ -42,11 +41,6 @@ impl Fixture {
         } else {
             format!("http://{}", listener.local_addr().unwrap())
         };
-        std::fs::write(
-            home.path().join(".config/dash/credentials.toml"),
-            format!("api_endpoint = {origin}/api/v1\napi_key = file-token\n"),
-        )
-        .unwrap();
         let done = Arc::new(AtomicBool::new(false));
         let calls = Arc::new(Mutex::new(Vec::new()));
         let (pending_tx, pending) = mpsc::channel();
@@ -92,12 +86,12 @@ impl Fixture {
                 let expected_token = match fault {
                     "environment" => "environment-token",
                     "alternate" | "integrated" => "alternate-token",
-                    _ => "file-token",
+                    _ => "test-token",
                 };
                 assert!(headers.contains(&format!("authorization: bearer {expected_token}\r\n")));
                 assert!(headers.contains("x-website-protocol-version: 1\r\n"));
                 assert!(!headers.contains("x-takeoff-service"));
-                assert!(!bytes.windows(10).any(|s| s == b"file-token"));
+                assert!(!bytes.windows(expected_token.len()).any(|s| s == expected_token.as_bytes()));
                 let payload = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
                 let route = first
                     .split_whitespace()
@@ -294,6 +288,8 @@ impl Fixture {
             .current_dir(self.home.path())
             .env_clear()
             .env("HOME", self.home.path())
+            .env("TAKEOFF_API_TOKEN", "test-token")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("PATH", std::env::var_os("PATH").unwrap());
         command
     }
@@ -342,7 +338,7 @@ fn real_cli_requires_committed_publication_and_never_calls_provider_urls() {
         let fixture = Fixture::new(fault);
         let mut command = fixture.command();
         if fault == "environment" {
-            command.env("DASH_API_TOKEN", "environment-token");
+            command.env("TAKEOFF_API_TOKEN", "environment-token");
         }
         let output = command.output().unwrap();
         assert_eq!(
@@ -355,7 +351,7 @@ fn real_cli_requires_committed_publication_and_never_calls_provider_urls() {
         if fault == "branch_unavailable" { assert!(stderr.contains("branch_unavailable") && stderr.contains("unknown_branch")); }
         let stdout = String::from_utf8_lossy(&output.stdout);
         if fault == "revoked" { assert!(stderr.contains("invalid_token")); assert!(!fixture.calls.lock().unwrap().iter().any(|(r,_)| r.contains(&format!("/uploads/{UPLOAD}")) && r.starts_with("GET "))); }
-        assert!(!stderr.contains("file-token") && !stdout.contains("file-token"));
+        assert!(!stderr.contains("test-token") && !stdout.contains("test-token"));
         assert!(!stderr.contains("environment-token") && !stdout.contains("environment-token"));
         if output.status.success() {
             for expected in ["site: site", "branch: main", "release: 7", "https://actual.example.test:8444/"] {
@@ -467,10 +463,43 @@ fn real_cli_routes_multipart_by_entry_id_in_both_checksum_modes() {
     }
 }
 #[test]
+fn legacy_dash_settings_cannot_supply_a_token_or_override_the_default_url() {
+    let fixture = Fixture::new("success");
+    let dir = fixture.home.path().join(".config/dash");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("credentials.toml");
+    std::fs::write(
+        &file,
+        format!("api_endpoint = {}/api/v1\napi_key = test-token\n", fixture.origin),
+    )
+    .unwrap();
+    let mut cmd = fixture.command_for(Some("releases"));
+    cmd.env_remove("TAKEOFF_API_TOKEN")
+        .env("PATH", fixture.home.path());
+    for old_env in [None, Some("test-token")] {
+        if let Some(token) = old_env {
+            cmd.env("DASH_API_TOKEN", token);
+        }
+        let out = cmd.output().unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("TAKEOFF_API_TOKEN"));
+        assert!(fixture.calls.lock().unwrap().is_empty());
+    }
+    // A broken file must not interfere with endpoint resolution either.
+    std::fs::write(file, "invalid legacy credentials").unwrap();
+    let out = fixture.project_command()
+        .env_remove("TAKEOFF_API_TOKEN")
+        .env("PATH", fixture.home.path())
+        .args(["releases", "--site", "site", "--branch", "main"])
+        .output().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("TAKEOFF_API_TOKEN"));
+}
+
+#[test]
 fn missing_credentials_and_v0_are_rejected_before_network() {
     for mode in ["missing", "empty", "v0", "invalid"] {
         let mut fixture = Fixture::new("success");
-        std::fs::remove_file(fixture.home.path().join(".config/dash/credentials.toml")).unwrap();
         if mode == "v0" {
             fixture.origin.push_str("/v0");
         }
@@ -478,8 +507,10 @@ fn missing_credentials_and_v0_are_rejected_before_network() {
             fixture.origin = "http://remote.invalid".into();
         }
         let mut command = fixture.command();
-        if mode != "missing" {
-            command.env("DASH_API_TOKEN", if mode == "empty" { "" } else { "token" });
+        if mode == "missing" {
+            command.env_remove("TAKEOFF_API_TOKEN").env("PATH", fixture.home.path());
+        } else {
+            command.env("TAKEOFF_API_TOKEN", if mode == "empty" { "" } else { "token" });
         }
         let output = command.output().unwrap();
         assert!(!output.status.success());
@@ -528,7 +559,7 @@ bucket_key_prefix = "unauthorized/hint/"
         .env_clear()
         .env("HOME", fixture.home.path())
         .env("PATH", std::env::var_os("PATH").unwrap())
-        .env("DASH_API_TOKEN", "wrong-default-token")
+        .env("TAKEOFF_API_TOKEN", "wrong-default-token")
         .args(["--target", "dev"]);
     // A selected token is still required, regardless of offline CDN hints.
     let missing = command.output().unwrap();
@@ -557,21 +588,13 @@ bucket_key_prefix = "unauthorized/hint/"
 #[test]
 fn project_environment_selects_auth_for_push_dry_run_and_releases() {
     for operation in ["push", "dry-run", "releases"] {
-        for (target, configured, default_token) in [
-            ("default", "dev", true),
-            ("dev", "dev", true),
-            ("default", "default", true),
-            ("dev", "default", true),
-            ("default", "dev", false),
-            ("dev", "default", false),
+        for (target, configured) in [
+            ("default", "dev"),
+            ("dev", "dev"),
+            ("default", "default"),
+            ("dev", "default"),
         ] {
-            let fixture = Fixture::new(if target == configured {
-                "alternate"
-            } else if default_token {
-                "environment"
-            } else {
-                "success"
-            });
+            let fixture = Fixture::new(if target == configured { "alternate" } else { "success" });
             std::fs::write(
                 fixture.home.path().join("project.toml"),
                 format!(
@@ -592,9 +615,6 @@ fn project_environment_selects_auth_for_push_dry_run_and_releases() {
             command
                 .args(["--target", target])
                 .env("TAKEOFF_DEV_TOKEN", "alternate-token");
-            if default_token {
-                command.env("DASH_API_TOKEN", "environment-token");
-            }
             if operation == "dry-run" {
                 command.arg("--dry-run");
             }
@@ -615,7 +635,7 @@ fn project_environment_selects_auth_for_push_dry_run_and_releases() {
             } else {
                 assert!(calls.iter().any(|(route, _)| route.ends_with("/finalize")));
             }
-            for token in ["file-token", "environment-token", "alternate-token"] {
+            for token in ["test-token", "environment-token", "alternate-token"] {
                 assert!(!String::from_utf8_lossy(&output.stdout).contains(token));
                 assert!(!String::from_utf8_lossy(&output.stderr).contains(token));
             }
@@ -624,10 +644,10 @@ fn project_environment_selects_auth_for_push_dry_run_and_releases() {
 }
 
 #[test]
-fn configured_token_is_required_without_default_or_file_fallback() {
+fn configured_token_is_required_without_global_fallback() {
     for operation in ["push", "dry-run", "releases"] {
         for target in ["default", "dev"] {
-            for variable in ["TAKEOFF_DEV_TOKEN", "DASH_API_TOKEN"] {
+            for variable in ["TAKEOFF_DEV_TOKEN", "TAKEOFF_API_TOKEN"] {
                 for value in [None, Some(""), Some("invalid\ntoken")] {
                     let fixture = Fixture::new("success");
                     std::fs::write(
@@ -644,9 +664,10 @@ fn configured_token_is_required_without_default_or_file_fallback() {
                         Some(operation)
                     });
                     command.args(["--target", target]);
-                    if variable != "DASH_API_TOKEN" {
-                        command.env("DASH_API_TOKEN", "environment-token");
+                    if variable != "TAKEOFF_API_TOKEN" {
+                        command.env("TAKEOFF_API_TOKEN", "environment-token");
                     }
+                    command.env_remove(variable);
                     if let Some(value) = value {
                         command.env(variable, value);
                     }
@@ -661,7 +682,7 @@ fn configured_token_is_required_without_default_or_file_fallback() {
                     assert!(fixture.calls.lock().unwrap().is_empty());
                     let stderr = String::from_utf8_lossy(&output.stderr);
                     assert!(stderr.contains(variable));
-                    for token in ["file-token", "environment-token", "invalid\ntoken"] {
+                    for token in ["test-token", "environment-token", "invalid\ntoken"] {
                         assert!(!stderr.contains(token));
                         assert!(!String::from_utf8_lossy(&output.stdout).contains(token));
                     }
@@ -736,7 +757,7 @@ fn timings_flag_prints_breakdown_to_stderr_without_changing_stdout() {
     ] {
         assert!(stderr.contains(expected), "missing {expected:?} in stderr:\n{stderr}");
     }
-    assert!(!stderr.contains("file-token"));
+    assert!(!stderr.contains("test-token"));
     assert_eq!(
         stderr
             .matches("file PUT response [server-timing: storage;dur=4.0, total;dur=5.0]")
@@ -775,26 +796,23 @@ fn dash_operations_use_api_v1_sites_paths_and_reject_api_v2_base() {
         String::from_utf8_lossy(&output.stderr)
     );
 
-    let mut releases_from_credentials = Command::new(env!("CARGO_BIN_EXE_takeoff"));
-    releases_from_credentials
-        .current_dir(fixture.home.path())
-        .env_clear()
-        .env("HOME", fixture.home.path())
-        .env("PATH", std::env::var_os("PATH").unwrap())
-        .args(["releases", "--site", "site", "--branch", "main"]);
-    let output = releases_from_credentials.output().unwrap();
+    std::fs::write(
+        fixture.home.path().join("project.toml"),
+        format!(r#"[takeoff]
+default = "{}/site"
+"#, fixture.origin),
+    ).unwrap();
+    let output = fixture.project_command()
+        .args(["releases", "--branch", "main"])
+        .output().unwrap();
     assert!(
         output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
 
-    let mut releases_v1 = Command::new(env!("CARGO_BIN_EXE_takeoff"));
+    let mut releases_v1 = fixture.project_command();
     releases_v1
-        .current_dir(fixture.home.path())
-        .env_clear()
-        .env("HOME", fixture.home.path())
-        .env("PATH", std::env::var_os("PATH").unwrap())
         .args([
             "releases",
             "--site",
@@ -833,12 +851,8 @@ fn dash_operations_use_api_v1_sites_paths_and_reject_api_v2_base() {
     );
 
     let calls_before = fixture.calls.lock().unwrap().len();
-    let mut rejected = Command::new(env!("CARGO_BIN_EXE_takeoff"));
+    let mut rejected = fixture.project_command();
     rejected
-        .current_dir(fixture.home.path())
-        .env_clear()
-        .env("HOME", fixture.home.path())
-        .env("PATH", std::env::var_os("PATH").unwrap())
         .args([
             "releases",
             "--site",
@@ -901,7 +915,7 @@ exit 1
             let stderr = String::from_utf8_lossy(&result.stderr);
             assert!(!result.status.success() && result.stdout.is_empty());
             assert!(stderr.contains(expected), "{stderr}");
-            for secret in [intent, "file-token", "api-token"] {
+            for secret in [intent, "api-token"] {
                 assert!(!stderr.contains(secret));
             }
         };
@@ -910,9 +924,7 @@ exit 1
         rejected(&mut invoke("other", "https://dash.test"), "same HTTPS Dash");
         rejected(valid().env_remove("PFLY_TARGET_URL"), "original live");
         rejected(valid().env("R2WARE_PUBLISH_INTENT", "malformed"), "original live");
-        rejected(&mut valid(), "approved Git session");
-        std::fs::remove_file(home.join(".config/dash/credentials.toml")).unwrap();
-        rejected(valid().env("DASH_API_TOKEN", "api-token"), "approved Git session");
+        rejected(valid().env("TAKEOFF_API_TOKEN", "api-token"), "approved Git session");
         rejected(valid().args(["--api-key-env", "MY_TOKEN"]), "approved Git session");
         assert!(!home.join("calls").exists());
         rejected(&mut valid(), "Git session unavailable");
@@ -922,13 +934,12 @@ exit 1
     #[test]
     fn explicit_api_key_env_never_falls_back_to_git_credential_r2ware() {
         let fixture = Fixture::new("success");
-        std::fs::remove_file(fixture.home.path().join(".config/dash/credentials.toml")).unwrap();
         let bin_dir = tempfile::tempdir().unwrap();
         let log_file = bin_dir.path().join("invocations.log");
         let path = write_mock_helper(
             bin_dir.path(),
             &format!(
-                "#!/bin/sh\necho \"$@\" >> '{}'\nprintf 'password=file-token\\n\\n'\n",
+                "#!/bin/sh\necho \"$@\" >> '{}'\nprintf 'password=test-token\\n\\n'\n",
                 log_file.display()
             ),
         );
@@ -943,9 +954,9 @@ exit 1
     }
 
     #[test]
-    fn env_and_credentials_file_take_precedence_over_git_credential_r2ware() {
-        for (fault, with_env) in [("environment", true), ("success", false)] {
-            let fixture = Fixture::new(fault);
+    fn global_and_explicit_tokens_take_precedence_over_git_helper() {
+        for explicit in [true, false] {
+            let fixture = Fixture::new(if explicit { "alternate" } else { "success" });
             let bin_dir = tempfile::tempdir().unwrap();
             let log_file = bin_dir.path().join("invocations.log");
             let path = write_mock_helper(
@@ -957,33 +968,32 @@ exit 1
             );
             let mut cmd = fixture.command_for(Some("releases"));
             cmd.env("PATH", &path);
-            if with_env {
-                cmd.env("DASH_API_TOKEN", "environment-token");
+            if explicit {
+                cmd.args(["--api-key-env", "OTHER_TOKEN"]).env("OTHER_TOKEN", "alternate-token");
             }
             let output = cmd.output().unwrap();
             assert!(
                 output.status.success(),
-                "{fault}: {}",
+                "{}",
                 String::from_utf8_lossy(&output.stderr)
             );
             assert!(
                 !log_file.exists(),
-                "helper must not be invoked when DASH_API_TOKEN or credentials.toml provides token"
+                "helper must not be invoked when an environment token is selected"
             );
         }
     }
 
     #[test]
-    fn fallback_succeeds_when_env_and_credentials_file_are_absent() {
+    fn helper_succeeds_when_global_token_is_absent() {
         let fixture = Fixture::new("success");
-        std::fs::remove_file(fixture.home.path().join(".config/dash/credentials.toml")).unwrap();
         let bin_dir = tempfile::tempdir().unwrap();
         let log_file = bin_dir.path().join("invocations.log");
         let stdin_file = bin_dir.path().join("stdin.txt");
         let path = write_mock_helper(
             bin_dir.path(),
             &format!(
-                "#!/bin/sh\necho \"$@\" >> '{}'\nif [ \"$1\" = \"whoami\" ]; then\n  printf '{{\"authenticated\":true}}\\n'\n  exit 0\nfi\ncat > '{}'\nprintf 'protocol=http\\nhost=localhost\\nusername=test\\npassword=file-token\\n\\n'\n",
+                "#!/bin/sh\necho \"$@\" >> '{}'\nif [ \"$1\" = \"whoami\" ]; then\n  printf '{{\"authenticated\":true}}\\n'\n  exit 0\nfi\ncat > '{}'\nprintf 'protocol=http\\nhost=localhost\\nusername=test\\npassword=test-token\\n\\n'\n",
                 log_file.display(),
                 stdin_file.display(),
             ),
@@ -991,7 +1001,7 @@ exit 1
 
         // ReadOnly command (`releases`) runs `whoami --json <origin>` then `get`
         let mut releases_cmd = fixture.command_for(Some("releases"));
-        releases_cmd.env("PATH", &path);
+        releases_cmd.env("PATH", &path).env_remove("TAKEOFF_API_TOKEN");
         let output = releases_cmd.output().unwrap();
         assert!(
             output.status.success(),
@@ -1010,7 +1020,7 @@ exit 1
         // Interactive command (`push`) invokes `get` directly without `whoami`
         std::fs::remove_file(&log_file).unwrap();
         let mut push_cmd = fixture.command();
-        push_cmd.env("PATH", &path);
+        push_cmd.env("PATH", &path).env_remove("TAKEOFF_API_TOKEN");
         let output = push_cmd.output().unwrap();
         assert!(
             output.status.success(),
@@ -1024,18 +1034,17 @@ exit 1
     #[test]
     fn readonly_mode_skips_get_when_whoami_exits_nonzero() {
         let fixture = Fixture::new("success");
-        std::fs::remove_file(fixture.home.path().join(".config/dash/credentials.toml")).unwrap();
         let bin_dir = tempfile::tempdir().unwrap();
         let log_file = bin_dir.path().join("invocations.log");
         let path = write_mock_helper(
             bin_dir.path(),
             &format!(
-                "#!/bin/sh\necho \"$@\" >> '{}'\nif [ \"$1\" = \"whoami\" ]; then\n  exit 1\nfi\nprintf 'password=file-token\\n\\n'\n",
+                "#!/bin/sh\necho \"$@\" >> '{}'\nif [ \"$1\" = \"whoami\" ]; then\n  exit 1\nfi\nprintf 'password=test-token\\n\\n'\n",
                 log_file.display()
             ),
         );
         let mut cmd = fixture.command_for(Some("releases"));
-        cmd.env("PATH", &path);
+        cmd.env("PATH", &path).env_remove("TAKEOFF_API_TOKEN");
         let output = cmd.output().unwrap();
         assert!(!output.status.success());
         assert!(output.stdout.is_empty());
@@ -1048,7 +1057,6 @@ exit 1
     #[test]
     fn invalid_helper_token_never_leaks_secret_in_error_messages() {
         let fixture = Fixture::new("success");
-        std::fs::remove_file(fixture.home.path().join(".config/dash/credentials.toml")).unwrap();
         let bin_dir = tempfile::tempdir().unwrap();
         let secret = "super-secret-value with-space";
         let path = write_mock_helper(
@@ -1056,7 +1064,7 @@ exit 1
             &format!("#!/bin/sh\nprintf 'password={secret}\\n\\n'\n"),
         );
         let mut cmd = fixture.command();
-        cmd.env("PATH", &path);
+        cmd.env("PATH", &path).env_remove("TAKEOFF_API_TOKEN");
         let output = cmd.output().unwrap();
         assert!(!output.status.success());
         assert!(output.stdout.is_empty());

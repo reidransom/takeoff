@@ -12,7 +12,7 @@ CLI flags override ./project.toml. The branch defaults to the configured branch,
 then the current Git branch.
 
 If api_key_env is configured, its token is required. Otherwise Takeoff checks
-DASH_API_TOKEN, ~/.config/dash/credentials.toml and git-credential-r2ware in order."
+TAKEOFF_API_TOKEN, then git-credential-r2ware."
 )]
 struct Cli {
     #[command(flatten)]

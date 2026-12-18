@@ -8,6 +8,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+const DEFAULT_URL: &str = "https://r2ware.dev";
+
 #[derive(Args, Default)]
 pub(super) struct PushArgs {
     /// Configured target name or source directory (use ./NAME to force a path)
@@ -16,7 +18,7 @@ pub(super) struct PushArgs {
     /// Source directory override (default ./_site)
     #[arg(long, value_name = "DIRECTORY")]
     pub directory: Option<PathBuf>,
-    /// Authenticated takeoffd origin (default: Dash credentials' public service origin)
+    /// Takeoff service origin (default: https://r2ware.dev)
     #[arg(long)]
     pub url: Option<String>,
     /// Existing Dash website slug (default: current working-directory basename)
@@ -222,7 +224,7 @@ where
 
 #[derive(Args, Default)]
 pub(super) struct ConnectionArgs {
-    /// Dash root or API URL (default: Dash credentials file, then https://r2ware.dev)
+    /// Takeoff service origin or API URL (default: https://r2ware.dev)
     #[arg(long)]
     pub url: Option<String>,
     /// Existing Dash website slug (default: current working-directory basename)
@@ -279,10 +281,7 @@ impl ConnectionArgs {
             .filter(|branch| !branch.is_empty())
             .or_else(|| git_branch(cwd).ok());
         Ok(OptionalBranchConnection {
-            url: match self.url.or(config.url) {
-                Some(url) => url,
-                None => deploy_client::credentials::default_url().map_err(str::to_owned)?,
-            },
+            url: self.url.or(config.url).unwrap_or_else(|| DEFAULT_URL.into()),
             site,
             branch,
             api_key_env: self.api_key_env.or(config.api_key_env),
@@ -302,10 +301,7 @@ impl ConnectionArgs {
         deploy_core::validate_site(&site)
             .map_err(|_| "invalid site slug; use --site with a valid website slug")?;
         Ok(Connection {
-            url: match self.url.or(config.url) {
-                Some(url) => url,
-                None => deploy_client::credentials::default_url().map_err(str::to_owned)?,
-            },
+            url: self.url.or(config.url).unwrap_or_else(|| DEFAULT_URL.into()),
             site,
             branch: match self.branch.or(config.branch) {
                 Some(branch) => branch,
@@ -846,10 +842,7 @@ bucket_key_prefix = "production/prod/storage/"
         assert!(selected.bucket_key_prefix.is_none());
         assert!(selected.api_key_env.is_none());
         let resolved = args(&["--target", "dev"]).resolve(&cwd).unwrap();
-        assert_eq!(
-            resolved.url,
-            deploy_client::credentials::default_url().unwrap()
-        );
+        assert_eq!(resolved.url, "https://r2ware.dev");
         assert_eq!(resolved.options.site, "project-name");
         assert_eq!(resolved.options.branch, "feature/initial");
         assert_eq!(resolved.directory, cwd.join("./_site"));
@@ -1219,7 +1212,7 @@ bucket_key_prefix = "production/prod/storage/"
             "[takeoff.default]\nbranch = { secret = 'secret-value' }",
             "[takeoff.default]\ntarget = 'secret-value'",
             "[takeoff.default]\ndirectory = false",
-            "[takeoff.default]\nDASH_API_TOKEN = 'secret-value'",
+            "[takeoff.default]\nTAKEOFF_API_TOKEN = 'secret-value'",
             "[takeoff.default]\ntoken = 'secret-value'",
             "[takeoff.default]\ncdn_prefixes = 'secret-value'",
             "[takeoff.default]\ncdn_base_url = ['secret-value']",

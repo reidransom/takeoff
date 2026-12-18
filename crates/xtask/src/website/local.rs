@@ -172,7 +172,7 @@ pub fn preflight(client: &Path, evidence: &Path) -> Result<()> {
                     .args(&args)
                     .current_dir(work.path())
                     .env_clear()
-                    .env("DASH_API_TOKEN", "inert-preflight-token"),
+                    .env("TAKEOFF_API_TOKEN", "inert-preflight-token"),
             )?;
             require(
                 !output.status.success(),

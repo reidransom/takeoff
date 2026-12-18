@@ -717,7 +717,8 @@ impl AttachedRun {
         command
             .args(&argv[1..])
             .current_dir(cwd)
-            .env_remove("DASH_API_TOKEN");
+            .env_remove("DASH_API_TOKEN")
+            .env_remove("TAKEOFF_API_TOKEN");
         for key in [
             "HTTP_PROXY",
             "HTTPS_PROXY",
@@ -735,7 +736,7 @@ impl AttachedRun {
             command.env(key, ca_file);
         }
         if authenticated {
-            command.env("DASH_API_TOKEN", &self.token);
+            command.env("TAKEOFF_API_TOKEN", &self.token);
         }
         let mut child = match command
             .stdout(Stdio::piped())
@@ -905,7 +906,7 @@ impl AttachedRun {
             }
         }
         self.http = builder.build()?;
-        self.token = match std::env::var("DASH_API_TOKEN") {
+        self.token = match std::env::var("TAKEOFF_API_TOKEN") {
             Ok(token) if !token.is_empty() => token,
             _ => private_text(Path::new(text(&self.descriptor, "token_file")?))?
                 .trim()
