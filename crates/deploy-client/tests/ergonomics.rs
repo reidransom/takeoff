@@ -765,7 +765,7 @@ fn cdn_url_command_returns_branch_specific_urls_and_enforces_validation() {
 
 #[cfg(unix)]
 #[test]
-fn cdn_url_and_site_status_use_readonly_git_credential_r2ware_fallback() {
+fn cdn_url_uses_the_configured_readonly_git_helper() {
     use std::os::unix::fs::PermissionsExt;
 
     let server = MockServer::start(ServerConfig {
@@ -775,6 +775,11 @@ fn cdn_url_and_site_status_use_readonly_git_credential_r2ware_fallback() {
     let work = tempfile::tempdir().unwrap();
     let bin_dir = tempfile::tempdir().unwrap();
     let log_file = bin_dir.path().join("helper.log");
+    std::fs::write(
+        work.path().join("project.toml"),
+        "[takeoff.default]\ncredential_helper = 'git-credential-r2ware'\n",
+    )
+    .unwrap();
     let helper = bin_dir.path().join("git-credential-r2ware");
     std::fs::write(
         &helper,
@@ -939,8 +944,14 @@ fn site_status_merges_local_preview_selects_branches_and_degrades_gracefully() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        let work = tempfile::tempdir().unwrap();
         let bin_dir = tempfile::tempdir().unwrap();
         let log_file = bin_dir.path().join("helper.log");
+        std::fs::write(
+            work.path().join("project.toml"),
+            "[takeoff.default]\ncredential_helper = 'git-credential-r2ware'\n",
+        )
+        .unwrap();
         let helper = bin_dir.path().join("git-credential-r2ware");
         std::fs::write(
             &helper,

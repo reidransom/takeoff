@@ -1,6 +1,6 @@
 //! Exact deployment targets, independent of the fallback selection used by site-status.
 use crate::{
-    credentials::TokenMode,
+    credentials::{CredentialSource, TokenMode},
     endpoint::{self, Endpoint},
     git_guard,
     operations::{branch_cdn_url, list_branches, ExternalBranchSummary, ExternalBranches},
@@ -166,7 +166,7 @@ pub fn prepare_deploy(
     url: &str,
     site: &str,
     branch: &str,
-    api_key_env: Option<&str>,
+    source: &CredentialSource,
     verify_git: bool,
 ) -> Result<(), PushError> {
     deploy_core::validate_branch(branch).map_err(|e| PushError::new("Dash", e))?;
@@ -178,7 +178,7 @@ pub fn prepare_deploy(
         Ok(())
     };
     verify()?;
-    let dash = Endpoint::publication(url, site, branch, api_key_env, TokenMode::Interactive, false)?;
+    let dash = Endpoint::publication(url, site, branch, source, TokenMode::Interactive, false)?;
     let client = endpoint::client()?;
     let mut branches = list_branches(&client, &dash)?;
     live_branch(&branches)?;
@@ -215,9 +215,9 @@ pub fn cdn_url(
     url: &str,
     site: &str,
     branch: &str,
-    api_key_env: Option<&str>,
+    source: &CredentialSource,
 ) -> Result<String, PushError> {
-    let dash = Endpoint::publication(url, site, branch, api_key_env, TokenMode::ReadOnly, false)?;
+    let dash = Endpoint::publication(url, site, branch, source, TokenMode::ReadOnly, false)?;
     let branches = list_branches(&endpoint::client()?, &dash)?;
     if let Some(expected) = Expected::from_env(url, branch)? {
         exact_target(&branches, branch, expected.target.as_ref())?;

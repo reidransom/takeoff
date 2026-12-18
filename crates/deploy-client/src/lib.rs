@@ -95,7 +95,7 @@ pub struct PushOptions {
     pub cdn_prefixes: Vec<String>,
     pub checksum: bool,
     pub concurrency: usize,
-    pub api_key_env: Option<String>,
+    pub credentials: credentials::CredentialSource,
     pub target: Option<String>,
     pub timings: bool,
 }
@@ -119,10 +119,10 @@ pub fn dry_run_directory(
     let request = source::scan(directory.as_ref(), options)?;
     let scan_elapsed = scan_started.elapsed();
     let endpoint = endpoint::Endpoint::publication(
-        base_url, &options.site, &options.branch, options.api_key_env.as_deref(),
+        base_url, &options.site, &options.branch, &options.credentials,
         credentials::TokenMode::ReadOnly, true,
     )?
-    .context(options.target.as_deref(), options.api_key_env.as_deref());
+    .context(options.target.as_deref(), &options.credentials);
     let inspect_started = std::time::Instant::now();
     let reply = endpoint::timed_json_reply::<DryRunSummary>(
         endpoint.post(&endpoint::client()?, "plan").json(&request),
@@ -154,10 +154,10 @@ pub fn push_directory(
     let request = source::scan(directory.as_ref(), options)?;
     let scan_elapsed = scan_started.elapsed();
     let endpoint = endpoint::Endpoint::publication(
-        base_url, &options.site, &options.branch, options.api_key_env.as_deref(),
+        base_url, &options.site, &options.branch, &options.credentials,
         credentials::TokenMode::Interactive, true,
     )?
-    .context(options.target.as_deref(), options.api_key_env.as_deref());
+    .context(options.target.as_deref(), &options.credentials);
     upload::push(
         directory.as_ref(),
         &endpoint,

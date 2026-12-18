@@ -463,6 +463,26 @@ fn real_cli_routes_multipart_by_entry_id_in_both_checksum_modes() {
     }
 }
 #[test]
+fn token_deployment_with_a_configured_branch_needs_no_external_programs() {
+    let fixture = Fixture::new("success");
+    let home = fixture.home.path();
+    std::fs::write(
+        home.join("project.toml"),
+        format!(
+            "[takeoff.default]\nurl = '{}'\nsite = 'site'\nbranch = 'main'\n",
+            fixture.origin
+        ),
+    )
+    .unwrap();
+    for args in [&["push", "--dry-run"][..], &["push"], &["releases"]] {
+        let out = fixture.project_command().env("PATH", home).args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?} {}", String::from_utf8_lossy(&out.stderr));
+    }
+    let calls = fixture.calls.lock().unwrap();
+    assert!(calls.iter().any(|(route, _)| route.ends_with("/finalize")));
+}
+
+#[test]
 fn legacy_dash_settings_cannot_supply_a_token_or_override_the_default_url() {
     let fixture = Fixture::new("success");
     let dir = fixture.home.path().join(".config/dash");
@@ -867,13 +887,81 @@ default = "{}/site"
     assert_eq!(fixture.calls.lock().unwrap().len(), calls_before);
 }
 
+#[test]
+fn credential_helper_rejects_paths_arguments_and_conflicting_settings() {
+    let fixture = Fixture::new("success");
+    for setting in [
+        "credential_helper = ''",
+        "credential_helper = 3",
+        "credential_helper = 'r2ware'",
+        "credential_helper = 'git-credential-'",
+        "credential_helper = './git-credential-secret'",
+        "credential_helper = '/tmp/git-credential-secret'",
+        r"credential_helper = 'git-credential-secret\other'",
+        "credential_helper = 'git-credential-secret --arg'",
+        "credential_helper = 'git-credential-secret; touch secret'",
+        "credential_helper = 'git-credential-r2ware'\napi_key_env = 'OTHER_TOKEN'",
+    ] {
+        std::fs::write(
+            fixture.home.path().join("project.toml"),
+            format!("[takeoff.default]\n{setting}\n"),
+        )
+        .unwrap();
+        let output = fixture
+            .command_for(Some("releases"))
+            .env("PATH", fixture.home.path())
+            .env("OTHER_TOKEN", "test-token")
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{setting}");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            error.contains("project.toml") || error.contains("credential_helper"),
+            "{error}"
+        );
+        assert!(
+            !error.contains("secret") && !error.contains("test-token"),
+            "{error}"
+        );
+    }
+    assert!(fixture.calls.lock().unwrap().is_empty());
+}
+
+#[test]
+fn missing_project_helper_does_not_fall_back_to_global_token() {
+    let fixture = Fixture::new("success");
+    std::fs::write(
+        fixture.home.path().join("project.toml"),
+        "[takeoff.default]\ncredential_helper = 'git-credential-unavailable'\n",
+    )
+    .unwrap();
+    for operation in ["push", "releases"] {
+        let out = fixture
+            .command_for(Some(operation))
+            .env("PATH", fixture.home.path())
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("helper"));
+    }
+    assert!(fixture.calls.lock().unwrap().is_empty());
+}
+
 #[cfg(unix)]
-mod git_credential_r2ware_tests {
+mod git_credential_tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
-    fn write_mock_helper(dir: &std::path::Path, script: &str) -> std::ffi::OsString {
-        let helper = dir.join("git-credential-r2ware");
+    fn configure_helper(fixture: &Fixture) {
+        std::fs::write(
+            fixture.home.path().join("project.toml"),
+            "[takeoff.default]\ncredential_helper = 'git-credential-r2ware'\n",
+        )
+        .unwrap();
+    }
+
+    fn write_mock_helper(dir: &std::path::Path, name: &str, script: &str) -> std::ffi::OsString {
+        let helper = dir.join(format!("git-credential-{name}"));
         std::fs::write(&helper, script).unwrap();
         let mut perms = std::fs::metadata(&helper).unwrap().permissions();
         perms.set_mode(0o755);
@@ -884,25 +972,105 @@ mod git_credential_r2ware_tests {
         path
     }
 
+    fn git(home: &std::path::Path, args: &[&str]) {
+        let status = Command::new("git")
+            .env_clear()
+            .env("HOME", home)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .current_dir(home)
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    #[test]
+    fn installed_helpers_run_only_for_the_target_that_selects_them() {
+        let fixture = Fixture::new("success");
+        let home = fixture.home.path();
+        let bin = tempfile::tempdir().unwrap();
+        write_mock_helper(
+            bin.path(),
+            "r2ware",
+            "#!/bin/sh\ntouch unexpected\nexit 1\n",
+        );
+        let path = write_mock_helper(
+            bin.path(),
+            "team-login",
+            r#"#!/bin/sh
+test -z "${TAKEOFF_API_TOKEN+x}" || exit 7
+echo "$@" >> calls
+if [ "$1" = get ]; then
+    cat >/dev/null
+    printf 'password=test-token\n\n'
+fi
+"#,
+        );
+        std::fs::write(
+            home.join("project.toml"),
+            format!(
+                r#"[takeoff]
+default = "{0}/site"
+dev = {{ url = "{0}", site = "site", credential_helper = "git-credential-team-login" }}
+"#,
+                fixture.origin
+            ),
+        )
+        .unwrap();
+        let mut default = fixture.project_command();
+        default
+            .env("PATH", &path)
+            .env_remove("TAKEOFF_API_TOKEN")
+            .args(["releases", "--branch", "main"]);
+        assert!(!default.output().unwrap().status.success());
+        assert!(!home.join("calls").exists());
+        assert!(!home.join("unexpected").exists());
+        assert!(fixture.calls.lock().unwrap().is_empty());
+
+        for args in [
+            &["releases", "--target", "dev"][..],
+            &["push", "dev", "--dry-run"][..],
+        ] {
+            let out = fixture
+                .project_command()
+                .env("PATH", &path)
+                .env("TAKEOFF_API_TOKEN", "wrong-global-token")
+                .args(args)
+                .args(["--branch", "main"])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(
+                std::fs::read_to_string(home.join("calls")).unwrap(),
+                format!("whoami --json {}\nget\n", fixture.origin)
+            );
+            std::fs::remove_file(home.join("calls")).unwrap();
+        }
+        assert!(!home.join("unexpected").exists());
+        assert_eq!(fixture.calls.lock().unwrap().len(), 2);
+    }
+
     #[test]
     fn one_time_publication_requires_the_matching_live_origin_and_existing_git_session() {
         let fixture = Fixture::new("success");
         let home = fixture.home.path();
         let intent = "32317240-4c86-4a90-beb2-b2d5edf55617";
-        let path = write_mock_helper(home, r#"#!/bin/sh
+        let path = write_mock_helper(home, "r2ware", r#"#!/bin/sh
 test -z "$R2WARE_PUBLISH_INTENT" || exit 7
 echo "$@" >> calls
 exit 1
 "#);
-        for args in [
-            vec!["init", "-q"],
-            vec!["remote", "add", "origin", "https://dash.test/git/site.git"],
-        ] {
-            assert!(Command::new("git").current_dir(home).args(args).status().unwrap().success());
-        }
+        git(home, &["init", "-q"]);
+        git(home, &["remote", "add", "origin", "https://dash.test/git/site.git"]);
         let invoke = |site: &str, url: &str| {
             let mut cmd = Command::new(env!("CARGO_BIN_EXE_takeoff"));
             cmd.current_dir(home).env_clear().env("HOME", home).env("PATH", &path)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
                 .env("R2WARE_PUBLISH_INTENT", intent)
                 .env("PFLY_BRANCH", "main").env("PFLY_ENVIRONMENT", "live")
                 .env("PFLY_REVISION", "a".repeat(40))
@@ -920,6 +1088,9 @@ exit 1
             }
         };
         let valid = || invoke("site", "https://dash.test");
+        rejected(&mut valid(), "credential_helper");
+        assert!(!home.join("calls").exists());
+        configure_helper(&fixture);
         rejected(&mut invoke("site", "https://other.test"), "same HTTPS Dash");
         rejected(&mut invoke("other", "https://dash.test"), "same HTTPS Dash");
         rejected(valid().env_remove("PFLY_TARGET_URL"), "original live");
@@ -927,7 +1098,7 @@ exit 1
         rejected(valid().env("TAKEOFF_API_TOKEN", "api-token"), "approved Git session");
         rejected(valid().args(["--api-key-env", "MY_TOKEN"]), "approved Git session");
         assert!(!home.join("calls").exists());
-        rejected(&mut valid(), "Git session unavailable");
+        rejected(valid().env("DASH_API_TOKEN", "legacy-token"), "Git session unavailable");
         assert_eq!(std::fs::read_to_string(home.join("calls")).unwrap(), "whoami --json https://dash.test\n");
     }
 
@@ -936,8 +1107,10 @@ exit 1
         let fixture = Fixture::new("success");
         let bin_dir = tempfile::tempdir().unwrap();
         let log_file = bin_dir.path().join("invocations.log");
+        configure_helper(&fixture);
         let path = write_mock_helper(
             bin_dir.path(),
+            "r2ware",
             &format!(
                 "#!/bin/sh\necho \"$@\" >> '{}'\nprintf 'password=test-token\\n\\n'\n",
                 log_file.display()
@@ -954,34 +1127,30 @@ exit 1
     }
 
     #[test]
-    fn global_and_explicit_tokens_take_precedence_over_git_helper() {
-        for explicit in [true, false] {
-            let fixture = Fixture::new(if explicit { "alternate" } else { "success" });
-            let bin_dir = tempfile::tempdir().unwrap();
-            let log_file = bin_dir.path().join("invocations.log");
-            let path = write_mock_helper(
-                bin_dir.path(),
-                &format!(
-                    "#!/bin/sh\necho \"$@\" >> '{}'\nprintf 'password=helper-token\\n\\n'\n",
-                    log_file.display()
-                ),
-            );
-            let mut cmd = fixture.command_for(Some("releases"));
-            cmd.env("PATH", &path);
-            if explicit {
-                cmd.args(["--api-key-env", "OTHER_TOKEN"]).env("OTHER_TOKEN", "alternate-token");
-            }
-            let output = cmd.output().unwrap();
+    fn explicit_cli_token_overrides_project_helper_and_global_token() {
+        let fixture = Fixture::new("alternate");
+        let bin_dir = tempfile::tempdir().unwrap();
+        configure_helper(&fixture);
+        let path = write_mock_helper(
+            bin_dir.path(),
+            "r2ware",
+            "#!/bin/sh\ntouch unexpected\nexit 1\n",
+        );
+        for operation in ["releases", "push"] {
+            let output = fixture
+                .command_for(Some(operation))
+                .env("PATH", &path)
+                .args(["--api-key-env", "OTHER_TOKEN"])
+                .env("OTHER_TOKEN", "alternate-token")
+                .output()
+                .unwrap();
             assert!(
                 output.status.success(),
                 "{}",
                 String::from_utf8_lossy(&output.stderr)
             );
-            assert!(
-                !log_file.exists(),
-                "helper must not be invoked when an environment token is selected"
-            );
         }
+        assert!(!fixture.home.path().join("unexpected").exists());
     }
 
     #[test]
@@ -990,8 +1159,10 @@ exit 1
         let bin_dir = tempfile::tempdir().unwrap();
         let log_file = bin_dir.path().join("invocations.log");
         let stdin_file = bin_dir.path().join("stdin.txt");
+        configure_helper(&fixture);
         let path = write_mock_helper(
             bin_dir.path(),
+            "r2ware",
             &format!(
                 "#!/bin/sh\necho \"$@\" >> '{}'\nif [ \"$1\" = \"whoami\" ]; then\n  printf '{{\"authenticated\":true}}\\n'\n  exit 0\nfi\ncat > '{}'\nprintf 'protocol=http\\nhost=localhost\\nusername=test\\npassword=test-token\\n\\n'\n",
                 log_file.display(),
@@ -1005,7 +1176,7 @@ exit 1
         let output = releases_cmd.output().unwrap();
         assert!(
             output.status.success(),
-            "releases fallback failed: {}",
+            "releases helper failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
         let log = std::fs::read_to_string(&log_file).unwrap();
@@ -1024,7 +1195,7 @@ exit 1
         let output = push_cmd.output().unwrap();
         assert!(
             output.status.success(),
-            "push fallback failed: {}",
+            "push helper failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
         let log = std::fs::read_to_string(&log_file).unwrap();
@@ -1036,15 +1207,17 @@ exit 1
         let fixture = Fixture::new("success");
         let bin_dir = tempfile::tempdir().unwrap();
         let log_file = bin_dir.path().join("invocations.log");
+        configure_helper(&fixture);
         let path = write_mock_helper(
             bin_dir.path(),
+            "r2ware",
             &format!(
                 "#!/bin/sh\necho \"$@\" >> '{}'\nif [ \"$1\" = \"whoami\" ]; then\n  exit 1\nfi\nprintf 'password=test-token\\n\\n'\n",
                 log_file.display()
             ),
         );
         let mut cmd = fixture.command_for(Some("releases"));
-        cmd.env("PATH", &path).env_remove("TAKEOFF_API_TOKEN");
+        cmd.env("PATH", &path);
         let output = cmd.output().unwrap();
         assert!(!output.status.success());
         assert!(output.stdout.is_empty());
@@ -1059,8 +1232,10 @@ exit 1
         let fixture = Fixture::new("success");
         let bin_dir = tempfile::tempdir().unwrap();
         let secret = "super-secret-value with-space";
+        configure_helper(&fixture);
         let path = write_mock_helper(
             bin_dir.path(),
+            "r2ware",
             &format!("#!/bin/sh\nprintf 'password={secret}\\n\\n'\n"),
         );
         let mut cmd = fixture.command();
@@ -1070,7 +1245,7 @@ exit 1
         assert!(output.stdout.is_empty());
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(!stderr.contains("super-secret-value"), "secret leaked: {stderr}");
-        assert!(stderr.contains("git-credential-r2ware"), "{stderr}");
+        assert!(stderr.contains("Git credential helper"), "{stderr}");
         assert!(fixture.calls.lock().unwrap().is_empty());
     }
 }

@@ -2,7 +2,7 @@ mod targets;
 pub(super) use targets::TargetCommand;
 
 use clap::Args;
-use deploy_client::PushOptions;
+use deploy_client::{credentials::{CredentialSource, GitHelper}, PushOptions};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -124,11 +124,28 @@ struct TakeoffConfig {
     directory: Option<PathBuf>,
     cdn_prefixes: Option<Vec<String>>,
     api_key_env: Option<String>,
+    credential_helper: Option<String>,
     // Shared CDN hints are parsed for type checking, never used as provider policy.
     #[allow(dead_code)]
     cdn_base_url: Option<String>,
     #[allow(dead_code)]
     bucket_key_prefix: Option<String>,
+}
+
+impl TakeoffConfig {
+    fn credentials(&mut self, cli_env: Option<String>) -> Result<CredentialSource, String> {
+        if self.credential_helper.is_some() && self.api_key_env.is_some() {
+            return Err("Choose either credential_helper or api_key_env on a Takeoff target in project.toml".into());
+        }
+        let helper = self.credential_helper.take().map(GitHelper::try_from).transpose()?;
+        Ok(if let Some(name) = cli_env.or(self.api_key_env.take()) {
+            CredentialSource::Environment(name)
+        } else if let Some(helper) = helper {
+            CredentialSource::Helper(helper)
+        } else {
+            CredentialSource::Global
+        })
+    }
 }
 
 // Parse the shared schema even though only dest affects the uploader.
@@ -244,14 +261,14 @@ pub(super) struct Connection {
     pub url: String,
     pub site: String,
     pub branch: String,
-    pub api_key_env: Option<String>,
+    pub credentials: CredentialSource,
     pub target: Option<String>,
 }
 pub(super) struct OptionalBranchConnection {
     pub url: String,
     pub site: String,
     pub branch: Option<String>,
-    pub api_key_env: Option<String>,
+    pub credentials: CredentialSource,
     pub target: Option<String>,
 }
 impl ConnectionArgs {
@@ -264,7 +281,8 @@ impl ConnectionArgs {
         self,
         cwd: &Path,
     ) -> Result<OptionalBranchConnection, String> {
-        let config = load_project(cwd)?.select(self.target.as_deref())?;
+        let mut config = load_project(cwd)?.select(self.target.as_deref())?;
+        let credentials = config.credentials(self.api_key_env)?;
         let site = match self.site.or(config.site) {
             Some(site) => site,
             None => cwd
@@ -284,12 +302,13 @@ impl ConnectionArgs {
             url: self.url.or(config.url).unwrap_or_else(|| DEFAULT_URL.into()),
             site,
             branch,
-            api_key_env: self.api_key_env.or(config.api_key_env),
+            credentials,
             target: self.target,
         })
     }
 
-    fn resolve_with(self, cwd: &Path, config: TakeoffConfig) -> Result<Connection, String> {
+    fn resolve_with(self, cwd: &Path, mut config: TakeoffConfig) -> Result<Connection, String> {
+        let credentials = config.credentials(self.api_key_env)?;
         let site = match self.site.or(config.site) {
             Some(site) => site,
             None => cwd
@@ -307,7 +326,7 @@ impl ConnectionArgs {
                 Some(branch) => branch,
                 None => git_branch(cwd)?,
             },
-            api_key_env: self.api_key_env.or(config.api_key_env),
+            credentials,
             target: self.target,
         })
     }
@@ -454,7 +473,7 @@ impl PushArgs {
                 cdn_prefixes,
                 checksum: self.checksum,
                 concurrency: self.concurrency as usize,
-                api_key_env: connection.api_key_env,
+                credentials: connection.credentials,
                 target: connection.target,
                 timings: self.timings,
             },
@@ -666,7 +685,7 @@ api_key_env = "DEVELOPMENT_TOKEN"
             assert_eq!(resolved.directory, cwd.join(directory));
             assert_eq!(resolved.url, url);
             assert_eq!(resolved.options.cdn_prefixes, ["static/revised/"]);
-            assert_eq!(resolved.options.api_key_env.as_deref(), Some(token));
+            assert_eq!(resolved.options.credentials, CredentialSource::Environment(token.into()));
         }
         assert_eq!(std::fs::read_to_string(cwd.join("project.toml")).unwrap(), text);
     }
@@ -847,7 +866,7 @@ bucket_key_prefix = "production/prod/storage/"
         assert_eq!(resolved.options.branch, "feature/initial");
         assert_eq!(resolved.directory, cwd.join("./_site"));
         assert_eq!(resolved.options.cdn_prefixes, ["assets/"]);
-        assert!(resolved.options.api_key_env.is_none());
+        assert_eq!(resolved.options.credentials, CredentialSource::Global);
         let connection = connection_args(&["--target", "dev"]).resolve(&cwd).unwrap();
         assert_eq!(connection.url, resolved.url);
         assert_eq!(connection.site, resolved.options.site);

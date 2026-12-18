@@ -27,9 +27,10 @@ On Windows (x86-64 or ARM64), extract `takeoff.exe` from the matching
 
 ## Deploy
 
-Set `TAKEOFF_API_TOKEN` to an API key for the website owner or an authorized
-superuser. Use your CI secret store or enter the token in Bash without
-putting it in your shell history.
+You can [use a Git session](#use-a-git-session) or set `TAKEOFF_API_TOKEN` to
+an API key for the website owner or an authorized superuser. Use your CI
+secret store or enter the token in Bash without putting it in your shell
+history.
 
 ```bash
 read -rsp 'Takeoff API token: ' TAKEOFF_API_TOKEN
@@ -78,6 +79,31 @@ Files under `assets/` go to the CDN by default, not their original site paths.
 Use their canonical CDN URLs in your pages. If your pages expect the original
 paths, pass `takeoff --no-cdn` for both previews and pushes. Site-local files
 cannot exceed 16 MiB.
+
+## Use a Git session
+
+Install `git-credential-r2ware` on your `PATH` and select it on the target in
+`project.toml`. For example, to use the existing Git session for `expfly`,
+replace the compact `default` URL with this table.
+
+```toml
+[takeoff.default]
+url = "https://r2ware.dev"
+site = "expfly"
+credential_helper = "git-credential-r2ware"
+```
+
+Run `takeoff releases` to check an existing session. A push can start sign-in.
+Takeoff only runs a helper when the selected target names it, even if Git
+already uses that helper. The helper receives the server scheme and host,
+including any non-default port. A missing helper or session never causes
+Takeoff to retry with the global token.
+
+Use a `git-credential-<name>` executable on `PATH` without a path, arguments
+or shell commands. The helper must return a bearer token in the `password`
+field of its Git `get` response. Read-only commands, including `releases` and
+`--dry-run`, and one-time approvals first require the helper's
+`whoami --json <origin>` command to succeed.
 
 ## Publish PIN-protected pages
 
@@ -200,20 +226,25 @@ api_key_env = "DEV_API_TOKEN"
 
 **CDNware compatibility.** If CDNware reads this same project file, keep
 every target in table form and include the `cdn_base_url` required by CDNware
-for preparation. Its shared-project reader rejects string entries, including
-those created by `target add`. Running `cdnware --config - _site` bypasses
-project discovery.
+for preparation. Its shared-project reader rejects `credential_helper` and
+string entries such as those created by `target add`. Running
+`cdnware --config - _site` bypasses project discovery.
 
 Use `--branch` or the table's `branch` outside Git or in detached HEAD.
 `cdn_prefixes` replaces the CDN path list and `[]` disables CDN uploads.
 The obsolete `[tool.takeoff]` namespace is rejected.
 
-When using the example dev table, set `DEV_API_TOKEN` to that instance's API
-key. The `--api-key-env NAME` option overrides the target's `api_key_env`.
-Either selection requires a valid token in that variable. Otherwise Takeoff
-checks `TAKEOFF_API_TOKEN`, then `git-credential-r2ware`. A global token
-applies to every server, including `--url` overrides and dry runs. Keep
-secrets out of `project.toml` and built output.
+When using the example dev table, set `DEV_API_TOKEN` to that server's API
+key. Takeoff selects credentials in this order.
+
+1. `--api-key-env NAME` requires a token in the named environment variable.
+2. The selected target can set either `api_key_env` or
+   [`credential_helper`](#use-a-git-session). Setting both is an error.
+3. With neither option configured, Takeoff uses `TAKEOFF_API_TOKEN`.
+
+The global token applies to any target without an explicit credential source,
+including `--url` overrides and dry runs. Keep secrets out of `project.toml`
+and built output.
 
 A successful push prints `published`. Later pushes upload only missing content.
 Files you remove disappear from the new release. Everything in the output
@@ -222,9 +253,10 @@ elsewhere.
 
 ## One-time live approval
 
-For a one-time `pfly publish`, Takeoff uses the existing Git session for the
-same HTTPS Dash origin and `/git/<site>.git` repository. An API key selected
-by `--api-key-env`, `api_key_env` or `TAKEOFF_API_TOKEN` blocks this flow.
+For a one-time `pfly publish`, set `credential_helper` on the selected target
+and use the existing Git session for the same HTTPS Dash origin and
+`/git/<site>.git` repository. Unset `TAKEOFF_API_TOKEN` and omit both
+`--api-key-env` and `api_key_env` for this flow.
 Keep `R2WARE_PUBLISH_INTENT` local to the approved deployment process. pFly
 supplies the live branch, target URL and revision for that process.
 

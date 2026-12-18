@@ -1,5 +1,5 @@
 use crate::{
-    credentials::{self, TokenMode},
+    credentials::{self, CredentialSource, TokenMode},
     git_guard,
     prepare::Expected,
     PushError,
@@ -76,7 +76,7 @@ impl<'a> Endpoint<'a> {
         origin: &str,
         site: &'a str,
         branch: &str,
-        api_key_env: Option<&str>,
+        source: &CredentialSource,
         mode: TokenMode,
         daemon: bool,
     ) -> Result<Self, PushError> {
@@ -85,7 +85,7 @@ impl<'a> Endpoint<'a> {
         };
         let intent = match std::env::var("R2WARE_PUBLISH_INTENT") {
             Err(std::env::VarError::NotPresent) => {
-                let token = credentials::token_for_origin(api_key_env, origin, mode)
+                let token = credentials::token_for_origin(source, origin, mode)
                     .map_err(|e| PushError::new("credentials", e))?;
                 return Self::new(origin, site, &token, daemon);
             }
@@ -96,7 +96,7 @@ impl<'a> Endpoint<'a> {
             return Err(invalid());
         }
         git_guard::verify_destination(origin, site)?;
-        let token = credentials::approved_token(api_key_env, origin)
+        let token = credentials::approved_token(source, origin)
             .map_err(|e| PushError::new("credentials", e))?;
         let mut endpoint = Self::new(origin, site, &token, daemon)?;
         let mut value = reqwest::header::HeaderValue::from_str(&intent).map_err(|_| invalid())?;
@@ -117,11 +117,11 @@ impl<'a> Endpoint<'a> {
             "{error}. Check the original publication status before retrying. Recovery requires the original approval and Git session. If approval expired or was denied, confirm a fresh pfly publish plan after checking the live release."
         ))
     }
-    pub fn context(mut self, target: Option<&str>, api_key_env: Option<&str>) -> Self {
+    pub fn context(mut self, target: Option<&str>, source: &CredentialSource) -> Self {
         if let Some(target) = target {
             write!(&mut self.options, " --target {}", shell_quote(target)).expect("String write");
         }
-        if let Some(name) = api_key_env {
+        if let CredentialSource::Environment(name) = source {
             write!(&mut self.options, " --api-key-env {}", shell_quote(name)).expect("String write");
         }
         self

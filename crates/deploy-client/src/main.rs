@@ -11,8 +11,8 @@ Run takeoff push NAME to deploy ./_site. Running takeoff alone pushes to default
 CLI flags override ./project.toml. The branch defaults to the configured branch,
 then the current Git branch.
 
-If api_key_env is configured, its token is required. Otherwise Takeoff checks
-TAKEOFF_API_TOKEN, then git-credential-r2ware."
+Set api_key_env or credential_helper on a target in project.toml. Otherwise
+Takeoff uses TAKEOFF_API_TOKEN. The --api-key-env option overrides the target."
 )]
 struct Cli {
     #[command(flatten)]
@@ -257,7 +257,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Command::PrepareDeploy(args) => {
             let c = args.connection.resolve(&cwd)?;
             deploy_client::prepare::prepare_deploy(
-                &cwd, &c.url, &c.site, &c.branch, c.api_key_env.as_deref(), args.verify_git,
+                &cwd, &c.url, &c.site, &c.branch, &c.credentials, args.verify_git,
             )?;
         }
         Command::CdnUrl(args) => {
@@ -266,7 +266,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 &c.url,
                 &c.site,
                 &c.branch,
-                c.api_key_env.as_deref(),
+                &c.credentials,
             )?;
             if args.json {
                 #[derive(serde::Serialize)]
@@ -295,7 +295,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 &c.url,
                 &c.site,
                 c.branch.as_deref(),
-                c.api_key_env.as_deref(),
+                &c.credentials,
                 c.target.as_deref(),
                 local_preview,
             );
@@ -328,7 +328,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 &c.url,
                 &c.site,
                 &c.branch,
-                c.api_key_env.as_deref(),
+                &c.credentials,
                 c.target.as_deref(),
             )?)?;
         }
@@ -340,7 +340,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     &c.site,
                     &c.branch,
                     &upload.to_string(),
-                    c.api_key_env.as_deref(),
+                    &c.credentials,
                     c.target.as_deref(),
                 )?)?;
             } else {
@@ -356,7 +356,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     &c.branch,
                     &id.to_string(),
                     rollback,
-                    c.api_key_env.as_deref(),
+                    &c.credentials,
                     c.target.as_deref(),
                 )?)?;
             }
@@ -373,7 +373,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         deploy_id: &args.deploy.expect("required deploy").to_string(),
                         manifest_id: args.manifest.as_deref().expect("required manifest"),
                     },
-                    c.api_key_env.as_deref(),
+                    &c.credentials,
                     c.target.as_deref(),
                 )?)?;
             } else {
@@ -382,7 +382,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     &c.site,
                     &c.branch,
                     &args.upload.expect("required upload").to_string(),
-                    c.api_key_env.as_deref(),
+                    &c.credentials,
                     c.target.as_deref(),
                 )?)?;
             }
@@ -403,7 +403,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     release_id: args.release,
                     expected_generation: args.expected_generation,
                 },
-                c.api_key_env.as_deref(),
+                &c.credentials,
                 c.target.as_deref(),
             )?)?;
         }

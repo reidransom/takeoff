@@ -196,7 +196,7 @@ mod tests {
             cdn_prefixes: vec!["_emails/".into()],
             checksum: false,
             concurrency: 4,
-            api_key_env: None,
+            credentials: Default::default(),
             target: None,
             timings: false,
         };
@@ -221,7 +221,7 @@ mod tests {
             cdn_prefixes: vec!["private".into(), "private/guests/files/".into()],
             checksum: false,
             concurrency: 1,
-            api_key_env: None,
+            credentials: Default::default(),
             target: None,
             timings: false,
         };
@@ -269,7 +269,7 @@ mod tests {
             cdn_prefixes: vec![],
             checksum: false,
             concurrency: 1,
-            api_key_env: None,
+            credentials: Default::default(),
             target: None,
             timings: false,
         };
@@ -289,7 +289,7 @@ mod tests {
     #[test]
     fn obsolete_live_is_rejected_without_aliasing_main() {
         let root = tempfile::tempdir().unwrap();
-        let mut options = PushOptions { site: "site".into(), branch: "live".into(), cdn_prefixes: vec![], checksum: false, concurrency: 1, api_key_env: None, target: None, timings: false };
+        let mut options = PushOptions { site: "site".into(), branch: "live".into(), cdn_prefixes: vec![], checksum: false, concurrency: 1, credentials: Default::default(), target: None, timings: false };
         let error = scan(root.path(), &options).unwrap_err().to_string();
         assert!(error.contains("branch_unavailable") && error.contains("obsolete_branch"));
         options.branch = "main".into();
@@ -312,7 +312,7 @@ mod tests {
             cdn_prefixes: vec!["published-local/".into()],
             checksum: false,
             concurrency: 1,
-            api_key_env: None,
+            credentials: Default::default(),
             target: None,
             timings: false,
         };
