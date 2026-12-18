@@ -106,6 +106,11 @@ fn is_valid_token(token: &str) -> bool {
     !token.is_empty() && token.len() <= 8192 && token.bytes().all(|b| b.is_ascii_graphic())
 }
 
+/// Canonical service origin accepted by the credential helper.
+pub fn service_origin(endpoint: &str) -> Option<String> {
+    normalize_origin(endpoint).map(|normalized| normalized.origin)
+}
+
 fn normalize_origin(origin: &str) -> Option<NormalizedOrigin> {
     let url = reqwest::Url::parse(origin).ok()?;
     let host_str = url.host_str()?;

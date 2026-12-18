@@ -60,12 +60,56 @@ pub(super) struct PushArgs {
 #[derive(Default, Deserialize)]
 struct Project {
     #[serde(default, deserialize_with = "deserialize_table")]
-    takeoff: BTreeMap<String, Table<TakeoffConfig>>,
+    takeoff: BTreeMap<String, Target>,
     #[serde(default, deserialize_with = "deserialize_table")]
     tool: ProjectTools,
     #[serde(default)]
     cdnware: Option<Table<CdnwareConfig>>,
 }
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Target {
+    Short(Destination),
+    Expanded(Table<TakeoffConfig>),
+}
+
+#[derive(Deserialize)]
+#[serde(try_from = "String")]
+struct Destination {
+    origin: String,
+    site: Option<String>,
+}
+
+impl TryFrom<String> for Destination {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        const INVALID: &str = "expected an HTTPS origin (HTTP allowed on loopback) optionally followed by one site slug";
+        // Inspect the raw path before URL parsing can normalize away dot segments.
+        let (scheme, rest) = value.split_once("://").ok_or(INVALID)?;
+        let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+        if !(scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
+            || authority.is_empty()
+            || authority.ends_with(':')
+            || value.contains(['@', '\\', '?', '#'])
+            || value.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err(INVALID);
+        }
+        let origin = deploy_client::credentials::service_origin(&format!("{scheme}://{authority}"))
+            .ok_or(INVALID)?;
+        let site = if path.is_empty() {
+            None
+        } else {
+            let slug = path.strip_suffix('/').unwrap_or(path);
+            deploy_core::validate_site(slug).map_err(|_| INVALID)?;
+            Some(slug.to_owned())
+        };
+        Ok(Self { origin, site })
+    }
+}
+
 #[derive(Default, Deserialize)]
 struct ProjectTools {
     takeoff: Option<serde::de::IgnoredAny>,
@@ -140,7 +184,12 @@ impl Project {
     fn select(mut self, target: Option<&str>) -> Result<TakeoffConfig, String> {
         let name = target.unwrap_or("default");
         match self.takeoff.remove(name) {
-            Some(config) => Ok(config.0),
+            Some(Target::Short(destination)) => Ok(TakeoffConfig {
+                url: Some(destination.origin),
+                site: destination.site,
+                ..TakeoffConfig::default()
+            }),
+            Some(Target::Expanded(config)) => Ok(config.0),
             None if name == "default" => Ok(TakeoffConfig::default()),
             None => Err(format!(
                 "unknown takeoff environment {name:?}; configure [takeoff.{name}] in project.toml"
@@ -293,21 +342,22 @@ fn git_branch(cwd: &Path) -> Result<String, String> {
     Ok(branch)
 }
 
+fn parse_project(text: &str) -> Result<Project, String> {
+    let project: Project = toml::from_str(text).map_err(|_| {
+        "invalid project.toml: expected target URLs or settings tables under [takeoff] and supported [cdnware] fields".to_owned()
+    })?;
+    if project.tool.takeoff.is_some() {
+        return Err(
+            "obsolete [tool.takeoff] configuration; use [takeoff.default] and branch instead of target"
+                .into(),
+        );
+    }
+    Ok(project)
+}
+
 fn load_project(cwd: &Path) -> Result<Project, String> {
     match std::fs::read_to_string(cwd.join("project.toml")) {
-        Ok(text) => {
-            let project: Project = toml::from_str(&text).map_err(|_| {
-                "invalid project.toml: expected supported fields in [takeoff.<environment>] and [cdnware] tables"
-                    .to_owned()
-            })?;
-            if project.tool.takeoff.is_some() {
-                return Err(
-                    "obsolete [tool.takeoff] configuration; use [takeoff.default] and branch instead of target"
-                        .into(),
-                );
-            }
-            Ok(project)
-        }
+        Ok(text) => parse_project(&text),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Project::default()),
         Err(_) => Err("cannot read project.toml".into()),
     }
@@ -412,6 +462,117 @@ mod tests {
 
     fn config(cwd: &Path, text: &str) {
         std::fs::write(cwd.join("project.toml"), text).unwrap();
+    }
+
+    #[test]
+    fn compact_targets_match_expanded_settings_for_all_connections() {
+        let (_root, cwd) = repository();
+        for entries in [
+            r#"[takeoff]
+default = "https://r2ware.dev/expfly"
+dev = "https://r2ware.smart.r2box.dev:8444/expfly/""#,
+            r#"[takeoff.default]
+url = "https://r2ware.dev/"
+site = "expfly"
+directory = "./_site"
+[takeoff.dev]
+url = "https://r2ware.smart.r2box.dev:8444/"
+site = "expfly"
+directory = "./_site""#,
+        ] {
+            let text = format!("{entries}\n[cdnware]\nsrc = 'assets'\ndest = 'assets-rev'\n");
+            config(&cwd, &text);
+            for (flags, origin) in [
+                (&[][..], "https://r2ware.dev"),
+                (
+                    &["--target", "dev"][..],
+                    "https://r2ware.smart.r2box.dev:8444",
+                ),
+            ] {
+                let push = args(flags).resolve(&cwd).unwrap();
+                assert_eq!(push.url.trim_end_matches('/'), origin);
+                assert_eq!(push.options.site, "expfly");
+                assert_eq!(push.options.branch, "feature/initial");
+                assert_eq!(push.directory, cwd.join("_site"));
+                assert_eq!(push.options.cdn_prefixes, ["assets-rev/"]);
+                let required = connection_args(flags).resolve(&cwd).unwrap();
+                let optional = connection_args(flags)
+                    .resolve_optional_branch(&cwd)
+                    .unwrap();
+                assert_eq!(required.url, push.url);
+                assert_eq!(optional.url, push.url);
+                assert_eq!(required.site, push.options.site);
+                assert_eq!(optional.site, push.options.site);
+                assert_eq!(required.branch, push.options.branch);
+                assert_eq!(optional.branch.as_deref(), Some("feature/initial"));
+            }
+            assert_eq!(
+                std::fs::read_to_string(cwd.join("project.toml")).unwrap(),
+                text
+            );
+        }
+    }
+
+    #[test]
+    fn mixed_targets_resolve_independently_with_per_field_overrides() {
+        let (_root, cwd) = repository();
+        config(
+            &cwd,
+            r#"[takeoff]
+default = { url = "https://example.com/api/v1", site = "prod", directory = "out", branch = "main" }
+dev = "http://[::1]:8123/"
+test = "http://localhost:8080/other"
+"#,
+        );
+        let default = args(&[]).resolve(&cwd).unwrap();
+        assert_eq!(default.url, "https://example.com/api/v1");
+        assert_eq!(default.directory, cwd.join("out"));
+        let dev = args(&["--target", "dev"]).resolve(&cwd).unwrap();
+        assert_eq!(dev.url, "http://[::1]:8123");
+        assert_eq!(dev.options.site, "project-name");
+        assert_eq!(dev.options.branch, "feature/initial");
+        assert_eq!(dev.directory, cwd.join("_site"));
+        let test = args(&["--target", "test", "--url", "https://override.example"])
+            .resolve(&cwd)
+            .unwrap();
+        assert_eq!(test.options.site, "other");
+        assert_eq!(test.url, "https://override.example");
+        let test = connection_args(&["--target", "test", "--site", "override"])
+            .resolve(&cwd)
+            .unwrap();
+        assert_eq!(test.url, "http://localhost:8080");
+        assert_eq!(test.site, "override");
+    }
+
+    #[test]
+    fn invalid_destinations_are_rejected_before_path_normalization_or_selection() {
+        for value in [
+            "http://example.com/site",
+            "ftp://localhost/site",
+            "https:///site",
+            "https://host:/site",
+            "https://host:99999/site",
+            "https://host//",
+            "https://host/site//",
+            "https://host/site/sub",
+            "https://host/site/..",
+            "https://host/%2e/site",
+            "https://host/./site",
+            "https://host/UPPER",
+            "https://host/site%2Fother",
+            "https://host/site?token=secret",
+            "https://secret@host/site",
+            "https://@host",
+            "https://host/#secret",
+            r"https://host\site",
+            " https://host",
+            "https://host/site ",
+        ] {
+            let text = format!("[takeoff]\ndev = '{value}'");
+            let error = parse_project(&text).err().expect(value);
+            assert!(!error.contains(value));
+            assert!(!error.contains("secret"));
+        }
     }
 
     #[test]
@@ -1052,7 +1213,7 @@ bucket_key_prefix = "production/prod/storage/"
             .unwrap();
             assert_eq!(
                 error,
-                "invalid project.toml: expected supported fields in [takeoff.<environment>] and [cdnware] tables"
+                "invalid project.toml: expected target URLs or settings tables under [takeoff] and supported [cdnware] fields"
             );
             assert_eq!(
                 ConnectionArgs::default().resolve(&cwd).err().unwrap(),
