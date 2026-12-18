@@ -5,8 +5,14 @@ use deploy_client::{dry_run_directory, operations, push_directory};
 #[derive(Parser)]
 #[command(
     name = "takeoff",
-    about = "Deploy a site using a named environment and the current Git branch",
-    after_help = "Settings: CLI flags override [takeoff.<target>] in ./project.toml; --target defaults to default. --branch defaults to the configured branch, then the current Git branch. Authentication: configured api_key_env selects a required token variable; otherwise DASH_API_TOKEN overrides api_key in ~/.config/dash/credentials.toml, falling back to git-credential-r2ware. With no subcommand, deploy using push."
+    about = "Deploy a site using a named target and the current Git branch",
+    after_help = "Configure a target with takeoff target add NAME https://host/site.
+Run takeoff push NAME to deploy ./_site. Running takeoff alone pushes to default.
+CLI flags override ./project.toml. The branch defaults to the configured branch,
+then the current Git branch.
+
+If api_key_env is configured, its token is required. Otherwise Takeoff checks
+DASH_API_TOKEN, ~/.config/dash/credentials.toml and git-credential-r2ware in order."
 )]
 struct Cli {
     #[command(flatten)]
@@ -54,10 +60,18 @@ impl Cli {
 }
 #[derive(Subcommand)]
 enum Command {
-    /// Deploy using flags, project.toml [takeoff.<target>] settings, or built-in defaults
+    /// Deploy a source directory to a named target
+    #[command(after_help = "Run takeoff push dev to deploy ./_site to dev or use --directory dist to deploy dist.
+If dev is both a target and a directory, use takeoff push --target dev for the
+target or takeoff push ./dev for the directory.")]
     Push(config::PushArgs),
     /// Manage deployment targets in ./project.toml
-    #[command(subcommand)]
+    #[command(
+        subcommand,
+        after_help = "Run takeoff target add dev https://example.com/site to add a local target.
+Omit the site slug to use the working directory name. These commands only
+manage settings in the current directory."
+    )]
     Target(config::TargetCommand),
     /// Check the deployment destination and provision only a missing preview
     PrepareDeploy(PrepareDeployArgs),
@@ -653,6 +667,12 @@ dev = "https://dev.example/site"
             vec!["--help"],
             vec!["push", "--help"],
             vec!["help", "push"],
+            vec!["target", "--help"],
+            vec!["target", "add", "--help"],
+            vec!["target", "list", "--help"],
+            vec!["target", "rename", "--help"],
+            vec!["target", "set-url", "--help"],
+            vec!["target", "remove", "--help"],
             vec!["releases", "--help"],
             vec!["status", "--help"],
             vec!["recover", "--help"],

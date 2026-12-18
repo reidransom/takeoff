@@ -22,7 +22,7 @@ pub(super) struct PushArgs {
     /// Existing Dash website slug (default: current working-directory basename)
     #[arg(long)]
     pub site: Option<String>,
-    /// Configuration environment from project.toml (default default)
+    /// Named target in ./project.toml (defaults to "default")
     #[arg(long)]
     pub target: Option<String>,
     /// Existing Dash publication branch (default: configured branch, then Git branch)
@@ -191,7 +191,7 @@ impl Project {
             Some(Target::Expanded(config)) => Ok(config.0),
             None if name == "default" => Ok(TakeoffConfig::default()),
             None => Err(format!(
-                "unknown takeoff environment {name:?}; configure [takeoff.{name}] in project.toml"
+                "unknown takeoff target {name:?}. Run takeoff target list to see configured targets"
             )),
         }
     }
@@ -228,7 +228,7 @@ pub(super) struct ConnectionArgs {
     /// Existing Dash website slug (default: current working-directory basename)
     #[arg(long)]
     pub site: Option<String>,
-    /// Configuration environment from project.toml (default default)
+    /// Named target in ./project.toml (defaults to "default")
     #[arg(long)]
     pub target: Option<String>,
     /// Existing Dash publication branch (default: configured branch, then Git branch)
@@ -901,7 +901,7 @@ bucket_key_prefix = "production/prod/storage/"
             "release",
         ];
         let error = args(&flags).resolve(&cwd).err().unwrap();
-        assert!(error.contains("unknown takeoff environment"));
+        assert!(error.contains("unknown takeoff target"));
         assert!(error.contains("missing"));
         assert_eq!(connection_args(&flags).resolve(&cwd).err().unwrap(), error);
     }

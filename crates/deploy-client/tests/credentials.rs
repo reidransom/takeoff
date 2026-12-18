@@ -1140,3 +1140,69 @@ fn positional_push_rejects_ambiguous_or_missing_names_before_connecting() {
     run_project(&default, &["push", "./dev", "--dry-run"]);
     assert_plan(&default, "local.html");
 }
+
+#[test]
+fn managed_targets_route_pushes_and_inspection_to_the_selected_origin() {
+    let (default, dev) = target_project();
+    let home = default.home.path();
+    let project = home.join("project.toml");
+    let initial = std::fs::read_to_string(&project).unwrap();
+    for (args, server) in [
+        (&["push"][..], &default),
+        (&["push", "dev"][..], &dev),
+        (&["push", "--target", "dev"][..], &dev),
+    ] {
+        run_project(&default, args);
+        let calls = std::mem::take(&mut *server.calls.lock().unwrap());
+        let (_, upload) = calls
+            .iter()
+            .find(|(route, _)| route == "POST /v1/websites/site/uploads")
+            .expect("upload on selected origin");
+        assert_eq!(upload["branch"], "main");
+        assert!(upload["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["path"] == "index.html"));
+    }
+
+    std::fs::create_dir(home.join("dist")).unwrap();
+    std::fs::write(home.join("dist/alternate.html"), "override").unwrap();
+    run_project(
+        &default,
+        &["push", "dev", "--directory", "dist", "--dry-run"],
+    );
+    assert_plan(&dev, "alternate.html");
+    run_project(&default, &["releases", "--target", "dev"]);
+    let calls = std::mem::take(&mut *dev.calls.lock().unwrap());
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, "GET /api/v1/sites/site/releases?branch=main");
+    assert_eq!(std::fs::read_to_string(&project).unwrap(), initial);
+
+    run_project(&default, &["target", "rename", "dev", "staging"]);
+    let staging = Fixture::new("success");
+    let destination = format!("{}/site", staging.origin);
+    run_project(&default, &["target", "set-url", "staging", &destination]);
+    run_project(&default, &["push", "staging", "--dry-run"]);
+    assert_plan(&staging, "index.html");
+    run_project(&default, &["target", "remove", "staging"]);
+    let output = default
+        .project_command()
+        .args(["push", "--target", "staging", "--dry-run"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    for server in [&default, &dev, &staging] {
+        assert!(server.calls.lock().unwrap().is_empty());
+    }
+    let remaining = std::fs::read_to_string(project)
+        .unwrap()
+        .parse::<toml::Table>()
+        .unwrap();
+    assert_eq!(remaining["other"]["keep"].as_bool(), Some(true));
+    assert_eq!(remaining["takeoff"].as_table().unwrap().len(), 1);
+    assert_eq!(
+        remaining["takeoff"]["default"].as_str().unwrap(),
+        format!("{}/site", default.origin)
+    );
+}

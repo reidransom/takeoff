@@ -64,7 +64,7 @@ Without project configuration, the defaults are:
 | --- | --- | --- |
 | Dash URL | Credential `api_endpoint`, or `https://r2ware.dev` if unset | `--url https://dash.example` |
 | Website | Current working directory name, such as `my-project` | `--site existing-site` |
-| Environment / branch | `default` / current Git branch | `--target dev` / `--branch preview` |
+| Target / branch | `default` / current Git branch | `--target dev` / `--branch preview` |
 | Source directory | `./_site` | `--directory ./dist` or positional `./dist` |
 | CDN prefixes | `["assets/"]` | Repeat `--cdn-prefix` to replace the list; `--no-cdn` to disable it |
 
@@ -107,8 +107,8 @@ publication permissions.
 
 ## Optional overrides
 
-CLI options override the selected `[takeoff.<environment>]` in `project.toml`,
-then builtins. `--target` defaults to `default`; environments never inherit.
+CLI options override the selected target in `project.toml`. Each target uses
+built-in defaults for omitted settings and inherits nothing from other targets.
 
 ```bash
 takeoff --directory ./dist --site existing-site --no-cdn --dry-run
@@ -127,46 +127,88 @@ Don't mix root deployment options with a subcommand.
 
 ## Multiple deployment targets
 
-Define named environments in `./project.toml`, outside built output:
+Keep `./project.toml` in the project root, outside the build output. Add one
+line per target under `[takeoff]`.
 
 ```toml
-[takeoff.default]
-url = "https://prod.example.com/"
-site = "my-project"
-branch = "live"
+[takeoff]
+default = "https://r2ware.dev/expfly"
+dev = "https://r2ware.smart.r2box.dev:8444/expfly"
+```
+
+The URL combines the service origin with a single Dash site slug. Here both
+targets deploy `./_site` to the site `expfly` on the current Git branch.
+Omit the slug to use the working directory name. Use HTTPS except for local
+loopback testing. Keep credentials, query strings and fragments out of URLs.
+
+You can create the same configuration from the CLI. These commands only
+manage local settings. They work without Git, credentials or a build.
+
+```bash
+takeoff target add default https://r2ware.dev/expfly
+takeoff target add dev https://r2ware.smart.r2box.dev:8444/expfly
+takeoff target list
+```
+
+Once the website and publication branch are enabled in Dash, preview or deploy
+from the project root. Even a dry run contacts the selected service.
+
+```bash
+takeoff push --dry-run              # Preview the default target.
+takeoff push                        # Deploy to default, just like takeoff.
+takeoff push dev                    # Deploy to dev.
+takeoff push dev --directory dist   # Deploy dist instead of _site.
+takeoff releases --target dev       # Inspect dev releases.
+```
+
+If `dev` names both a target and a directory, `takeoff push dev` stops.
+Use `takeoff push --target dev` for the target or `takeoff push ./dev` for the
+directory. A bare name matching only a directory still selects that source.
+For scripts, prefer `--target dev` so a missing target fails even if a local
+`dev` directory exists. Without the `push` subcommand, a positional argument
+always selects the source directory.
+
+To rename, redirect or remove a local target, run the corresponding command.
+
+```bash
+takeoff target rename dev staging
+takeoff target set-url staging https://staging.example.com/expfly
+takeoff target remove staging
+```
+
+### Per-target settings
+
+Use a table for overrides. Takeoff accepts inline and expanded tables together
+with URL strings. In a table, specify the service URL and site separately.
+`target set-url` preserves the other fields. Giving it an origin alone clears
+the explicit site.
+
+```toml
+[takeoff]
+default = { url = "https://r2ware.dev", site = "expfly" }
 
 [takeoff.dev]
-url = "https://dev.example.com/"
-site = "my-project"
+url = "https://r2ware.smart.r2box.dev:8444"
+site = "expfly"
+directory = "./dist"
 branch = "preview"
 api_key_env = "DEV_API_TOKEN"
 ```
 
-`takeoff` selects `default`; `--target dev` selects `dev`. Each environment is
-independent: omitted settings use builtins, not values from `default`.
-The website and publication branch must already exist and be enabled in Dash.
+**CDNware compatibility.** If CDNware reads this same project file, keep
+every target in table form and include the `cdn_base_url` required by CDNware
+for preparation. Its shared-project reader rejects string entries, including
+those created by `target add`. Running `cdnware --config - _site` bypasses
+project discovery.
 
-```bash
-takeoff --dry-run                # Preview default/prod.
-takeoff                         # Publish default/prod.
-takeoff --target dev --dry-run   # Preview dev.
-takeoff --target dev             # Publish dev.
-takeoff releases --target dev    # Inspect dev releases.
-```
+Use `--branch` or the table's `branch` outside Git or in detached HEAD.
+`cdn_prefixes` replaces the CDN path list and `[]` disables CDN uploads.
+The obsolete `[tool.takeoff]` namespace is rejected.
 
-Set `DEV_API_TOKEN` to the dev instance's API key before using `dev`.
-Configured `api_key_env` variables are required: missing, empty, or invalid
-values fail without fallback. Without `api_key_env`, Takeoff uses
-`DASH_API_TOKEN`, then `api_key` from the credentials file. Keep secrets out
-of `project.toml` and built output; store only the variable name there.
-
-`--target` selects the environment; `--branch` selects the publication branch
-within that environment. CLI flags override its settings. Omit `branch` to
-use the current Git branch; outside Git or in detached HEAD, set it explicitly.
-
-Tables accept `url`, `site`, `branch`, `directory`, `cdn_prefixes` (`[]` disables
-CDN), and `api_key_env`. Missing non-default environments and obsolete
-`[tool.takeoff]` fail; see [USAGE.md](USAGE.md#command-options) for branch limits.
+When using the example dev table, set `DEV_API_TOKEN` to that instance's API
+key. A configured `api_key_env` must name a valid token variable. Without it,
+Takeoff checks `DASH_API_TOKEN`, the credentials file and then
+`git-credential-r2ware`. Keep secrets out of `project.toml` and built output.
 
 A successful push prints `published`. Later pushes upload only missing content.
 Files you remove disappear from the new release. Everything in the output
