@@ -288,13 +288,17 @@ impl Fixture {
     fn command(&self) -> Command {
         self.command_for(None)
     }
-    fn command_for(&self, operation: Option<&str>) -> Command {
+    fn project_command(&self) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_takeoff"));
         command
             .current_dir(self.home.path())
             .env_clear()
             .env("HOME", self.home.path())
             .env("PATH", std::env::var_os("PATH").unwrap());
+        command
+    }
+    fn command_for(&self, operation: Option<&str>) -> Command {
+        let mut command = self.project_command();
         if let Some(operation) = operation {
             command.arg(operation);
         }
@@ -1061,4 +1065,78 @@ exit 1
         assert!(stderr.contains("git-credential-r2ware"), "{stderr}");
         assert!(fixture.calls.lock().unwrap().is_empty());
     }
+}
+
+fn run_project(fixture: &Fixture, args: &[&str]) {
+    let output = fixture.project_command().args(args).output().unwrap();
+    assert!(
+        output.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn target_project() -> (Fixture, Fixture) {
+    let default = Fixture::new("success");
+    let dev = Fixture::new("success");
+    let home = default.home.path();
+    assert!(Command::new("git")
+        .env_clear()
+        .env("HOME", home)
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .current_dir(home)
+        .args(["init", "-q", "-b", "main"])
+        .status()
+        .unwrap()
+        .success());
+    std::fs::write(home.join("project.toml"), "[other]\nkeep = true\n").unwrap();
+    for (name, server) in [("default", &default), ("dev", &dev)] {
+        let destination = format!("{}/site", server.origin);
+        run_project(&default, &["target", "add", name, &destination]);
+    }
+    (default, dev)
+}
+
+fn assert_plan(server: &Fixture, path: &str) {
+    let calls = std::mem::take(&mut *server.calls.lock().unwrap());
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(calls[0].0, "POST /v1/websites/site/plan");
+    let request = &calls[0].1;
+    assert_eq!(request["branch"], "main");
+    assert!(request["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f["path"] == path));
+}
+
+#[test]
+fn positional_push_rejects_ambiguous_or_missing_names_before_connecting() {
+    let (default, dev) = target_project();
+    let source = default.home.path().join("dev");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(source.join("local.html"), "local").unwrap();
+    for name in ["dev", "misspelled"] {
+        let output = default
+            .project_command()
+            .args(["push", name, "--dry-run"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(name), "{stderr}");
+        if name == "dev" {
+            assert!(
+                stderr.contains("--target dev") && stderr.contains("./dev"),
+                "{stderr}"
+            );
+        }
+    }
+    assert!(default.calls.lock().unwrap().is_empty());
+    assert!(dev.calls.lock().unwrap().is_empty());
+
+    run_project(&default, &["push", "--target", "dev", "--dry-run"]);
+    assert_plan(&dev, "index.html");
+    run_project(&default, &["push", "./dev", "--dry-run"]);
+    assert_plan(&default, "local.html");
 }

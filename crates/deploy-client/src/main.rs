@@ -24,7 +24,12 @@ impl Cli {
         I: IntoIterator<Item = T>,
         T: Into<std::ffi::OsString> + Clone,
     {
-        let mut command = Self::command();
+        // Only explicit push can use a positional target with --directory.
+        let mut command = Self::command().mut_arg("positional", |arg| {
+            arg.value_name("DIRECTORY")
+                .help("Source directory (default ./_site)")
+                .conflicts_with("directory")
+        });
         let matches = command.try_get_matches_from_mut(args)?;
         // Clap's args_conflicts_with_subcommands stops recognizing subcommands after
         // root flags, allowing their names to be consumed as DIRECTORY instead.
@@ -41,7 +46,9 @@ impl Cli {
         Self::from_arg_matches(&matches)
     }
 
-    fn into_command(self) -> Command {
+    fn into_command(mut self) -> Command {
+        // Without a subcommand the positional argument is always a directory.
+        self.push.directory = self.push.directory.or(self.push.positional.take());
         self.command.unwrap_or(Command::Push(self.push))
     }
 }
@@ -458,7 +465,7 @@ mod tests {
                 panic!("source directory must dispatch push");
             };
             assert_eq!(
-                args.positional_directory.as_deref(),
+                args.directory.or(args.positional).as_deref(),
                 Some(std::path::Path::new("output"))
             );
             assert_eq!(args.site.as_deref(), Some("example"));
@@ -572,18 +579,71 @@ mod tests {
     }
 
     #[test]
+    fn positional_push_distinguishes_names_from_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        std::fs::write(
+            cwd.join("project.toml"),
+            r#"
+[takeoff]
+default = "https://prod.example/site"
+dev = "https://dev.example/site"
+"#,
+        )
+        .unwrap();
+        let resolve = |values: &[&str]| {
+            let mut values = values.to_vec();
+            values.extend(["--branch", "main"]);
+            let Command::Push(args) = parse(&values).unwrap().into_command() else {
+                panic!("expected push");
+            };
+            args.resolve(cwd)
+        };
+        let check = |values: &[&str], target: Option<&str>, directory: &str| {
+            let push = resolve(values).unwrap();
+            assert_eq!(push.options.target.as_deref(), target, "{values:?}");
+            assert_eq!(push.directory, cwd.join(directory), "{values:?}");
+        };
+        check(&["push"], None, "_site");
+        check(&["dev"], None, "dev");
+        check(&["push", "dev"], Some("dev"), "_site");
+        check(&["push", "dev", "--directory", "out"], Some("dev"), "out");
+        assert!(resolve(&["push", "missing"])
+            .err()
+            .unwrap()
+            .contains("missing"));
+
+        std::fs::create_dir(cwd.join("out")).unwrap();
+        check(&["push", "out"], None, "out");
+        std::fs::create_dir(cwd.join("dev")).unwrap();
+        assert!(resolve(&["push", "dev"])
+            .err()
+            .unwrap()
+            .contains("--target dev"));
+        check(&["push", "--target", "dev"], Some("dev"), "_site");
+        check(&["push", "--target", "dev", "dev"], Some("dev"), "dev");
+        check(&["push", "./dev"], None, "dev");
+        check(&["push", "dev/"], None, "dev");
+        for args in [
+            ["push", "out", "--directory", "other"],
+            ["push", "--directory", "other", "out"],
+        ] {
+            assert!(resolve(&args).err().unwrap().contains("--directory"));
+        }
+    }
+
+    #[test]
     fn deployment_source_and_cdn_conflicts_are_rejected() {
-        for prefix in [vec![], vec!["push"]] {
-            for conflicting in [
-                vec!["output", "--directory", "other"],
-                vec!["--directory", "other", "output"],
-                vec!["--no-cdn", "--cdn-prefix", "assets/"],
-                vec!["--cdn-prefix", "assets/", "--no-cdn"],
-            ] {
-                let values: Vec<_> = prefix.iter().chain(&conflicting).copied().collect();
-                let error = parse(&values).err().unwrap();
-                assert_eq!(error.kind(), ErrorKind::ArgumentConflict, "{values:?}");
-            }
+        for values in [
+            vec!["output", "--directory", "other"],
+            vec!["--directory", "other", "output"],
+            vec!["--no-cdn", "--cdn-prefix", "assets/"],
+            vec!["--cdn-prefix", "assets/", "--no-cdn"],
+            vec!["push", "--no-cdn", "--cdn-prefix", "assets/"],
+            vec!["push", "--cdn-prefix", "assets/", "--no-cdn"],
+        ] {
+            let error = parse(&values).err().unwrap();
+            assert_eq!(error.kind(), ErrorKind::ArgumentConflict, "{values:?}");
         }
     }
 

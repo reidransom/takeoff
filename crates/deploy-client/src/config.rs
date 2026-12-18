@@ -10,15 +10,11 @@ use std::process::Command;
 
 #[derive(Args, Default)]
 pub(super) struct PushArgs {
-    /// Source directory; overrides the selected takeoff environment (default ./_site)
-    #[arg(value_name = "DIRECTORY")]
-    pub positional_directory: Option<PathBuf>,
-    /// Source directory; alternative to positional DIRECTORY (default ./_site)
-    #[arg(
-        long,
-        value_name = "DIRECTORY",
-        conflicts_with = "positional_directory"
-    )]
+    /// Configured target name or source directory (use ./NAME to force a path)
+    #[arg(value_name = "TARGET_OR_DIRECTORY")]
+    pub positional: Option<PathBuf>,
+    /// Source directory override (default ./_site)
+    #[arg(long, value_name = "DIRECTORY")]
     pub directory: Option<PathBuf>,
     /// Authenticated takeoffd origin (default: Dash credentials' public service origin)
     #[arg(long)]
@@ -386,13 +382,48 @@ pub(super) struct Resolved {
     pub verify_git: bool,
 }
 impl PushArgs {
-    pub fn resolve(self, cwd: &Path) -> Result<Resolved, String> {
+    fn resolve_positional(&mut self, cwd: &Path, project: &Project) -> Result<(), String> {
+        let Some(arg) = self.positional.take() else {
+            return Ok(());
+        };
+        // Compare the original spelling so ./dev, dev/ and non-UTF-8 paths stay paths.
+        let bare = arg
+            .to_str()
+            .filter(|_| self.target.is_none() && arg.file_name() == Some(arg.as_os_str()));
+        if let Some(name) = bare {
+            let directory = match std::fs::metadata(cwd.join(&arg)) {
+                Ok(metadata) => metadata.is_dir(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                Err(e) => return Err(format!("cannot check source directory {name:?}: {e}")),
+            };
+            match (project.takeoff.contains_key(name), directory) {
+                (true, true) => return Err(format!(
+                    "{name:?} is both a target and a directory. Use takeoff push --target {name} or takeoff push ./{name}"
+                )),
+                (true, false) => {
+                    self.target = Some(name.to_owned());
+                    return Ok(());
+                }
+                (false, false) => return Err(format!(
+                    "no target or directory named {name:?}. Run takeoff target list to see configured targets"
+                )),
+                (false, true) => {}
+            }
+        }
+        if self.directory.is_some() {
+            return Err("cannot combine a positional source directory with --directory".into());
+        }
+        self.directory = Some(arg);
+        Ok(())
+    }
+
+    pub fn resolve(mut self, cwd: &Path) -> Result<Resolved, String> {
         let mut project = load_project(cwd)?;
+        self.resolve_positional(cwd, &project)?;
         let shared = project.cdnware.take();
         let mut config = project.select(self.target.as_deref())?;
         let directory = self
             .directory
-            .or(self.positional_directory)
             .or(config.directory.take())
             .unwrap_or_else(|| PathBuf::from("./_site"));
         if directory.as_os_str().is_empty() {
@@ -1005,7 +1036,7 @@ bucket_key_prefix = "production/prod/storage/"
                 cwd.join("explicit")
             );
         }
-        assert!(Cli::try_parse_from(["push", "one", "--directory", "two"]).is_err());
+        assert!(args(&["one", "--directory", "two"]).resolve(&cwd).is_err());
     }
 
     #[test]
