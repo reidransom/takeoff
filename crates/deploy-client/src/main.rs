@@ -49,6 +49,9 @@ impl Cli {
 enum Command {
     /// Deploy using flags, project.toml [takeoff.<target>] settings, or built-in defaults
     Push(config::PushArgs),
+    /// Manage deployment targets in ./project.toml
+    #[command(subcommand)]
+    Target(config::TargetCommand),
     /// Check the deployment destination and provision only a missing preview
     PrepareDeploy(PrepareDeployArgs),
     /// Print the current branch's authorized CDN base URL
@@ -193,6 +196,7 @@ fn print_json(value: &impl serde::Serialize) -> Result<(), Box<dyn std::error::E
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let cwd = std::env::current_dir()?;
     match Cli::parse().into_command() {
+        Command::Target(command) => command.run(&cwd)?,
         Command::Push(args) => {
             let resolved = args.resolve(&cwd)?;
             if resolved.verify_git {

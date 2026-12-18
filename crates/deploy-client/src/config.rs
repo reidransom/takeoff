@@ -1,3 +1,6 @@
+mod targets;
+pub(super) use targets::TargetCommand;
+
 use clap::Args;
 use deploy_client::PushOptions;
 use serde::Deserialize;
@@ -346,6 +349,13 @@ fn parse_project(text: &str) -> Result<Project, String> {
     let project: Project = toml::from_str(text).map_err(|_| {
         "invalid project.toml: expected target URLs or settings tables under [takeoff] and supported [cdnware] fields".to_owned()
     })?;
+    if project
+        .takeoff
+        .keys()
+        .any(|name| name.trim().is_empty() || name.chars().any(char::is_control))
+    {
+        return Err("expected non-empty target names without control characters".into());
+    }
     if project.tool.takeoff.is_some() {
         return Err(
             "obsolete [tool.takeoff] configuration; use [takeoff.default] and branch instead of target"
@@ -356,9 +366,13 @@ fn parse_project(text: &str) -> Result<Project, String> {
 }
 
 fn load_project(cwd: &Path) -> Result<Project, String> {
+    parse_project(&read_project(cwd)?)
+}
+
+fn read_project(cwd: &Path) -> Result<String, String> {
     match std::fs::read_to_string(cwd.join("project.toml")) {
-        Ok(text) => parse_project(&text),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Project::default()),
+        Ok(text) => Ok(text),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
         Err(_) => Err("cannot read project.toml".into()),
     }
 }
