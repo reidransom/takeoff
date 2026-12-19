@@ -393,7 +393,13 @@ fn transfer_directory<'a>(
         );
     }
     let (cdn_uploaded, cdn_reused, upload) =
-        push_upload(directory, &endpoint, options, &client, &view).map_err(identified)?;
+        push_upload(directory, &endpoint, options, &client, &view).map_err(|error| {
+            if report_id {
+                identified(error)
+            } else {
+                outcomes::unresolved(&endpoint.options, &view, &error.to_string())
+            }
+        })?;
     view.require_open().map_err(identified)?;
     Ok(Transferred {
         client,

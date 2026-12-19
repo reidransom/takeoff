@@ -101,7 +101,7 @@ pub(crate) fn send(
             slice.length,
         ));
     let response = endpoint::send(request).map_err(|e| PushError::new(slice.path, e))?;
-    endpoint::report_timing(response.headers(), phase);
+    response.report_timing(phase);
     if response.status() != StatusCode::NO_CONTENT {
         return Err(PushError::new(slice.path, endpoint::response_error(response)));
     }

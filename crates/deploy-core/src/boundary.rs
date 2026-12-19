@@ -301,8 +301,13 @@ pub fn upload_manifest(site: &str, upload_id: &str, request: &UploadRequest) -> 
 /// serde_json::Value alone accepts duplicate keys. Reject them at every depth
 /// before typed deserialization, including nested policy/error objects.
 pub fn strict_json<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, serde_json::Error> {
-    let unique: Unique = serde_json::from_slice(bytes)?;
-    serde_json::from_value(unique.0)
+    serde_json::from_value(strict_value(bytes)?)
+}
+
+/// Parse once with the same duplicate-key guarantees when a caller must
+/// inspect decoded strings before converting to a typed response.
+pub fn strict_value(bytes: &[u8]) -> Result<serde_json::Value, serde_json::Error> {
+    serde_json::from_slice::<Unique>(bytes).map(|unique| unique.0)
 }
 struct Unique(serde_json::Value);
 impl<'de> Deserialize<'de> for Unique {
