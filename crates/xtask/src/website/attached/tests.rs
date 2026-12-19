@@ -29,7 +29,7 @@ fn observation() -> (Value, Inventory, Value, Value) {
         .collect();
     let deploy = "00000000-0000-4000-8000-000000000001";
     let operation = "00000000-0000-4000-8000-000000000002";
-    let manifest = json!({"version":1,"site":"owned","branch":descriptor["branch"],"deploy_id":deploy,
+    let manifest = json!({"version":1,"site":"owned","branch":descriptor["branch"],"upload_id":deploy,
         "files":files,"private_files":[],"assets":urls});
     let mut snapshot: BTreeMap<_, _> = public
         .iter()
@@ -46,14 +46,14 @@ fn observation() -> (Value, Inventory, Value, Value) {
     );
     let manifest_id = digest(&serde_json::to_vec(&manifest).unwrap());
     let root = format!("/srv/owned/builds/{deploy}");
-    let publication = json!({"operation_id":operation,"deploy_id":deploy,"manifest_id":manifest_id,"state":"committed",
+    let publication = json!({"operation_id":operation,"upload_id":deploy,"manifest_id":manifest_id,"state":"committed",
         "result":"succeeded","expected_generation":14,"generation":15,"prior_release_id":5,
         "release_id":19,"manifest":manifest,"error":null,"attempt":1,"original_evidence":null});
     let before =
         json!({"selection":{"generation":14,"release_id":5},"publications":[],"releases":[]});
     let after = json!({"selection":{"generation":15,"release_id":19,"operation_id":operation,"public_root":format!("{root}/public")},
         "publications":[publication],"releases":[{"release_id":19,"manifest":manifest,"original_evidence":null,
-        "build_manifest":manifest,"deploy_id":deploy,"operation_id":operation,"root":root,"snapshot":snapshot}]});
+        "build_manifest":manifest,"upload_id":deploy,"operation_id":operation,"root":root,"snapshot":snapshot}]});
     (descriptor, expected, before, after)
 }
 fn write_private(path: &Path, contents: &str) {
@@ -224,7 +224,7 @@ fn committed_publications_require_exact_generation_and_unique_new_operation() {
         "/publications/0/result",
         "/publications/0/state",
         "/publications/0/manifest_id",
-        "/publications/0/manifest/deploy_id",
+        "/publications/0/manifest/upload_id",
     ] {
         let mut changed = after.clone();
         *changed.pointer_mut(pointer).unwrap() = json!("foreign");
@@ -244,15 +244,16 @@ fn committed_publications_require_exact_generation_and_unique_new_operation() {
 }
 
 #[test]
-fn retained_builds_correlate_original_deploy_manifest_and_publication() {
+fn retained_builds_correlate_original_upload_manifest_and_publication() {
     let (descriptor, expected, before, after) = observation();
     let publication = assert_publication(&descriptor, &expected, &before, &after).unwrap();
     assert_eq!(
-        publication["deploy_id"],
-        publication["manifest"]["deploy_id"]
+        publication["upload_id"],
+        publication["manifest"]["upload_id"]
     );
-    assert!(after["releases"][0].get("upload_id").is_none());
-    for field in ["deploy_id", "operation_id", "build_manifest", "root"] {
+    assert_eq!(after["releases"][0]["upload_id"], publication["upload_id"]);
+    assert!(after["releases"][0].get("deploy_id").is_none());
+    for field in ["upload_id", "operation_id", "build_manifest", "root"] {
         let mut changed = after.clone();
         changed["releases"][0][field] = json!("foreign");
         assert!(assert_publication(&descriptor, &expected, &before, &changed).is_err());
@@ -306,13 +307,13 @@ fn dry_run_deltas_and_real_cli_summary_require_version_and_correlated_ids() {
     comparison.as_object_mut().unwrap().remove("extra");
     comparison["changed"] = json!([]);
     assert!(assert_dry(&comparison, &a, &b).is_err());
-    let stdout = "published 19 site files (18 blobs uploaded), 4 cdn assets (2 multipart chunks); deploy_id: 00000000-0000-4000-8000-000000000001; operation_id: 00000000-0000-4000-8000-000000000002\n";
+    let stdout = "published 19 site files (18 blobs uploaded), 4 cdn assets (2 multipart chunks); upload_id: 00000000-0000-4000-8000-000000000001; operation_id: 00000000-0000-4000-8000-000000000002\n";
     let completed = completion(stdout).unwrap();
     assert_eq!(completed.counts, [19, 18, 4, 2]);
-    assert_eq!(completed.deploy_id, "00000000-0000-4000-8000-000000000001");
+    assert_eq!(completed.upload_id, "00000000-0000-4000-8000-000000000001");
     for bad in [
         stdout.replace("published", "staged"),
-        stdout.replace("deploy_id:", "upload_id:"),
+        stdout.replace("upload_id:", "deploy_id:"),
         stdout.replace("000000000002", "000000000001"),
         stdout.replace("4000", "3000"),
         format!("{stdout} extra"),
@@ -874,11 +875,11 @@ fn historical_inspection_preserves_original_manifest_and_evidence_without_rehash
     let evidence = json!({"protocol":"completed_build","version":1,"destination":"live",
         "manifest_id":"a".repeat(64),"request_fingerprint":null,"release_json_sha256":null});
     let mut observed = inspection(&descriptor);
-    observed["publications"] = json!([{"operation_id":operation,"deploy_id":deploy,
+    observed["publications"] = json!([{"operation_id":operation,"upload_id":deploy,
         "manifest_id":"a".repeat(64),"expected_generation":0,"state":"committed","result":"succeeded",
         "release_id":9,"generation":1,"attempt":1,"manifest":manifest,"error":null,
         "original_evidence":evidence}]);
-    observed["releases"] = json!([{"release_id":9,"deploy_id":deploy,"manifest":manifest,
+    observed["releases"] = json!([{"release_id":9,"upload_id":deploy,"manifest":manifest,
         "original_evidence":evidence}]);
     let original = observed.clone();
     validate_inspection(&descriptor, &observed, None).unwrap();

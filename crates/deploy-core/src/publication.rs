@@ -20,7 +20,7 @@ where
 pub struct Publication {
     pub version: u64,
     pub operation_id: String,
-    pub deploy_id: String,
+    pub upload_id: String,
     pub website_id: u64,
     pub branch: String,
     #[serde(deserialize_with = "required_nullable")]
@@ -44,7 +44,7 @@ pub struct Publication {
 /// The caller's original immutable publication binding and completed manifest.
 pub struct PublicationExpectation<'a> {
     pub operation_id: &'a str,
-    pub deploy_id: &'a str,
+    pub upload_id: &'a str,
     pub website_id: u64,
     pub branch: &'a str,
     pub manifest_id: &'a str,
@@ -121,11 +121,11 @@ impl Publication {
             .ok_or(PathError("current publication manifest missing"))?;
         if self.version != 1
             || self.original_evidence.is_some()
-            || !canonical_uuid(&self.deploy_id)
+            || !canonical_uuid(&self.upload_id)
             || !canonical_uuid(&self.operation_id)
-            || self.deploy_id == self.operation_id
+            || self.upload_id == self.operation_id
             || self.operation_id != expected.operation_id
-            || self.deploy_id != expected.deploy_id
+            || self.upload_id != expected.upload_id
             || self.website_id == 0
             || self.website_id > MAX_SAFE_INTEGER
             || self.website_id != expected.website_id
@@ -144,7 +144,7 @@ impl Publication {
             || manifest != expected.manifest
             || manifest.version != 1
             || validate_site(&manifest.site).is_err()
-            || manifest.deploy_id != self.deploy_id
+            || manifest.upload_id != self.upload_id
             || manifest.branch != self.branch
             || manifest_digest(manifest) != expected.manifest_id
         {
@@ -159,8 +159,8 @@ impl Publication {
         if let Some(evidence) = &self.original_evidence {
             evidence.validate(branch)?;
             if self.version != 1 || self.branch != branch || self.operation_id != operation_id
-                || !canonical_uuid(&self.operation_id) || !canonical_uuid(&self.deploy_id)
-                || self.operation_id == self.deploy_id || self.website_id == 0
+                || !canonical_uuid(&self.operation_id) || !canonical_uuid(&self.upload_id)
+                || self.operation_id == self.upload_id || self.website_id == 0
                 || self.website_id > MAX_SAFE_INTEGER || self.attempt == 0
                 || self.attempt > MAX_SAFE_INTEGER || self.expected_generation > MAX_SAFE_INTEGER
                 || self.manifest_id != evidence.manifest_id
@@ -171,7 +171,7 @@ impl Publication {
                 let PublicationManifest::Historical(value) = manifest else {
                     return Err(PathError("historical publication manifest mismatch"));
                 };
-                validate_original_manifest(value, evidence, site, branch, Some(&self.deploy_id))?;
+                validate_original_manifest(value, evidence, site, branch, Some(&self.upload_id))?;
             }
             // The recorded old outcome, including its original error, is evidence.
             return Ok(());
@@ -183,7 +183,7 @@ impl Publication {
         }
         crate::inspection::validate_manifest_inventory(manifest)?;
         self.validate(&PublicationExpectation {
-            operation_id, deploy_id: &self.deploy_id, website_id: self.website_id, branch,
+            operation_id, upload_id: &self.upload_id, website_id: self.website_id, branch,
             manifest_id: self.manifest_id.as_deref().ok_or(PathError("manifest digest missing"))?,
             expected_generation: self.expected_generation, manifest,
         })

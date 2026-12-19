@@ -176,7 +176,7 @@ mod tests {
                 version: 1,
                 site: "site".into(),
                 branch: "main".into(),
-                deploy_id: upload.into(),
+                upload_id: upload.into(),
                 files: vec![],
                 private_files: vec![],
                 assets: vec![],
@@ -186,7 +186,7 @@ mod tests {
         let digest = inventory_digest(&inventory);
         serde_json::from_value(json!({
             "version":1,"upload_id":upload,"operation_id":operation,"inventory_id":digest,"manifest_id":deploy_core::transfer::manifest_digest(&inventory.manifest),"website_id":1,"branch":"main","expected_generation":0,"state":"completed","expires_at":"2099-01-01T00:00:00Z","reserved_bytes":0,"received":[],"missing_files":[],"inventory":inventory,"provider":[],
-            "publication":{"version":1,"operation_id":operation,"deploy_id":upload,"website_id":1,"branch":"main","manifest_id":deploy_core::transfer::manifest_digest(&inventory.manifest),"expected_generation":0,"state":if result=="succeeded" {"committed"} else {"prepared"},"result":result,
+            "publication":{"version":1,"operation_id":operation,"upload_id":upload,"website_id":1,"branch":"main","manifest_id":deploy_core::transfer::manifest_digest(&inventory.manifest),"expected_generation":0,"state":if result=="succeeded" {"committed"} else {"prepared"},"result":result,
             "release_id":if result=="succeeded" {json!(1)}else{json!(null)},"generation":if result=="succeeded" {json!(1)}else{json!(null)},
             "manifest":inventory.manifest,"error":null,"attempt":1,"original_evidence":null}
         })).unwrap()
@@ -350,6 +350,8 @@ mod tests {
         let mut value = serde_json::to_value(current.publication.as_ref().unwrap()).unwrap();
         let manifest = value["manifest"].as_object_mut().unwrap();
         manifest.remove("branch");
+        let original_id = manifest.remove("upload_id").unwrap();
+        manifest.insert("deploy_id".into(), original_id);
         manifest.insert("target".into(), json!("live"));
         manifest.insert("version".into(), json!(1));
         value["manifest_id"] = json!("a".repeat(64));

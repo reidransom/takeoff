@@ -13,7 +13,7 @@ fn manifest() -> BoundaryManifest {
         version: 1,
         site: "example".into(),
         branch: "main".into(),
-        deploy_id: DEPLOY.into(),
+        upload_id: DEPLOY.into(),
         files: vec![BoundaryFile {
             path: "index.html".into(),
             size: 3,
@@ -31,7 +31,7 @@ fn manifest() -> BoundaryManifest {
 fn expectation<'a>(manifest: &'a BoundaryManifest, digest: &'a str) -> PublicationExpectation<'a> {
     PublicationExpectation {
         operation_id: OPERATION,
-        deploy_id: DEPLOY,
+        upload_id: DEPLOY,
         website_id: 42,
         branch: "main",
         manifest_id: digest,
@@ -42,7 +42,7 @@ fn expectation<'a>(manifest: &'a BoundaryManifest, digest: &'a str) -> Publicati
 
 fn committed() -> Value {
     let manifest = manifest();
-    json!({"version":1,"operation_id":OPERATION,"deploy_id":DEPLOY,"website_id":42,
+    json!({"version":1,"operation_id":OPERATION,"upload_id":DEPLOY,"website_id":42,
         "branch":"main","manifest_id":manifest_digest(&manifest),"expected_generation":3,
         "state":"committed","result":"succeeded","release_id":101,"generation":4,
         "manifest":manifest,"error":null,"attempt":1,"original_evidence":null})
@@ -90,7 +90,7 @@ fn every_original_publication_identity_component_is_checked() {
     for (field, replacement) in [
         ("version", json!(2)),
         ("operation_id", json!(DEPLOY)),
-        ("deploy_id", json!(OPERATION)),
+        ("upload_id", json!(OPERATION)),
         ("website_id", json!(43)),
         ("branch", json!("preview")),
         ("manifest_id", json!("c".repeat(64))),
@@ -117,7 +117,7 @@ fn canonical_full_manifest_and_its_own_digest_must_match() {
         "version",
         "site",
         "branch",
-        "deploy_id",
+        "upload_id",
         "files",
         "private_files",
         "assets",
@@ -262,7 +262,7 @@ fn parsing_rejects_obsolete_unknown_duplicate_missing_and_non_contract_fields() 
             .insert("extra".into(), json!(1));
         assert!(Publication::parse(&serde_json::to_vec(&value).unwrap()).is_err());
     }
-    for field in ["handoff", "upload_id", "inventory_id"] {
+    for field in ["handoff", "deploy_id", "inventory_id"] {
         let mut value = committed();
         value[field] = json!({});
         assert!(Publication::parse(&serde_json::to_vec(&value).unwrap()).is_err());
@@ -273,7 +273,7 @@ fn parsing_rejects_obsolete_unknown_duplicate_missing_and_non_contract_fields() 
         "manifest",
         "error",
         "attempt",
-        "deploy_id",
+        "upload_id",
         "manifest_id",
         "original_evidence",
     ] {
@@ -398,6 +398,8 @@ fn historical_publication_is_observational_not_a_current_success_binding() {
     assert!(current_with_evidence.validate_read("example", "main", OPERATION).is_err());
     let original_manifest = value["manifest"].as_object_mut().unwrap();
     original_manifest.remove("branch");
+    let id = original_manifest.remove("upload_id").unwrap();
+    original_manifest.insert("deploy_id".into(), id);
     original_manifest.insert("target".into(), json!("live"));
     original_manifest.insert("version".into(), json!(1));
     let publication = Publication::parse(&serde_json::to_vec(&value).unwrap()).unwrap();

@@ -1,7 +1,6 @@
 use crate::{
     authenticated_uploads::Boundary,
     boundary_error::{Error, Result},
-    dash_authorization::Dash,
     provider::Provider,
     provider_transfers::Operation,
     server_timing,
@@ -15,7 +14,7 @@ use axum::{
     Json,
 };
 use deploy_core::{
-    boundary::{Action, UploadFile},
+    boundary::UploadFile,
     hash_reader,
     transfer::CdnBlob,
 };
@@ -81,17 +80,13 @@ pub async fn plan(
     headers: HeaderMap,
 ) -> Result<Response> {
     let auth_started = Instant::now();
-    Dash::client_header(&headers)?;
-    let session = state.session(&headers, &website, &id).await?;
-    state
-        .authorize_bound(&headers, &session, Action::Upload)
-        .await?;
+    let (session, authority) = state.write_session(&headers, &website, &id).await?;
     server_timing::record("auth", auth_started.elapsed());
     let storage_started = Instant::now();
     let wanted = session.record.read().await.request.files.clone();
     let sources = sources(&state, &session.binding, &wanted, &session.upload_id).await?;
     let record = session.record.write().await;
-    state.recheck_upload(&headers, &session).await?;
+    state.recheck_upload(&headers, &session, &authority).await?;
     session.open(&record)?;
     let payload = session.build()?;
     let mut dirty_dirs: HashMap<(u64, u64), File> = HashMap::new();
@@ -172,7 +167,7 @@ pub async fn plan(
 
     let post_started = Instant::now();
     let mut record = session.record.write().await;
-    state.recheck_upload(&headers, &session).await?;
+    state.recheck_upload(&headers, &session, &authority).await?;
     session.open(&record)?;
     let mut next: Option<upload_sessions::Record> = None;
     let mut checked_keys = Vec::with_capacity(probe_results.len());

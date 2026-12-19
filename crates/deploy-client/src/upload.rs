@@ -143,7 +143,7 @@ impl View {
             )
             || inventory_digest(&self.inventory) != self.inventory_id
             || manifest_digest(&self.inventory.manifest) != self.manifest_id
-            || self.inventory.manifest.deploy_id != self.upload_id
+            || self.inventory.manifest.upload_id != self.upload_id
             || self.inventory.manifest.version != 1
             || deploy_core::validate_site(&self.inventory.manifest.site).is_err()
             || self.received.iter().chain(&self.missing_files).any(|f| f.size > MAX_SAFE_INTEGER || deploy_core::validate_digest(&f.sha256).is_err() || deploy_core::validate_relative_path(&f.path).is_err())
@@ -174,7 +174,7 @@ impl View {
         }
         p.validate(&PublicationExpectation {
             operation_id: &self.operation_id,
-            deploy_id: &self.upload_id,
+            upload_id: &self.upload_id,
             website_id: self.website_id,
             branch: &self.branch,
             manifest_id: &self.manifest_id,

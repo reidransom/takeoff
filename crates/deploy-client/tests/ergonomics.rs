@@ -257,7 +257,7 @@ impl MockServer {
                     view["publication"] = json!({
                         "version": 1,
                         "operation_id": OP,
-                        "deploy_id": UPLOAD,
+                        "upload_id": UPLOAD,
                         "website_id": 1,
                         "branch": active_branch,
                         "manifest_id": view["manifest_id"],

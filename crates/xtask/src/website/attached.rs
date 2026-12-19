@@ -423,11 +423,11 @@ fn validate_inspection(
         if !evidence.is_null() {
             let evidence: deploy_core::publication::OriginalEvidence = serde_json::from_value(evidence.clone())?;
             deploy_core::publication::validate_original_manifest(&row["manifest"], &evidence,
-                text(descriptor, "site")?, text(descriptor, "branch")?, Some(text(row, "deploy_id")?))?;
+                text(descriptor, "site")?, text(descriptor, "branch")?, Some(text(row, "upload_id")?))?;
         } else {
             let manifest: deploy_core::boundary::BoundaryManifest = serde_json::from_value(row["manifest"].clone())?;
             require(manifest.version == 1 && manifest.site == text(descriptor, "site")?
-                && manifest.branch == text(descriptor, "branch")? && manifest.deploy_id == text(row, "deploy_id")?,
+                && manifest.branch == text(descriptor, "branch")? && manifest.upload_id == text(row, "upload_id")?,
                 "release manifest identity mismatch")?;
         }
     }
@@ -475,7 +475,7 @@ fn assert_dry(comparison: &Value, previous: &Inventory, expected: &Inventory) ->
 #[derive(Debug, PartialEq)]
 pub(super) struct Completion {
     pub(super) counts: [u64; 4],
-    pub(super) deploy_id: String,
+    pub(super) upload_id: String,
     pub(super) operation_id: String,
 }
 
@@ -487,15 +487,15 @@ pub(super) fn completion(stdout: &str) -> Result<Completion> {
             && words[2..4] == ["site", "files"]
             && words[5..7] == ["blobs", "uploaded),"]
             && words[8..10] == ["cdn", "assets"]
-            && words[11..14] == ["multipart", "chunks);", "deploy_id:"]
+            && words[11..14] == ["multipart", "chunks);", "upload_id:"]
             && words[15] == "operation_id:",
         "CLI did not acknowledge published success with correlated identities",
     )?;
-    let deploy_id = words[14]
+    let upload_id = words[14]
         .strip_suffix(';')
-        .ok_or("missing deploy delimiter")?;
+        .ok_or("missing upload delimiter")?;
     let operation_id = words[16];
-    for id in [deploy_id, operation_id] {
+    for id in [upload_id, operation_id] {
         let parsed = uuid::Uuid::parse_str(id)?;
         require(
             parsed.get_version_num() == 4 && parsed.to_string() == id,
@@ -503,7 +503,7 @@ pub(super) fn completion(stdout: &str) -> Result<Completion> {
         )?;
     }
     require(
-        deploy_id != operation_id,
+        upload_id != operation_id,
         "CLI deploy and operation identities must differ",
     )?;
     Ok(Completion {
@@ -519,7 +519,7 @@ pub(super) fn completion(stdout: &str) -> Result<Completion> {
                 .ok_or("missing multipart count")?
                 .parse()?,
         ],
-        deploy_id: deploy_id.to_owned(),
+        upload_id: upload_id.to_owned(),
         operation_id: operation_id.to_owned(),
     })
 }
@@ -1027,7 +1027,7 @@ impl AttachedRun {
                 .map(|asset| asset["url"].as_str().unwrap())
                 .collect();
             require(
-                completed.deploy_id == text(publication, "deploy_id")?
+                completed.upload_id == text(publication, "upload_id")?
                     && completed.operation_id == text(publication, "operation_id")?
                     && completed.counts[0] == public_inventory(&expected, "site").len() as u64
                     && completed.counts[2] == unique_assets.len() as u64,
@@ -1044,7 +1044,7 @@ impl AttachedRun {
                 self.inspect(Some(generation(&after)?))? == after,
                 "publication/readback race",
             )?;
-            self.evidence["scenarios"].as_array_mut().unwrap().push(json!({"scenario":label,"selection":after["selection"],"operation_id":publication["operation_id"],"deploy_id":publication["deploy_id"],"manifest_id":publication["manifest_id"],"manifest":publication["manifest"],"stdout":stdout.trim(),"cli_counts":completed.counts,"http":http}));
+            self.evidence["scenarios"].as_array_mut().unwrap().push(json!({"scenario":label,"selection":after["selection"],"operation_id":publication["operation_id"],"upload_id":publication["upload_id"],"manifest_id":publication["manifest_id"],"manifest":publication["manifest"],"stdout":stdout.trim(),"cli_counts":completed.counts,"http":http}));
             self.save()?;
             if initial_a.is_none() {
                 initial_a = Some((expected.clone(), assets.clone(), after["selection"].clone()));

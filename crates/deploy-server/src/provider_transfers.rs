@@ -12,7 +12,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
-use deploy_core::{boundary::Action, transfer::{multipart_count, CdnBlob}};
+use deploy_core::transfer::{multipart_count, CdnBlob};
 use serde::{Deserialize, Serialize};
 use std::{sync::Arc, time::Instant};
 
@@ -94,19 +94,6 @@ pub(crate) fn checkpoint(
 fn index(session: &Session, entry_id: &str) -> Result<usize> {
     session.asset_indices.get(entry_id).copied().ok_or_else(Error::invalid)
 }
-async fn bound(
-    state: &Boundary,
-    headers: &HeaderMap,
-    website: &str,
-    id: &str,
-) -> Result<Arc<Session>> {
-    crate::dash_authorization::Dash::client_header(headers)?;
-    let session = state.session(headers, website, id).await?;
-    state
-        .authorize_bound(headers, &session, Action::Upload)
-        .await?;
-    Ok(session)
-}
 pub async fn single(
     State(state): State<Arc<Boundary>>,
     Path((website, id, entry_id)): Path<(String, String, String)>,
@@ -114,7 +101,7 @@ pub async fn single(
     body: Body,
 ) -> Result<Response> {
     let auth_started = Instant::now();
-    let session = bound(&state, &headers, &website, &id).await?;
+    let (session, authority) = state.write_session(&headers, &website, &id).await?;
     server_timing::record("auth", auth_started.elapsed());
     let storage_started = Instant::now();
     let mut record = session.record.write().await;
@@ -142,7 +129,7 @@ pub async fn single(
     let provider_started = Instant::now();
     let reusable = state.provider.reusable(&blob).await?;
     server_timing::record("provider", provider_started.elapsed());
-    state.recheck_upload(&headers, &session).await?;
+    state.recheck_upload(&headers, &session, &authority).await?;
     if reusable {
         let storage_started = Instant::now();
         checkpoint(&session, &mut record, i, Operation::Available)?;
@@ -181,7 +168,7 @@ pub async fn part(
     body: Body,
 ) -> Result<Response> {
     let auth_started = Instant::now();
-    let session = bound(&state, &headers, &website, &id).await?;
+    let (session, authority) = state.write_session(&headers, &website, &id).await?;
     server_timing::record("auth", auth_started.elapsed());
     let storage_started = Instant::now();
     let mut record = session.record.write().await;
@@ -207,7 +194,7 @@ pub async fn part(
         let provider_started = Instant::now();
         let reusable = state.provider.reusable(&blob).await?;
         server_timing::record("provider", provider_started.elapsed());
-        state.recheck_upload(&headers, &session).await?;
+        state.recheck_upload(&headers, &session, &authority).await?;
         if reusable {
             let storage_started = Instant::now();
             checkpoint(&session, &mut record, i, Operation::Available)?;
@@ -250,7 +237,7 @@ pub async fn part(
         return Err(Error::conflict("provider_unresolved"));
     };
     let provider_started = Instant::now();
-    state.recheck_upload(&headers, &session).await?;
+    state.recheck_upload(&headers, &session, &authority).await?;
     etags[part_index] = state
         .provider
         .part(&blob, &upload_id, number, temp.file, &payload)
@@ -276,7 +263,7 @@ pub async fn complete(
     headers: HeaderMap,
 ) -> Result<Response> {
     let auth_started = Instant::now();
-    let session = bound(&state, &headers, &website, &id).await?;
+    let (session, authority) = state.write_session(&headers, &website, &id).await?;
     server_timing::record("auth", auth_started.elapsed());
     let storage_started = Instant::now();
     let mut record = session.record.write().await;
@@ -314,7 +301,7 @@ pub async fn complete(
     // upload, or our own completion may have succeeded without a response.
     let provider_started = Instant::now();
     let reusable = state.provider.reusable(&blob).await?;
-    state.recheck_upload(&headers, &session).await?;
+    state.recheck_upload(&headers, &session, &authority).await?;
     if reusable {
         state.provider.abort(&blob, &upload_id).await?;
         server_timing::record("provider", provider_started.elapsed());

@@ -522,7 +522,7 @@ pub fn scenarios(
         let http = runtime.http(&expected, assets)?;
         check_publication(descriptor, &expected, &known, &before, &after, &observed, &http)?;
         let completed = super::attached::completion(&stdout)?;
-        require(completed.deploy_id == text(&observed.deployment, "deploy_id")?
+        require(completed.upload_id == text(&observed.deployment, "upload_id")?
             && completed.operation_id == text(&observed.deployment, "operation_id")?
             && completed.counts[0] == public(&expected).len() as u64,
             "CLI completion differs from recorded publication")?;

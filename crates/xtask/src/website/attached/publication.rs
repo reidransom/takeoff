@@ -21,7 +21,7 @@ fn assert_completed_build(
     let root = Path::new(text(release, "root")?);
     let build = Path::new(text(descriptor, "site")?)
         .join("builds")
-        .join(text(publication, "deploy_id")?);
+        .join(text(publication, "upload_id")?);
     require(
         root.is_absolute()
             && root.ends_with(build)
@@ -29,7 +29,7 @@ fn assert_completed_build(
         "Dash did not retain and select the original deploy build",
     )?;
     require(
-        ["manifest", "deploy_id", "operation_id"]
+        ["manifest", "upload_id", "operation_id"]
             .iter()
             .all(|key| release[*key] == publication[*key])
             && release["build_manifest"] == publication["manifest"],
@@ -100,7 +100,7 @@ pub(super) fn assert_publication<'a>(
         manifest["version"] == 1
             && manifest["site"] == descriptor["site"]
             && manifest["branch"] == descriptor["branch"]
-            && manifest["deploy_id"] == publication["deploy_id"]
+            && manifest["upload_id"] == publication["upload_id"]
             && manifest["private_files"] == json!([])
             && text(publication, "manifest_id")? == digest(&serde_json::to_vec(manifest)?),
         "canonical manifest identity mismatch",
@@ -152,7 +152,7 @@ fn assert_committed_outcome(publication: &Value, selection: &Value, before: &Val
 /// obey the shared wire validator. Top-level identity is bound by the inspector.
 pub(super) fn validate_observed_publication(descriptor: &Value, row: &Value) -> Result<()> {
     let mut envelope = serde_json::Map::new();
-    for key in ["operation_id", "deploy_id", "manifest_id", "expected_generation",
+    for key in ["operation_id", "upload_id", "manifest_id", "expected_generation",
         "state", "result", "release_id", "generation", "manifest", "error", "attempt",
         "original_evidence"] {
         envelope.insert(key.into(), row.get(key).ok_or("incomplete inspected publication")?.clone());

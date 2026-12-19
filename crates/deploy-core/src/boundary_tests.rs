@@ -25,7 +25,7 @@ fn validates_mixed_inputs_without_losing_private_role() {
     let manifest = upload_manifest("example", "7ce8d243-dbad-4e16-85ba-4c0ff94527f9", &request);
     assert_eq!(manifest.private_files[0].path, "_emails/receipt.html");
     assert_eq!(manifest.files[0].path, "index.html");
-    assert_eq!(manifest.deploy_id, "7ce8d243-dbad-4e16-85ba-4c0ff94527f9");
+    assert_eq!(manifest.upload_id, "7ce8d243-dbad-4e16-85ba-4c0ff94527f9");
     assert_eq!(manifest_digest(&manifest).len(), 64);
 }
 #[test]
@@ -43,7 +43,7 @@ fn matches_agreed_canonical_empty_manifest_digest() {
     );
     assert_eq!(
         manifest_digest(&manifest),
-        "ef24c5ed0163406a731105f124049ac8dd8fb98a1b4eec41a07dc964199b7e4c"
+        "ce282e28ac9d8edabd6f27aa00f313bc15e862957a758a363970a0c992cef587"
     );
 }
 #[test]
@@ -122,7 +122,7 @@ fn branch_identity_and_revision_are_digest_inputs_not_aliases() {
     };
     let main = upload_manifest("example", "7ce8d243-dbad-4e16-85ba-4c0ff94527f9", &request);
     request.branch = "preview".into();
-    let preview = upload_manifest("example", &main.deploy_id, &request);
+    let preview = upload_manifest("example", &main.upload_id, &request);
     assert_ne!(manifest_digest(&main), manifest_digest(&preview));
     for branch in ["live", "", "Main", "1main", "-main", "main-", "a/b"] {
         request.branch = branch.into();
@@ -161,7 +161,7 @@ fn private_pages_have_distinct_roots_and_no_email_quota() {
     let manifest = upload_manifest("example", id, &request);
     assert_eq!(manifest.private_files.len(), 4);
     crate::inspection::validate_manifest_inventory(&manifest).unwrap();
-    assert_eq!(manifest_digest(&manifest), "ecc417a77353c6f59225bcb30b6a72f91b3130a33def62abce03884dddf6257b");
+    assert_eq!(manifest_digest(&manifest), "22190228539bfd97a2c692e4e851743501f10bd94587871ab558e048c1f14eb9");
     for i in 0..101 {
         request.files.push(file(FileRole::Private, &format!("private/guests/{i}.html")));
     }

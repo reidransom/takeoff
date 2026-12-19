@@ -67,7 +67,7 @@ pub async fn finalize(
         let _drain = session.active_writes.write().await;
         return Ok(());
     }
-    state.recheck_upload(headers, session).await?;
+    state.authorize_bound(headers, session, deploy_core::boundary::Action::Upload).await?;
     let root = session.build()?;
     if record.state != UploadState::Finalizing {
         session.open(&record)?;
@@ -120,10 +120,7 @@ async fn reserve_metadata_in_memory(
 ) -> Result<u64> {
     let extra = bytes.saturating_sub(record.metadata_bytes);
     let entries = state.sessions.entries.lock().await;
-    let occupied = entries
-        .values()
-        .try_fold(0u64, |sum, s| sum.checked_add(s.charge.lock().unwrap().0))
-        .ok_or_else(Error::limit)?;
+    let occupied = state.sessions.occupied_bytes(&entries)?;
     if extra
         > state
             .sessions

@@ -75,7 +75,11 @@ async fn handle(State(objects): State<Objects>, request: Request) -> AxumRespons
     assert!(!url.as_str().contains(ACCESS));
     assert!(!url.as_str().contains(SECRET));
     assert!(!parts.headers.contains_key("cookie"));
-    assert!(!parts.headers.contains_key(deploy_core::boundary::PUBLISH_INTENT));
+    assert!(!parts.headers.contains_key("x-r2ware-publish-intent"));
+    for secret in ["owner-token", "synthetic-service-secret-longer-than-32-characters"] {
+        assert!(!parts.uri.to_string().contains(secret));
+        assert!(parts.headers.values().all(|v| !v.to_str().unwrap().contains(secret)));
+    }
     assert_eq!(parts.headers.get_all("authorization").iter().count(), 1);
     assert!(!parts
         .headers

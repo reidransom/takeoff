@@ -27,7 +27,7 @@ pub struct DashPublication {
 struct Publish<'a> {
     version: u64,
     operation_id: &'a str,
-    deploy_id: &'a str,
+    upload_id: &'a str,
     branch: &'a str,
     expected_generation: u64,
     manifest_id: &'a str,
@@ -37,7 +37,7 @@ struct Publish<'a> {
 #[derive(Serialize)]
 struct Recovery<'a> {
     version: u64,
-    deploy_id: &'a str,
+    upload_id: &'a str,
     manifest_id: &'a str,
 }
 
@@ -60,7 +60,7 @@ fn at_stage(mut error: Error, stage: &str) -> Error {
 fn expectation(record: &Record) -> PublicationExpectation<'_> {
     PublicationExpectation {
         operation_id: &record.operation_id,
-        deploy_id: &record.upload_id,
+        upload_id: &record.upload_id,
         website_id: record.binding.website_id,
         branch: &record.binding.branch,
         manifest_id: &record.manifest_id,
@@ -187,19 +187,9 @@ impl Dash {
         &self,
         method: Method,
         url: Url,
-        headers: Option<&HeaderMap>,
+        headers: &HeaderMap,
     ) -> Result<RequestBuilder> {
-        let request = self
-            .client
-            .request(method, url)
-            .header(
-                "x-dash-service-authorization",
-                self.service_authorization.clone(),
-            );
-        match headers {
-            Some(headers) => Self::client_request(request, headers),
-            None => Ok(request.header("x-website-protocol-version", "1")),
-        }
+        self.client_request(self.client.request(method, url), headers)
     }
 
     pub async fn publish(
@@ -211,12 +201,12 @@ impl Dash {
             .publication_request(
                 Method::POST,
                 self.publication_url(record, "publications")?,
-                Some(headers),
+                headers,
             )?
             .json(&Publish {
                 version: 1,
                 operation_id: &record.operation_id,
-                deploy_id: &record.upload_id,
+                upload_id: &record.upload_id,
                 branch: &record.binding.branch,
                 expected_generation: record.binding.expected_generation,
                 manifest_id: &record.manifest_id,
@@ -234,13 +224,11 @@ impl Dash {
         })
     }
 
-    /// Ordinary observations are service-only. Approved uploads also need
-    /// the same client session and intent, even when observing a lost reply.
+    /// Observing a lost response requires both the client and service credentials.
     pub async fn publication(&self, headers: &HeaderMap, record: &Record) -> Result<Option<DashPublication>> {
         let url = self.publication_url(record, &format!("publications/{}", record.operation_id))?;
-        let client = record.binding.intent_digest.as_ref().map(|_| headers);
         let meta =
-            bounded_response_meta(self.publication_request(Method::GET, url, client)?).await?;
+            bounded_response_meta(self.publication_request(Method::GET, url, headers)?).await?;
         if meta.status == StatusCode::NOT_FOUND
             && safe_denial(meta.status, &meta.bytes)
                 .is_some_and(|e| e.body.code == "operation_not_found")
@@ -269,10 +257,10 @@ impl Dash {
             &format!("publications/{}/recover", record.operation_id),
         )?;
         let request = self
-            .publication_request(Method::POST, url, Some(headers))?
+            .publication_request(Method::POST, url, headers)?
             .json(&Recovery {
                 version: 1,
-                deploy_id: &record.upload_id,
+                upload_id: &record.upload_id,
                 manifest_id: &record.manifest_id,
             });
         let meta = bounded_response_meta(request)
@@ -298,15 +286,15 @@ mod tests {
     use deploy_core::transfer::manifest_digest;
     use serde_json::{json, Value};
 
-    const DEPLOY: &str = "7ce8d243-dbad-4e16-85ba-4c0ff94527f9";
-    const OPERATION: &str = "a6dc92c0-23f7-4a03-8a58-ad3b7f463045";
+    const UPLOAD: &str = "7ce8d243-dbad-4e16-85ba-4c0ff94527f9";
+    const OPERATION: &str = "9d8297c5-6554-4b37-9299-e3aa73ee8dea";
 
     fn manifest() -> BoundaryManifest {
         BoundaryManifest {
             version: 1,
             site: "example".into(),
             branch: "main".into(),
-            deploy_id: DEPLOY.into(),
+            upload_id: UPLOAD.into(),
             files: vec![],
             private_files: vec![],
             assets: vec![],
@@ -316,7 +304,7 @@ mod tests {
     fn expected<'a>(manifest: &'a BoundaryManifest, digest: &'a str) -> PublicationExpectation<'a> {
         PublicationExpectation {
             operation_id: OPERATION,
-            deploy_id: DEPLOY,
+            upload_id: UPLOAD,
             website_id: 42,
             branch: "main",
             manifest_id: digest,
@@ -327,7 +315,7 @@ mod tests {
 
     fn outcome() -> Value {
         let manifest = manifest();
-        json!({"version":1,"operation_id":OPERATION,"deploy_id":DEPLOY,"website_id":42,
+        json!({"version":1,"operation_id":OPERATION,"upload_id":UPLOAD,"website_id":42,
             "branch":"main","manifest_id":manifest_digest(&manifest),"expected_generation":3,
             "state":"committed","result":"succeeded","release_id":101,"generation":4,
             "manifest":manifest,"error":null,"attempt":1,"original_evidence":null})
@@ -340,7 +328,7 @@ mod tests {
         let publish = serde_json::to_value(Publish {
             version: 1,
             operation_id: OPERATION,
-            deploy_id: DEPLOY,
+            upload_id: UPLOAD,
             branch: "main",
             expected_generation: 3,
             manifest_id: &digest,
@@ -349,17 +337,23 @@ mod tests {
         .unwrap();
         assert_eq!(
             publish,
-            json!({"version":1,"operation_id":OPERATION,"deploy_id":DEPLOY,
+            json!({"version":1,"operation_id":OPERATION,"upload_id":UPLOAD,
             "branch":"main","expected_generation":3,"manifest_id":digest,"manifest":manifest})
+        );
+        // Shared with Dash test_takeoff_protocol.py, including nested identity.
+        use sha2::{Digest, Sha256};
+        assert_eq!(
+            format!("{:x}", Sha256::digest(serde_json::to_vec(&publish).unwrap())),
+            "17686024c3cea724d849ff7d30c497979d06293fe8a4071d9607ccbca3e76b76"
         );
         assert_eq!(
             serde_json::to_value(Recovery {
                 version: 1,
-                deploy_id: DEPLOY,
+                upload_id: UPLOAD,
                 manifest_id: &digest,
             })
             .unwrap(),
-            json!({"version":1,"deploy_id":DEPLOY,"manifest_id":digest})
+            json!({"version":1,"upload_id":UPLOAD,"manifest_id":digest})
         );
     }
 
@@ -424,8 +418,8 @@ mod tests {
         let digest = manifest_digest(&manifest);
         let expected = expected(&manifest, &digest);
         for (field, replacement) in [
-            ("deploy_id", json!(OPERATION)),
-            ("operation_id", json!(DEPLOY)),
+            ("upload_id", json!(OPERATION)),
+            ("operation_id", json!(UPLOAD)),
             ("manifest_id", json!("a".repeat(64))),
             ("website_id", json!(43)),
             ("expected_generation", json!(4)),
@@ -519,43 +513,44 @@ mod tests {
         .unwrap()
     }
 
+    fn client_headers() -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", "Bearer current-client-token".parse().unwrap());
+        headers
+    }
+
     #[tokio::test]
     async fn generic_requests_scope_credentials_and_never_follow_redirects() {
-        for user in [true, false] {
+        let headers = client_headers();
+        for method in [Method::POST, Method::GET] {
             let (url, request, task) = fixture(
                 b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_vec(),
             )
             .await;
             let dash = configured_dash(url.as_str());
-            let mut headers = HeaderMap::new();
-            headers.insert(
-                "authorization",
-                "Bearer current-client-token".parse().unwrap(),
-            );
-            bounded_response(
-                dash.publication_request(Method::POST, url, user.then_some(&headers))
-                    .unwrap()
-                    .json(&json!({"version":1})),
-            )
-            .await
-            .unwrap();
+            let submit = method == Method::POST;
+            let request_builder = dash.publication_request(method, url, &headers).unwrap();
+            let request_builder = if submit {
+                request_builder.json(&json!({"version":1}))
+            } else {
+                request_builder
+            };
+            bounded_response(request_builder).await.unwrap();
             let request = String::from_utf8(request.await.unwrap()).unwrap();
             let head = request.to_ascii_lowercase();
             assert!(!head.contains("x-dash-service-id:"));
             assert!(head.contains("x-website-protocol-version: 1\r\n"));
             assert!(head.contains("x-dash-service-authorization: bearer synthetic-service-secret-at-least-32-bytes\r\n"));
             assert!(!head.contains("x-takeoff-"));
-            assert_eq!(
-                head.contains("\r\nauthorization: bearer current-client-token\r\n"),
-                user
-            );
-            assert_eq!(request.split("\r\n\r\n").nth(1).unwrap(), "{\"version\":1}");
+            assert!(head.contains("\r\nauthorization: bearer current-client-token\r\n"));
+            let expected_body = if submit { r#"{"version":1}"# } else { "" };
+            assert_eq!(request.split_once("\r\n\r\n").unwrap().1, expected_body);
             task.await.unwrap();
         }
         let (url, request, task) = fixture(b"HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:1/stolen\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()).await;
         let dash = configured_dash(url.as_str());
         assert_eq!(
-            bounded_response(dash.publication_request(Method::GET, url, None).unwrap())
+            bounded_response(dash.publication_request(Method::GET, url, &client_headers()).unwrap())
                 .await
                 .unwrap()
                 .0,
@@ -575,7 +570,7 @@ mod tests {
         let (url, request, task) = fixture(response).await;
         let dash = configured_dash(url.as_str());
         assert_eq!(
-            bounded_response(dash.publication_request(Method::GET, url, None).unwrap())
+            bounded_response(dash.publication_request(Method::GET, url, &client_headers()).unwrap())
                 .await
                 .unwrap()
                 .1
@@ -592,7 +587,7 @@ mod tests {
         let (url, request, task) = fixture(response).await;
         let dash = configured_dash(url.as_str());
         assert_eq!(
-            bounded_response(dash.publication_request(Method::GET, url, None).unwrap())
+            bounded_response(dash.publication_request(Method::GET, url, &client_headers()).unwrap())
                 .await
                 .unwrap_err()
                 .body

@@ -120,7 +120,7 @@ impl History {
             if self.upload_id == operation { return Err(invalid()); }
             let publication: deploy_core::publication::Publication = deploy_core::publication::Publication::deserialize(&self.outcome).map_err(|_| invalid())?;
             publication.validate_read(site, branch, operation).map_err(|_| invalid())?;
-            if publication.original_evidence.is_some() || publication.deploy_id != self.upload_id
+            if publication.original_evidence.is_some() || publication.upload_id != self.upload_id
                 || publication.website_id != self.website_id || publication.state != self.state
                 || publication.release_id != self.release_id || serde_json::to_value(publication.manifest).ok() != Some(serde_json::to_value(&self.manifest).expect("manifest JSON")) { return Err(invalid()); }
         }

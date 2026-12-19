@@ -17,7 +17,7 @@ pub fn validate_original_manifest(
     evidence: &OriginalEvidence,
     site: &str,
     branch: &str,
-    deploy_id: Option<&str>,
+    upload_id: Option<&str>,
 ) -> Result<(), PathError> {
     evidence.validate(branch)?;
     let object = value.as_object().ok_or(PathError("historical manifest is not an object"))?;
@@ -34,7 +34,7 @@ pub fn validate_original_manifest(
         || value["site"].as_str() != Some(site)
         || value["target"].as_str() != Some(evidence.destination.as_str())
         || !value[id_key].as_str().is_some_and(canonical_uuid)
-        || deploy_id.is_some_and(|id| value[id_key].as_str() != Some(id))
+        || upload_id.is_some_and(|id| value[id_key].as_str() != Some(id))
     {
         return Err(PathError("historical manifest identity differs"));
     }
@@ -88,7 +88,7 @@ impl SelectedManifest {
             (None, None) if self.generation == 0 => Ok(()),
             (Some(PublicationManifest::Current(manifest)), None)
                 if manifest.version == 1 && manifest.site == site && manifest.branch == branch
-                    && canonical_uuid(&manifest.deploy_id) => validate_manifest_inventory(manifest),
+                    && canonical_uuid(&manifest.upload_id) => validate_manifest_inventory(manifest),
             (Some(PublicationManifest::Historical(value)), Some(evidence)) =>
                 validate_original_manifest(value, evidence, site, branch, None),
             _ => Err(PathError("selected manifest evidence mismatch")),

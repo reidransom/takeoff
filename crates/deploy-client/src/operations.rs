@@ -140,7 +140,7 @@ pub fn status(
 pub struct RecoveryRequest<'a> {
     pub branch: &'a str,
     pub operation_id: &'a str,
-    pub deploy_id: &'a str,
+    pub upload_id: &'a str,
     pub manifest_id: &'a str,
 }
 
@@ -155,11 +155,11 @@ pub fn recover(
     let RecoveryRequest {
         branch,
         operation_id: id,
-        deploy_id,
+        upload_id,
         manifest_id,
     } = *request;
     identifier(id)?;
-    identifier(deploy_id)?;
+    identifier(upload_id)?;
     validate_digest(manifest_id).map_err(|e| PushError::new("Dash", e))?;
     let endpoint = Endpoint::publication(url, site, branch, source, TokenMode::Interactive, false)?
         .context(target, source);
@@ -167,13 +167,13 @@ pub fn recover(
     // Inspect first so a wrong supplied build/digest can never trigger recovery.
     let original = publication_status(&client, &endpoint, branch, id)?;
     if original.original_evidence.is_some() { return Err(PushError::new("Dash", "historical_operation: historical publications are observational only")); }
-    if original.deploy_id != deploy_id || original.manifest_id.as_deref() != Some(manifest_id) {
+    if original.upload_id != upload_id || original.manifest_id.as_deref() != Some(manifest_id) {
         return Err(PushError::new("Dash", "recovery identity mismatch"));
     }
     let reply = endpoint::json::<Publication>(
         endpoint
             .post(&client, &format!("publications/{id}/recover"))
-            .json(&json!({"version":1,"deploy_id":deploy_id,"manifest_id":manifest_id})),
+            .json(&json!({"version":1,"upload_id":upload_id,"manifest_id":manifest_id})),
     );
     let publication = match reply {
         Ok(publication) => publication,
@@ -182,7 +182,7 @@ pub fn recover(
             .map_err(|error| if error.uncertain_transport() { unknown(&endpoint, branch, id) } else { error })?,
     };
     validate_publication(&publication, site, branch, id)?;
-    if publication.deploy_id != deploy_id
+    if publication.upload_id != upload_id
         || publication.manifest_id.as_deref() != Some(manifest_id)
         || publication.expected_generation != original.expected_generation
         || publication.website_id != original.website_id

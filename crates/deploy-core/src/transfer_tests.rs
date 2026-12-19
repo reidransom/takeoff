@@ -68,7 +68,7 @@ fn derives_exact_policy_keys_escaped_urls_and_canonical_hash() {
     assert_eq!(inventory.manifest.assets, vec![blob.url.clone()]);
     assert_eq!(
         inventory_digest(&inventory),
-        "112b5e0fa6091a9c42853d0d55884fa02191945f82e10a77bbdd67332814e24c"
+        "ba1a7381939fa8649b1f52d643dbcf0dd8fd739152780fd573a2b01eb06b0d77"
     );
     let encoded = serde_json::to_vec(&inventory).unwrap();
     assert_eq!(strict_json::<Inventory>(&encoded).unwrap(), inventory);

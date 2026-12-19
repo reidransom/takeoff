@@ -136,18 +136,12 @@ struct StatusArgs {
 struct RecoverArgs {
     #[command(flatten)]
     connection: config::ConnectionArgs,
-    #[arg(long, requires_all = ["deploy", "manifest"])]
+    /// Original transfer UUID, also required with direct Dash recovery
+    #[arg(long)]
+    upload: uuid::Uuid,
+    /// Recover through Dash using the original operation and manifest
+    #[arg(long, requires = "manifest")]
     publication: Option<uuid::Uuid>,
-    /// Recover through takeoffd using the original transfer identity
-    #[arg(
-        long,
-        required_unless_present = "publication",
-        conflicts_with = "publication"
-    )]
-    upload: Option<uuid::Uuid>,
-    /// Original completed build identity for direct Dash recovery
-    #[arg(long, requires = "publication")]
-    deploy: Option<uuid::Uuid>,
     #[arg(long, requires = "publication")]
     manifest: Option<String>,
 }
@@ -370,7 +364,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     &operations::RecoveryRequest {
                         branch: &c.branch,
                         operation_id: &publication.to_string(),
-                        deploy_id: &args.deploy.expect("required deploy").to_string(),
+                        upload_id: &args.upload.to_string(),
                         manifest_id: args.manifest.as_deref().expect("required manifest"),
                     },
                     &c.credentials,
@@ -381,7 +375,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     &c.url,
                     &c.site,
                     &c.branch,
-                    &args.upload.expect("required upload").to_string(),
+                    &args.upload.to_string(),
                     &c.credentials,
                     c.target.as_deref(),
                 )?)?;
@@ -512,7 +506,7 @@ mod tests {
                 "recover",
                 "--publication",
                 id,
-                "--deploy",
+                "--upload",
                 id,
                 "--manifest",
                 &"a".repeat(64)

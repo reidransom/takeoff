@@ -191,7 +191,7 @@ fn publication_checks_real_envelopes_and_rejects_private_leaks_and_wrong_account
     let descriptor = json!({"site":"fixture","site_id":1,"branch":"preview","default_branch":"release"});
     let deploy = "00000000-0000-4000-8000-000000000001";
     let operation = "00000000-0000-4000-8000-000000000002";
-    let manifest = json!({"version":1,"site":"fixture","branch":descriptor["branch"],"deploy_id":deploy,
+    let manifest = json!({"version":1,"site":"fixture","branch":descriptor["branch"],"upload_id":deploy,
         "private_files":[],"assets":urls,"files":public(&expected).iter().map(|(p,v)|json!({"path":p,"size":v["size"],"sha256":v["sha256"]})).collect::<Vec<_>>()});
     let metadata = manifest.clone();
     fs::write(envelope.join("release.json"), serde_json::to_vec(&metadata).unwrap()).unwrap();
@@ -225,7 +225,7 @@ fn publication_checks_real_envelopes_and_rejects_private_leaks_and_wrong_account
     };
     let mut publication = Publication {
         plan: json!({"assets":assets,"missing_blobs":site.iter().map(|(sha,size)|json!({"sha256":sha,"size":size})).collect::<Vec<_>>(),"cdn_uploads":uploads}),
-        deployment: json!({"version":1,"operation_id":operation,"deploy_id":deploy,"website_id":1,
+        deployment: json!({"version":1,"operation_id":operation,"upload_id":deploy,"website_id":1,
             "branch":descriptor["branch"],"manifest_id":digest(&serde_json::to_vec(&manifest).unwrap()),
             "expected_generation":0,"state":"committed","result":"succeeded","release_id":1,"generation":1,
             "manifest":manifest,"error":null,"attempt":1,"original_evidence":null}),
@@ -251,7 +251,7 @@ fn publication_checks_real_envelopes_and_rejects_private_leaks_and_wrong_account
         &[],
     )
     .unwrap();
-    for field in ["version", "website_id", "branch", "operation_id", "deploy_id", "manifest_id",
+    for field in ["version", "website_id", "branch", "operation_id", "upload_id", "manifest_id",
         "expected_generation", "state", "result", "generation", "error", "original_evidence"] {
         let original = publication.deployment.clone();
         publication.deployment[field] = json!("foreign");
