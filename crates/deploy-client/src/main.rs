@@ -5,14 +5,14 @@ use deploy_client::{dry_run_directory, operations, push_directory};
 #[derive(Parser)]
 #[command(
     name = "takeoff",
-    about = "Deploy a site using a named target and the current Git branch",
-    after_help = "Configure a target with takeoff target add NAME https://host/site.
-Run takeoff push NAME to deploy ./_site. Running takeoff alone pushes to default.
-CLI flags override ./project.toml. The branch defaults to the configured branch,
-then the current Git branch.
+    about = "Deploy a built site to a publication branch",
+    after_help = "To deploy from an archive or CI job, set TAKEOFF_API_TOKEN and run
+  takeoff target add default https://r2ware.dev/example
+  takeoff push --branch preview --expect-site example
 
-Set api_key_env or credential_helper on a target in project.toml. Otherwise
-Takeoff uses TAKEOFF_API_TOKEN. The --api-key-env option overrides the target."
+Running takeoff alone pushes ./_site to the default target. Set branch in
+./project.toml or pass --branch. To select a different token, set api_key_env
+on the target or override it with --api-key-env CI_DEPLOY_TOKEN."
 )]
 struct Cli {
     #[command(flatten)]
@@ -61,9 +61,11 @@ impl Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Deploy a source directory to a named target
-    #[command(after_help = "Run takeoff push dev to deploy ./_site to dev or use --directory dist to deploy dist.
-If dev is both a target and a directory, use takeoff push --target dev for the
-target or takeoff push ./dev for the directory.")]
+    #[command(
+        after_help = "Run takeoff push dev --branch preview to deploy ./_site to the dev target.
+Use --directory dist to deploy dist. If dev is both a target and a directory,
+use --target dev for the target or ./dev for the directory."
+    )]
     Push(config::PushArgs),
     /// Manage deployment targets in ./project.toml
     #[command(
@@ -74,27 +76,23 @@ manage settings in the current directory."
     )]
     Target(config::TargetCommand),
     /// Check the deployment destination and provision only a missing preview
-    PrepareDeploy(PrepareDeployArgs),
-    /// Print the current branch's authorized CDN base URL
+    PrepareDeploy(config::ConnectionArgs),
+    /// Print the selected branch's authorized CDN base URL
     CdnUrl(CdnUrlArgs),
     /// Report local preview, shared preview, and live website status
+    #[command(
+        after_help = "Use --branch draft to prefer an enabled draft preview over the standard preview.
+Without a token, Takeoff still reports any local preview supplied via --local-preview."
+    )]
     SiteStatus(SiteStatusArgs),
     /// Inspect retained releases and the current selection/generation snapshot
     Releases(config::ConnectionArgs),
-    /// Observe a historical Dash publication or rollback; never performs recovery
+    /// Inspect an upload, publication or rollback without performing recovery
     Status(StatusArgs),
     /// Explicitly recover the same Dash publication without scanning or uploading
     Recover(RecoverArgs),
     /// Select an explicit retained release using a generation-bound operation UUID
     Rollback(RollbackArgs),
-}
-#[derive(Args)]
-struct PrepareDeployArgs {
-    #[command(flatten)]
-    connection: config::ConnectionArgs,
-    /// Require a clean checkout matching the current origin branch
-    #[arg(long)]
-    verify_git: bool,
 }
 #[derive(Args)]
 struct CdnUrlArgs {
@@ -108,7 +106,7 @@ struct CdnUrlArgs {
 struct SiteStatusArgs {
     #[command(flatten)]
     connection: config::ConnectionArgs,
-    /// Emit a single compact JSON object matching pfly's status contract
+    /// Emit a single compact JSON object on stdout
     #[arg(long)]
     json: bool,
     /// Path to local preview status JSON (use '-' to read from stdin)
@@ -136,12 +134,13 @@ struct StatusArgs {
 struct RecoverArgs {
     #[command(flatten)]
     connection: config::ConnectionArgs,
-    /// Original transfer UUID, also required with direct Dash recovery
+    /// Original transfer UUID (recover through takeoffd by default)
     #[arg(long)]
     upload: uuid::Uuid,
-    /// Recover through Dash using the original operation and manifest
+    /// Original operation UUID for direct Dash recovery with --manifest
     #[arg(long, requires = "manifest")]
     publication: Option<uuid::Uuid>,
+    /// Original manifest digest for direct Dash recovery with --publication
     #[arg(long, requires = "publication")]
     manifest: Option<String>,
 }
@@ -214,9 +213,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Command::Target(command) => command.run(&cwd)?,
         Command::Push(args) => {
             let resolved = args.resolve(&cwd)?;
-            if resolved.verify_git {
-                deploy_client::git_guard::verify(&cwd, &resolved.options.branch)?;
-            }
             if resolved.dry_run {
                 let summary = dry_run_directory(
                     &resolved.directory,
@@ -249,10 +245,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Command::PrepareDeploy(args) => {
-            let c = args.connection.resolve(&cwd)?;
-            deploy_client::prepare::prepare_deploy(
-                &cwd, &c.url, &c.site, &c.branch, &c.credentials, args.verify_git,
-            )?;
+            let c = args.resolve(&cwd)?;
+            deploy_client::prepare::prepare_deploy(&c.url, &c.site, &c.branch, &c.credentials)?;
         }
         Command::CdnUrl(args) => {
             let c = args.connection.resolve(&cwd)?;
@@ -280,11 +274,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Command::SiteStatus(args) => {
+            let c = args.connection.resolve_optional_branch(&cwd)?;
             let local_preview = match args.local_preview.as_deref() {
                 Some(path) => Some(read_local_preview(path)?),
                 None => None,
             };
-            let c = args.connection.resolve_optional_branch(&cwd)?;
             let report = operations::site_status(
                 &c.url,
                 &c.site,
@@ -292,7 +286,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 &c.credentials,
                 c.target.as_deref(),
                 local_preview,
-            );
+            )?;
             if let Some(warning) = &report.warning {
                 eprintln!("warning: {warning}");
             }
@@ -432,6 +426,8 @@ mod tests {
     fn root_flags_dispatch_push_without_subcommand() {
         let Command::Push(args) = parse(&[
             "--site=example",
+            "--expect-site=example",
+            "--api-key-env=CI_DEPLOY_TOKEN",
             "--target=dev",
             "--branch=main",
             "--directory=output",
@@ -441,26 +437,27 @@ mod tests {
             "--checksum",
             "--timings",
             "--json",
-            "--verify-git",
         ])
         .unwrap()
         .into_command() else {
             panic!("root deployment flags must dispatch push");
         };
-        assert_eq!(args.site.as_deref(), Some("example"));
-        assert_eq!(args.target.as_deref(), Some("dev"));
-        assert_eq!(args.branch.as_deref(), Some("main"));
+        let connection = args.connection;
+        assert_eq!(connection.site.as_deref(), Some("example"));
+        assert_eq!(connection.expect_site.as_deref(), Some("example"));
+        assert_eq!(connection.api_key_env.as_deref(), Some("CI_DEPLOY_TOKEN"));
+        assert_eq!(connection.target.as_deref(), Some("dev"));
+        assert_eq!(connection.branch.as_deref(), Some("main"));
         assert_eq!(
             args.directory.as_deref(),
             Some(std::path::Path::new("output"))
         );
-        assert_eq!(args.url.as_deref(), Some("https://dash.dev.example"));
+        assert_eq!(connection.url.as_deref(), Some("https://dash.dev.example"));
         assert_eq!(args.cdn_prefix, ["media/"]);
         assert!(args.dry_run);
         assert!(args.checksum);
         assert!(args.timings);
         assert!(args.json);
-        assert!(args.verify_git);
     }
 
     #[test]
@@ -476,7 +473,7 @@ mod tests {
                 args.directory.or(args.positional).as_deref(),
                 Some(std::path::Path::new("output"))
             );
-            assert_eq!(args.site.as_deref(), Some("example"));
+            assert_eq!(args.connection.site.as_deref(), Some("example"));
         }
     }
 
@@ -500,20 +497,6 @@ mod tests {
                 .unwrap()
                 .into_command(),
             Command::Status(_)
-        ));
-        assert!(matches!(
-            parse(&[
-                "recover",
-                "--publication",
-                id,
-                "--upload",
-                id,
-                "--manifest",
-                &"a".repeat(64)
-            ])
-            .unwrap()
-            .into_command(),
-            Command::Recover(_)
         ));
         assert!(matches!(
             parse(&["rollback", "--release", "1", "--expected-generation", "0"])
@@ -544,23 +527,43 @@ mod tests {
     }
 
     #[test]
-    fn daemon_inspection_and_recovery_require_unambiguous_identity() {
+    fn recovery_requires_an_upload_and_both_or_neither_dash_identifiers() {
         let id = "00000000-0000-4000-8000-000000000001";
+        let operation = "00000000-0000-4000-8000-000000000002";
+        let manifest = "a".repeat(64);
         assert!(matches!(
             parse(&["status", "--upload", id]).unwrap().into_command(),
             Command::Status(_)
         ));
-        assert!(matches!(
-            parse(&["recover", "--upload", id]).unwrap().into_command(),
-            Command::Recover(_)
-        ));
+        for direct in [false, true] {
+            let mut values = vec!["recover", "--upload", id];
+            if direct {
+                values.extend(["--publication", operation, "--manifest", manifest.as_str()]);
+            }
+            let Command::Recover(args) = parse(&values).unwrap().into_command() else {
+                panic!("recover must dispatch Recover");
+            };
+            assert_eq!(args.upload.to_string(), id);
+            assert_eq!(args.publication, direct.then(|| operation.parse().unwrap()));
+            assert_eq!(
+                args.manifest.as_deref(),
+                direct.then_some(manifest.as_str())
+            );
+        }
         for values in [
             vec!["status", "--upload", id, "--publication", id],
+            vec!["recover"],
+            vec![
+                "recover",
+                "--publication",
+                operation,
+                "--manifest",
+                &manifest,
+            ],
             vec!["recover", "--publication", id, "--upload", id],
-            vec!["recover", "--upload", id, "--manifest", "digest"],
-            vec!["commit", "--deployment", id],
+            vec!["recover", "--upload", id, "--manifest", &manifest],
         ] {
-            assert!(parse(&values).is_err());
+            assert!(parse(&values).is_err(), "{values:?}");
         }
     }
 
@@ -580,7 +583,7 @@ mod tests {
             vec!["--timings", "releases"],
             vec!["--concurrency", "4", "push"],
             vec!["--json", "cdn-url"],
-            vec!["--verify-git", "site-status"],
+            vec!["--expect-site", "example", "site-status"],
         ] {
             assert!(parse(&values).is_err(), "{values:?}");
         }

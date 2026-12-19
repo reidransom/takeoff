@@ -2,11 +2,10 @@ mod targets;
 pub(super) use targets::TargetCommand;
 
 use clap::Args;
-use deploy_client::{credentials::{CredentialSource, GitHelper}, PushOptions};
+use deploy_client::{credentials::CredentialSource, PushOptions};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 const DEFAULT_URL: &str = "https://r2ware.dev";
 
@@ -18,19 +17,9 @@ pub(super) struct PushArgs {
     /// Source directory override (default ./_site)
     #[arg(long, value_name = "DIRECTORY")]
     pub directory: Option<PathBuf>,
-    /// Takeoff service origin (default: https://r2ware.dev)
-    #[arg(long)]
-    pub url: Option<String>,
-    /// Existing Dash website slug (default: current working-directory basename)
-    #[arg(long)]
-    pub site: Option<String>,
-    /// Named target in ./project.toml (defaults to "default")
-    #[arg(long)]
-    pub target: Option<String>,
-    /// Existing Dash publication branch (default: configured branch, then Git branch)
-    #[arg(long)]
-    pub branch: Option<String>,
-    /// Literal relative-path prefix; repeat to replace the list (default assets/)
+    #[command(flatten)]
+    pub connection: ConnectionArgs,
+    /// Repeat to replace the list of relative path prefixes (default assets/)
     #[arg(long)]
     pub cdn_prefix: Vec<String>,
     /// Disable CDN assets, overriding the configured or default prefix list
@@ -44,18 +33,12 @@ pub(super) struct PushArgs {
     /// Compute CDN asset and multipart SHA-256 checksums
     #[arg(long)]
     pub checksum: bool,
-    /// Required credential environment variable (overrides the selected target)
-    #[arg(long)]
-    pub api_key_env: Option<String>,
     /// Print per-phase timing breakdown and Server-Timing headers to stderr
     #[arg(long)]
     pub timings: bool,
     /// Emit a single compact JSON object on stdout upon successful push
     #[arg(long)]
     pub json: bool,
-    /// Verify clean Git worktree, matching non-detached branch, and HEAD == origin/<branch> before pushing
-    #[arg(long)]
-    pub verify_git: bool,
 }
 
 #[derive(Default, Deserialize)]
@@ -124,28 +107,11 @@ struct TakeoffConfig {
     directory: Option<PathBuf>,
     cdn_prefixes: Option<Vec<String>>,
     api_key_env: Option<String>,
-    credential_helper: Option<String>,
     // Shared CDN hints are parsed for type checking, never used as provider policy.
     #[allow(dead_code)]
     cdn_base_url: Option<String>,
     #[allow(dead_code)]
     bucket_key_prefix: Option<String>,
-}
-
-impl TakeoffConfig {
-    fn credentials(&mut self, cli_env: Option<String>) -> Result<CredentialSource, String> {
-        if self.credential_helper.is_some() && self.api_key_env.is_some() {
-            return Err("Choose either credential_helper or api_key_env on a Takeoff target in project.toml".into());
-        }
-        let helper = self.credential_helper.take().map(GitHelper::try_from).transpose()?;
-        Ok(if let Some(name) = cli_env.or(self.api_key_env.take()) {
-            CredentialSource::Environment(name)
-        } else if let Some(helper) = helper {
-            CredentialSource::Helper(helper)
-        } else {
-            CredentialSource::Global
-        })
-    }
 }
 
 // Parse the shared schema even though only dest affects the uploader.
@@ -241,119 +207,107 @@ where
 
 #[derive(Args, Default)]
 pub(super) struct ConnectionArgs {
-    /// Takeoff service origin or API URL (default: https://r2ware.dev)
+    /// Takeoff service origin or API URL (defaults to https://r2ware.dev)
     #[arg(long)]
     pub url: Option<String>,
-    /// Existing Dash website slug (default: current working-directory basename)
+    /// Override the target's website slug (defaults to the working directory name)
     #[arg(long)]
     pub site: Option<String>,
+    /// Require the selected target's site to match this slug
+    #[arg(long, value_name = "SLUG")]
+    pub expect_site: Option<String>,
     /// Named target in ./project.toml (defaults to "default")
     #[arg(long)]
     pub target: Option<String>,
-    /// Existing Dash publication branch (default: configured branch, then Git branch)
+    /// Publication branch (required unless configured on the target or using site-status)
     #[arg(long)]
     pub branch: Option<String>,
-    /// Required credential environment variable (overrides the selected target)
-    #[arg(long)]
+    /// Read the API token from this variable, overriding api_key_env and TAKEOFF_API_TOKEN
+    #[arg(long, value_name = "NAME")]
     pub api_key_env: Option<String>,
 }
-pub(super) struct Connection {
+
+pub(super) struct Connection<Branch> {
     pub url: String,
     pub site: String,
-    pub branch: String,
+    pub branch: Branch,
     pub credentials: CredentialSource,
     pub target: Option<String>,
 }
-pub(super) struct OptionalBranchConnection {
-    pub url: String,
-    pub site: String,
-    pub branch: Option<String>,
-    pub credentials: CredentialSource,
-    pub target: Option<String>,
+
+impl Connection<Option<String>> {
+    fn require_branch(self) -> Result<Connection<String>, String> {
+        let branch = self.branch.ok_or(
+            "missing publication branch. Use --branch or set branch on the target in project.toml",
+        )?;
+        deploy_core::validate_branch(&branch).map_err(|_| {
+            "invalid publication branch. Check --branch or the target in project.toml"
+        })?;
+        Ok(Connection {
+            url: self.url,
+            site: self.site,
+            branch,
+            credentials: self.credentials,
+            target: self.target,
+        })
+    }
 }
+
 impl ConnectionArgs {
-    pub fn resolve(self, cwd: &Path) -> Result<Connection, String> {
+    pub fn resolve(self, cwd: &Path) -> Result<Connection<String>, String> {
+        self.resolve_optional_branch(cwd)?.require_branch()
+    }
+
+    pub fn resolve_optional_branch(self, cwd: &Path) -> Result<Connection<Option<String>>, String> {
         let config = load_project(cwd)?.select(self.target.as_deref())?;
         self.resolve_with(cwd, config)
     }
 
-    pub fn resolve_optional_branch(
+    fn resolve_with(
         self,
         cwd: &Path,
-    ) -> Result<OptionalBranchConnection, String> {
-        let mut config = load_project(cwd)?.select(self.target.as_deref())?;
-        let credentials = config.credentials(self.api_key_env)?;
-        let site = match self.site.or(config.site) {
+        config: TakeoffConfig,
+    ) -> Result<Connection<Option<String>>, String> {
+        // An explicit --site must never conceal a misconfigured target.
+        let site = if let Some(expected) = &self.expect_site {
+            if self.site.as_ref().is_some_and(|site| site != expected) {
+                return Err("--site conflicts with --expect-site".into());
+            }
+            config.site
+        } else {
+            self.site.or(config.site)
+        };
+        let site = match site {
             Some(site) => site,
             None => cwd
                 .file_name()
                 .and_then(|name| name.to_str())
-                .ok_or("cannot infer site from working directory; use --site")?
+                .ok_or("cannot infer site from working directory. Use --site")?
                 .to_owned(),
         };
         deploy_core::validate_site(&site)
-            .map_err(|_| "invalid site slug; use --site with a valid website slug")?;
-        let branch = self
-            .branch
-            .or(config.branch)
-            .filter(|branch| !branch.is_empty())
-            .or_else(|| git_branch(cwd).ok());
-        Ok(OptionalBranchConnection {
-            url: self.url.or(config.url).unwrap_or_else(|| DEFAULT_URL.into()),
-            site,
-            branch,
-            credentials,
-            target: self.target,
-        })
-    }
-
-    fn resolve_with(self, cwd: &Path, mut config: TakeoffConfig) -> Result<Connection, String> {
-        let credentials = config.credentials(self.api_key_env)?;
-        let site = match self.site.or(config.site) {
-            Some(site) => site,
-            None => cwd
-                .file_name()
-                .and_then(|name| name.to_str())
-                .ok_or("cannot infer site from working directory; use --site")?
-                .to_owned(),
-        };
-        deploy_core::validate_site(&site)
-            .map_err(|_| "invalid site slug; use --site with a valid website slug")?;
+            .map_err(|_| "invalid site slug. Use --site with a valid website slug")?;
+        if self.expect_site.is_some_and(|expected| expected != site) {
+            return Err("the selected target's site does not match --expect-site".into());
+        }
         Ok(Connection {
-            url: self.url.or(config.url).unwrap_or_else(|| DEFAULT_URL.into()),
+            url: self
+                .url
+                .or(config.url)
+                .unwrap_or_else(|| DEFAULT_URL.into()),
             site,
-            branch: match self.branch.or(config.branch) {
-                Some(branch) => branch,
-                None => git_branch(cwd)?,
-            },
-            credentials,
+            branch: self
+                .branch
+                .or(config.branch)
+                .filter(|branch| !branch.is_empty()),
+            credentials: self
+                .api_key_env
+                .or(config.api_key_env)
+                .map(CredentialSource::Environment)
+                .unwrap_or_default(),
             target: self.target,
         })
     }
-}
-
-fn git_branch(cwd: &Path) -> Result<String, String> {
-    let error = || {
-        "cannot infer publication branch from Git (detached HEAD or no repository); use --branch or configure branch in project.toml".to_owned()
-    };
-    let output = Command::new("git")
-        .env_remove("R2WARE_PUBLISH_INTENT")
-        .args(["symbolic-ref", "--quiet", "HEAD"])
-        .current_dir(cwd)
-        .output()
-        .map_err(|_| error())?;
-    if !output.status.success() {
-        return Err(error());
-    }
-    let mut branch = String::from_utf8(output.stdout).map_err(|_| error())?;
-    if branch.ends_with('\n') {
-        branch.pop();
-    }
-    if !branch.starts_with("refs/heads/") || branch.len() == "refs/heads/".len() {
-        return Err(error());
-    }
-    branch.drain(.."refs/heads/".len());
-    Ok(branch)
 }
 
 fn parse_project(text: &str) -> Result<Project, String> {
@@ -394,7 +348,6 @@ pub(super) struct Resolved {
     pub options: PushOptions,
     pub dry_run: bool,
     pub json: bool,
-    pub verify_git: bool,
 }
 impl PushArgs {
     fn resolve_positional(&mut self, cwd: &Path, project: &Project) -> Result<(), String> {
@@ -402,9 +355,9 @@ impl PushArgs {
             return Ok(());
         };
         // Compare the original spelling so ./dev, dev/ and non-UTF-8 paths stay paths.
-        let bare = arg
-            .to_str()
-            .filter(|_| self.target.is_none() && arg.file_name() == Some(arg.as_os_str()));
+        let bare = arg.to_str().filter(|_| {
+            self.connection.target.is_none() && arg.file_name() == Some(arg.as_os_str())
+        });
         if let Some(name) = bare {
             let directory = match std::fs::metadata(cwd.join(&arg)) {
                 Ok(metadata) => metadata.is_dir(),
@@ -416,7 +369,7 @@ impl PushArgs {
                     "{name:?} is both a target and a directory. Use takeoff push --target {name} or takeoff push ./{name}"
                 )),
                 (true, false) => {
-                    self.target = Some(name.to_owned());
+                    self.connection.target = Some(name.to_owned());
                     return Ok(());
                 }
                 (false, false) => return Err(format!(
@@ -436,7 +389,7 @@ impl PushArgs {
         let mut project = load_project(cwd)?;
         self.resolve_positional(cwd, &project)?;
         let shared = project.cdnware.take();
-        let mut config = project.select(self.target.as_deref())?;
+        let mut config = project.select(self.connection.target.as_deref())?;
         let directory = self
             .directory
             .or(config.directory.take())
@@ -456,14 +409,10 @@ impl PushArgs {
         } else {
             self.cdn_prefix
         };
-        let connection = ConnectionArgs {
-            url: self.url,
-            site: self.site,
-            target: self.target,
-            branch: self.branch,
-            api_key_env: self.api_key_env,
-        }
-        .resolve_with(cwd, config)?;
+        let connection = self
+            .connection
+            .resolve_with(cwd, config)?
+            .require_branch()?;
         Ok(Resolved {
             directory: cwd.join(directory),
             url: connection.url,
@@ -479,7 +428,6 @@ impl PushArgs {
             },
             dry_run: self.dry_run,
             json: self.json,
-            verify_git: self.verify_git,
         })
     }
 }
@@ -526,7 +474,7 @@ mod tests {
 
     #[test]
     fn compact_targets_match_expanded_settings_for_all_connections() {
-        let (_root, cwd) = repository();
+        let (_root, cwd) = project();
         for entries in [
             r#"[takeoff]
 default = "https://r2ware.dev/expfly"
@@ -543,16 +491,16 @@ directory = "./_site""#,
             let text = format!("{entries}\n[cdnware]\nsrc = 'assets'\ndest = 'assets-rev'\n");
             config(&cwd, &text);
             for (flags, origin) in [
-                (&[][..], "https://r2ware.dev"),
+                (&["--branch", "preview"][..], "https://r2ware.dev"),
                 (
-                    &["--target", "dev"][..],
+                    &["--target", "dev", "--branch", "preview"][..],
                     "https://r2ware.smart.r2box.dev:8444",
                 ),
             ] {
                 let push = args(flags).resolve(&cwd).unwrap();
                 assert_eq!(push.url.trim_end_matches('/'), origin);
                 assert_eq!(push.options.site, "expfly");
-                assert_eq!(push.options.branch, "feature/initial");
+                assert_eq!(push.options.branch, "preview");
                 assert_eq!(push.directory, cwd.join("_site"));
                 assert_eq!(push.options.cdn_prefixes, ["assets-rev/"]);
                 let required = connection_args(flags).resolve(&cwd).unwrap();
@@ -564,7 +512,7 @@ directory = "./_site""#,
                 assert_eq!(required.site, push.options.site);
                 assert_eq!(optional.site, push.options.site);
                 assert_eq!(required.branch, push.options.branch);
-                assert_eq!(optional.branch.as_deref(), Some("feature/initial"));
+                assert_eq!(optional.branch.as_deref(), Some("preview"));
             }
             assert_eq!(
                 std::fs::read_to_string(cwd.join("project.toml")).unwrap(),
@@ -575,7 +523,7 @@ directory = "./_site""#,
 
     #[test]
     fn mixed_targets_resolve_independently_with_per_field_overrides() {
-        let (_root, cwd) = repository();
+        let (_root, cwd) = project();
         config(
             &cwd,
             r#"[takeoff]
@@ -587,18 +535,27 @@ test = "http://localhost:8080/other"
         let default = args(&[]).resolve(&cwd).unwrap();
         assert_eq!(default.url, "https://example.com/api/v1");
         assert_eq!(default.directory, cwd.join("out"));
-        let dev = args(&["--target", "dev"]).resolve(&cwd).unwrap();
-        assert_eq!(dev.url, "http://[::1]:8123");
-        assert_eq!(dev.options.site, "project-name");
-        assert_eq!(dev.options.branch, "feature/initial");
-        assert_eq!(dev.directory, cwd.join("_site"));
-        let test = args(&["--target", "test", "--url", "https://override.example"])
+        let dev = args(&["--target", "dev", "--branch", "preview"])
             .resolve(&cwd)
             .unwrap();
+        assert_eq!(dev.url, "http://[::1]:8123");
+        assert_eq!(dev.options.site, "project-name");
+        assert_eq!(dev.options.branch, "preview");
+        assert_eq!(dev.directory, cwd.join("_site"));
+        let test = args(&[
+            "--target",
+            "test",
+            "--url",
+            "https://override.example",
+            "--branch",
+            "preview",
+        ])
+        .resolve(&cwd)
+        .unwrap();
         assert_eq!(test.options.site, "other");
         assert_eq!(test.url, "https://override.example");
         let test = connection_args(&["--target", "test", "--site", "override"])
-            .resolve(&cwd)
+            .resolve_optional_branch(&cwd)
             .unwrap();
         assert_eq!(test.url, "http://localhost:8080");
         assert_eq!(test.site, "override");
@@ -717,40 +674,6 @@ api_key_env = "DEVELOPMENT_TOKEN"
         }
     }
 
-    fn git(cwd: &Path, values: &[&str]) {
-        let output = Command::new("git")
-            .args(values)
-            .current_dir(cwd)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "git {values:?}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-
-    fn repository() -> (tempfile::TempDir, PathBuf) {
-        let (root, cwd) = project();
-        git(&cwd, &["init", "--initial-branch=feature/initial"]);
-        git(
-            &cwd,
-            &[
-                "-c",
-                "user.name=Takeoff Test",
-                "-c",
-                "user.email=takeoff@example.invalid",
-                "-c",
-                "commit.gpgsign=false",
-                "commit",
-                "--allow-empty",
-                "-m",
-                "initial",
-            ],
-        );
-        (root, cwd)
-    }
-
     #[test]
     fn environment_selection_and_cli_overrides_apply_to_push_and_inspection() {
         let (_root, cwd) = project();
@@ -840,7 +763,7 @@ cdn_prefixes = ["media/", "scripts/"]
 
     #[test]
     fn selected_environment_never_inherits_default_environment() {
-        let (_root, cwd) = repository();
+        let (_root, cwd) = project();
         config(
             &cwd,
             r#"
@@ -860,14 +783,16 @@ bucket_key_prefix = "production/prod/storage/"
         assert!(selected.cdn_base_url.is_none());
         assert!(selected.bucket_key_prefix.is_none());
         assert!(selected.api_key_env.is_none());
-        let resolved = args(&["--target", "dev"]).resolve(&cwd).unwrap();
+        assert!(args(&["--target", "dev"]).resolve(&cwd).is_err());
+        let flags = ["--target", "dev", "--branch", "preview"];
+        let resolved = args(&flags).resolve(&cwd).unwrap();
         assert_eq!(resolved.url, "https://r2ware.dev");
         assert_eq!(resolved.options.site, "project-name");
-        assert_eq!(resolved.options.branch, "feature/initial");
+        assert_eq!(resolved.options.branch, "preview");
         assert_eq!(resolved.directory, cwd.join("./_site"));
         assert_eq!(resolved.options.cdn_prefixes, ["assets/"]);
         assert_eq!(resolved.options.credentials, CredentialSource::Global);
-        let connection = connection_args(&["--target", "dev"]).resolve(&cwd).unwrap();
+        let connection = connection_args(&flags).resolve(&cwd).unwrap();
         assert_eq!(connection.url, resolved.url);
         assert_eq!(connection.site, resolved.options.site);
         assert_eq!(connection.branch, resolved.options.branch);
@@ -875,23 +800,23 @@ bucket_key_prefix = "production/prod/storage/"
 
     #[test]
     fn absent_default_environment_is_the_same_when_selected_explicitly() {
-        let (_root, cwd) = repository();
+        let (_root, cwd) = project();
         for text in [
             "",
             "name = 'shared-project'\n[tool.other]\nurl = 42\n",
             "[takeoff.dev]\nurl = 'https://development.example'\nbranch = 'preview'\n",
         ] {
             config(&cwd, text);
-            let implicit = args(&[]).resolve(&cwd).unwrap();
-            let explicit = args(&["--target", "default"]).resolve(&cwd).unwrap();
+            assert!(args(&[]).resolve(&cwd).is_err());
+            let flags = ["--target", "default", "--branch", "preview"];
+            let implicit = args(&["--branch", "preview"]).resolve(&cwd).unwrap();
+            let explicit = args(&flags).resolve(&cwd).unwrap();
             assert_eq!(explicit.url, implicit.url);
             assert_eq!(explicit.directory, implicit.directory);
             assert_eq!(explicit.options.site, implicit.options.site);
-            assert_eq!(explicit.options.branch, "feature/initial");
+            assert_eq!(explicit.options.branch, "preview");
             assert_eq!(explicit.options.cdn_prefixes, implicit.options.cdn_prefixes);
-            let connection = connection_args(&["--target", "default"])
-                .resolve(&cwd)
-                .unwrap();
+            let connection = connection_args(&flags).resolve(&cwd).unwrap();
             assert_eq!(connection.url, implicit.url);
             assert_eq!(connection.site, implicit.options.site);
             assert_eq!(connection.branch, implicit.options.branch);
@@ -919,102 +844,153 @@ bucket_key_prefix = "production/prod/storage/"
     }
 
     #[test]
-    fn current_git_branch_is_resolved_each_time_and_preserved_verbatim() {
-        let (_root, cwd) = repository();
-        // Matching tags must not turn the branch into heads/feature/initial.
-        git(&cwd, &["tag", "feature/initial"]);
-        for branch in ["feature/initial", "main", "release-candidate"] {
-            if branch != "feature/initial" {
-                git(&cwd, &["switch", "-c", branch]);
-            }
-            assert_eq!(args(&[]).resolve(&cwd).unwrap().options.branch, branch);
-            assert_eq!(
-                ConnectionArgs::default().resolve(&cwd).unwrap().branch,
-                branch
-            );
+    fn branch_and_token_precedence_are_shared_by_push_and_inspection() {
+        let (_root, cwd) = project();
+        config(
+            &cwd,
+            "[takeoff.default]\nbranch = 'preview'\napi_key_env = 'CONFIG_TOKEN'\n",
+        );
+        for (flags, branch, token) in [
+            (&[][..], "preview", "CONFIG_TOKEN"),
+            (
+                &["--branch", "staging", "--api-key-env", "CLI_TOKEN"][..],
+                "staging",
+                "CLI_TOKEN",
+            ),
+        ] {
+            let expected = CredentialSource::Environment(token.into());
+            let push = args(flags).resolve(&cwd).unwrap().options;
+            let required = connection_args(flags).resolve(&cwd).unwrap();
+            let optional = connection_args(flags)
+                .resolve_optional_branch(&cwd)
+                .unwrap();
+            assert_eq!(push.branch, branch);
+            assert_eq!(required.branch, branch);
+            assert_eq!(optional.branch.as_deref(), Some(branch));
+            assert_eq!(push.credentials, expected);
+            assert_eq!(required.credentials, expected);
+            assert_eq!(optional.credentials, expected);
         }
     }
 
     #[test]
-    fn detached_head_and_non_repository_require_branch_but_allow_overrides() {
-        for detached in [false, true] {
-            let (_root, cwd) = if detached {
-                let result = repository();
-                git(&result.1, &["switch", "--detach"]);
-                result
-            } else {
-                project()
-            };
+    fn missing_or_invalid_publication_branch_is_rejected_before_connecting() {
+        let (_root, cwd) = project();
+        let optional = ConnectionArgs::default()
+            .resolve_optional_branch(&cwd)
+            .unwrap();
+        assert_eq!(optional.branch, None);
+        assert_eq!(optional.credentials, CredentialSource::Global);
+        for text in [
+            "",
+            "[takeoff.default]\nbranch = ''",
+            "[takeoff.default]\nbranch = 'live'",
+        ] {
+            config(&cwd, text);
             let error = args(&[]).resolve(&cwd).err().unwrap();
             assert!(error.contains("--branch"));
             assert_eq!(
                 ConnectionArgs::default().resolve(&cwd).err().unwrap(),
                 error
             );
+            let flags = ["--branch", "preview"];
             assert_eq!(
-                args(&["--branch", "explicit"])
-                    .resolve(&cwd)
-                    .unwrap()
-                    .options
-                    .branch,
-                "explicit"
+                args(&flags).resolve(&cwd).unwrap().options.branch,
+                "preview"
             );
             assert_eq!(
-                connection_args(&["--branch", "explicit"])
-                    .resolve(&cwd)
-                    .unwrap()
-                    .branch,
-                "explicit"
+                connection_args(&flags).resolve(&cwd).unwrap().branch,
+                "preview"
             );
-            config(&cwd, "[takeoff.default]\nbranch = 'configured'\n");
+        }
+        config(&cwd, "[takeoff.default]\nbranch = 'main'");
+        for invalid in ["", " ", "live", "a/b"] {
+            let flags = ["--branch", invalid];
+            assert!(args(&flags).resolve(&cwd).is_err());
+            assert!(connection_args(&flags).resolve(&cwd).is_err());
+        }
+    }
+
+    #[test]
+    fn expected_site_checks_the_selected_target_before_any_override() {
+        let (_root, cwd) = project();
+        config(
+            &cwd,
+            "[takeoff]\ndefault = 'https://example.com/prod'\ndev = { site = 'test' }\nlocal = {}",
+        );
+        for (target, site) in [
+            ("default", "prod"),
+            ("dev", "test"),
+            ("local", "project-name"),
+        ] {
+            let mut flags = vec![
+                "--target",
+                target,
+                "--branch",
+                "preview",
+                "--expect-site",
+                site,
+            ];
+            for explicit in [false, true] {
+                if explicit {
+                    flags.extend(["--site", site]);
+                }
+                assert_eq!(args(&flags).resolve(&cwd).unwrap().options.site, site);
+                assert_eq!(connection_args(&flags).resolve(&cwd).unwrap().site, site);
+                assert_eq!(
+                    connection_args(&flags)
+                        .resolve_optional_branch(&cwd)
+                        .unwrap()
+                        .site,
+                    site
+                );
+            }
+        }
+        for extra in [
+            vec!["--expect-site", "prod"],
+            vec!["--expect-site", "prod", "--site", "prod"],
+            vec!["--expect-site", "test", "--site", "prod"],
+            vec!["--expect-site", ""],
+        ] {
+            let mut flags = vec!["--target", "dev", "--branch", "preview"];
+            flags.extend(extra);
+            let error = args(&flags).resolve(&cwd).err().unwrap();
+            assert!(error.contains("--expect-site"));
+            assert_eq!(connection_args(&flags).resolve(&cwd).err().unwrap(), error);
             assert_eq!(
-                args(&[]).resolve(&cwd).unwrap().options.branch,
-                "configured"
-            );
-            assert_eq!(
-                ConnectionArgs::default().resolve(&cwd).unwrap().branch,
-                "configured"
-            );
-            assert_eq!(
-                args(&["--branch", "override"])
-                    .resolve(&cwd)
-                    .unwrap()
-                    .options
-                    .branch,
-                "override"
-            );
-            assert_eq!(
-                connection_args(&["--branch", "override"])
-                    .resolve(&cwd)
-                    .unwrap()
-                    .branch,
-                "override"
+                connection_args(&flags)
+                    .resolve_optional_branch(&cwd)
+                    .err()
+                    .unwrap(),
+                error
             );
         }
     }
 
     #[test]
-    fn no_ancestor_config_discovery_but_git_uses_enclosing_repository() {
-        let (_root, repository) = repository();
+    fn ancestor_config_is_not_discovered() {
+        let (_root, parent) = project();
         config(
-            &repository,
+            &parent,
             "[takeoff.default]\nsite = 'parent'\nbranch = 'main'\ndirectory = 'parent-output'\ncdn_prefixes = []\n",
         );
-        let cwd = repository.join("nested-site");
+        let cwd = parent.join("nested-site");
         std::fs::create_dir(&cwd).unwrap();
-        let resolved = args(&[]).resolve(&cwd).unwrap();
+        assert!(args(&[]).resolve(&cwd).is_err());
+        let resolved = args(&["--branch", "preview"]).resolve(&cwd).unwrap();
         assert_eq!(resolved.options.site, "nested-site");
-        assert_eq!(resolved.options.branch, "feature/initial");
         assert_eq!(resolved.directory, cwd.join("./_site"));
         assert_eq!(resolved.options.cdn_prefixes, ["assets/"]);
-        let connection = ConnectionArgs::default().resolve(&cwd).unwrap();
+        let connection = ConnectionArgs::default()
+            .resolve_optional_branch(&cwd)
+            .unwrap();
         assert_eq!(connection.site, "nested-site");
-        assert_eq!(connection.branch, "feature/initial");
+        assert_eq!(connection.branch, None);
     }
 
     #[test]
     fn source_path_does_not_choose_site_or_config() {
-        let (_root, cwd) = repository();
+        let (_root, cwd) = project();
         let output = cwd.join("different-site");
         std::fs::create_dir(&output).unwrap();
         config(
@@ -1022,13 +998,13 @@ bucket_key_prefix = "production/prod/storage/"
             "[takeoff.default]\nsite = 'output'\nbranch = 'main'\n",
         );
         for values in [
-            vec!["different-site"],
-            vec!["--directory", "different-site"],
+            vec!["different-site", "--branch", "preview"],
+            vec!["--directory", "different-site", "--branch", "preview"],
         ] {
             let resolved = args(&values).resolve(&cwd).unwrap();
             assert_eq!(resolved.directory, output);
             assert_eq!(resolved.options.site, "project-name");
-            assert_eq!(resolved.options.branch, "feature/initial");
+            assert_eq!(resolved.options.branch, "preview");
         }
     }
 
@@ -1197,18 +1173,21 @@ bucket_key_prefix = "production/prod/storage/"
 
     #[test]
     fn legacy_filename_is_never_read_or_used_as_fallback() {
-        let (_root, cwd) = repository();
+        let (_root, cwd) = project();
         for legacy in [
             "[deploy]\nsite = 'legacy'\nurl = 'https://legacy.example'\n",
             "[tool.takeoff]\nsite = 'legacy'\n",
             "not valid TOML = [",
         ] {
             std::fs::write(cwd.join("deploy.toml"), legacy).unwrap();
-            let resolved = args(&[]).resolve(&cwd).unwrap();
+            let resolved = args(&["--branch", "preview"]).resolve(&cwd).unwrap();
             assert_eq!(resolved.options.site, "project-name");
-            assert_eq!(resolved.options.branch, "feature/initial");
+            assert_eq!(resolved.options.branch, "preview");
             assert_eq!(
-                ConnectionArgs::default().resolve(&cwd).unwrap().site,
+                ConnectionArgs::default()
+                    .resolve_optional_branch(&cwd)
+                    .unwrap()
+                    .site,
                 "project-name"
             );
         }
