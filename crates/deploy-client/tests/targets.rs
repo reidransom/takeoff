@@ -38,7 +38,7 @@ fn edit(cwd: &Path, args: &[&str]) -> toml::Table {
 }
 
 #[test]
-fn manage_compact_targets_without_git_credentials_or_build_output() {
+fn manage_compact_targets_without_credentials_or_build_output() {
     let home = tempfile::tempdir().unwrap();
     let cwd = home.path();
     let path = cwd.join("project.toml");
@@ -62,6 +62,25 @@ fn manage_compact_targets_without_git_credentials_or_build_output() {
     let project = edit(cwd, &["remove", "staging.eu"]);
     assert_eq!(project["takeoff"]["default"].as_str(), Some(DEFAULT));
     assert_eq!(run(cwd, &["list"]), "default\n");
+}
+
+#[test]
+fn target_commands_reject_unsupported_settings_without_rewriting_the_project() {
+    let home = tempfile::tempdir().unwrap();
+    let cwd = home.path();
+    let path = cwd.join("project.toml");
+    for key in ["credential_helper", "unknown_key"] {
+        let original = format!("[takeoff.dev]\n{key} = 'git-credential-secret-value'\n");
+        fs::write(&path, &original).unwrap();
+        for args in [&["list"][..], &["remove", "dev"]] {
+            let output = target(cwd, args);
+            assert!(!output.status.success(), "{args:?} accepted {key}");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains("project.toml"), "{stderr}");
+            assert!(!stderr.contains("secret-value"), "{stderr}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        }
+    }
 }
 
 #[test]

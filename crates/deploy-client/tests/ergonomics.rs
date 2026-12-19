@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use std::{
     io::{BufRead, BufReader, Read, Write},
     net::TcpListener,
-    path::{Path, PathBuf},
+    path::Path,
     process::{Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -18,6 +18,7 @@ use std::{
 
 const UPLOAD: &str = "00000000-0000-4000-8000-000000000011";
 const OP: &str = "00000000-0000-4000-8000-000000000012";
+const INTENT: &str = "00000000-0000-4000-8000-000000000013";
 
 struct MockServer {
     origin: String,
@@ -27,23 +28,19 @@ struct MockServer {
 }
 
 struct ServerConfig {
-    expected_token: String,
     fail_push: bool,
     branches_status: u16,
     branches_payload: Value,
     creation: Option<(u16, Value, Value)>,
-    after_upload: Option<Value>,
 }
 
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
-            expected_token: "test-token".into(),
             fail_push: false,
             branches_status: 200,
             branches_payload: sample_branches_payload(),
             creation: None,
-            after_upload: None,
         }
     }
 }
@@ -163,13 +160,10 @@ impl MockServer {
                 }
                 let mut bytes = vec![0; length];
                 reader.read_exact(&mut bytes).unwrap();
-                assert!(
-                    headers.contains(&format!(
-                        "authorization: bearer {}\r\n",
-                        config.expected_token
-                    )),
-                    "unexpected auth headers:\n{headers}"
-                );
+                assert!(headers.contains("authorization: bearer test-token\r\n"));
+                assert!(!headers.contains("x-r2ware-publish-intent"));
+                assert!(!headers.contains(INTENT));
+                assert!(!headers.contains("foreign-token"));
                 assert!(
                     headers.contains("x-website-protocol-version: 1\r\n"),
                     "missing Revision 1 protocol header:\n{headers}"
@@ -193,9 +187,6 @@ impl MockServer {
                         ]
                     })
                 } else if route == "POST /v1/websites/expfly/uploads" {
-                    if let Some(changed) = config.after_upload.take() {
-                        config.branches_payload = changed;
-                    }
                     if config.fail_push {
                         code = 409;
                         json!({
@@ -332,8 +323,180 @@ fn takeoff_cmd(cwd: &Path, home: &Path) -> Command {
     cmd.current_dir(cwd)
         .env_clear()
         .env("HOME", home)
-        .env("PATH", std::env::var_os("PATH").unwrap());
+        .env("PATH", home);
     cmd
+}
+
+#[test]
+fn every_branch_specific_command_requires_a_branch_before_connecting() {
+    let server = MockServer::start(ServerConfig::default());
+    let work = tempfile::tempdir().unwrap();
+    prepare_site(work.path());
+    std::fs::write(
+        work.path().join("project.toml"),
+        format!("[takeoff]\ndefault = '{}/expfly'\n", server.origin),
+    )
+    .unwrap();
+    for args in [
+        &[][..],
+        &["push"],
+        &["push", "--dry-run"],
+        &["prepare-deploy"],
+        &["cdn-url"],
+        &["releases"],
+        &["status", "--upload", UPLOAD],
+        &["recover", "--upload", UPLOAD],
+        &["rollback", "--release", "1", "--expected-generation", "0"],
+    ] {
+        let out = takeoff_cmd(work.path(), work.path())
+            .env("TAKEOFF_API_TOKEN", "test-token")
+            .env("PFLY_BRANCH", "main")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{args:?}");
+        assert!(out.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("--branch"), "{args:?}: {stderr}");
+        assert!(!stderr.contains("Git"), "{stderr}");
+    }
+    assert!(server.calls.lock().unwrap().is_empty());
+}
+
+#[test]
+fn expect_site_checks_the_selected_target_even_with_an_explicit_site() {
+    let server = MockServer::start(ServerConfig::default());
+    let work = tempfile::tempdir().unwrap();
+    prepare_site(work.path());
+    std::fs::write(
+        work.path().join("project.toml"),
+        format!(
+            "[takeoff]\ndefault = '{0}/other'\n\
+             dev = {{ url = '{0}', site = 'expfly', branch = 'preview' }}\n",
+            server.origin
+        ),
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        takeoff_cmd(work.path(), work.path())
+            .env("TAKEOFF_API_TOKEN", "test-token")
+            .args(args)
+            .args(["--expect-site", "expfly"])
+            .output()
+            .unwrap()
+    };
+    for args in [
+        &["--branch", "main"][..],
+        &["push", "--branch", "main", "--site", "expfly"],
+        &["prepare-deploy", "--branch", "preview"],
+        &["site-status"],
+        &["site-status", "--target", "dev", "--site", "other"],
+        &["push", "dev", "--site", "other"],
+    ] {
+        let out = run(args);
+        assert!(!out.status.success(), "{args:?}");
+        assert!(out.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("--expect-site"), "{args:?}: {stderr}");
+    }
+    assert!(server.calls.lock().unwrap().is_empty());
+    for args in [
+        &["push", "dev", "--json"][..],
+        &[
+            "site-status",
+            "--target",
+            "dev",
+            "--site",
+            "expfly",
+            "--json",
+        ],
+    ] {
+        let out = run(args);
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
+        if args[0] == "push" {
+            assert_eq!(parsed["branch"], "preview");
+        } else {
+            assert_eq!(parsed["live_website"]["branch"], "main");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn standalone_commands_ignore_foreign_environment_and_never_run_git_or_helpers() {
+    use std::os::unix::fs::PermissionsExt;
+    let server = MockServer::start(ServerConfig::default());
+    let work = tempfile::tempdir().unwrap();
+    let home = work.path();
+    prepare_site(home);
+    std::fs::write(
+        home.join("project.toml"),
+        format!("[takeoff]\ndefault = '{}/expfly'\n", server.origin),
+    )
+    .unwrap();
+    for name in ["git", "git-credential-r2ware"] {
+        let stub = home.join(name);
+        std::fs::write(
+            &stub,
+            "#!/bin/sh\necho \"$0 $*\" >> \"$HOME/invocations\"\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let command = |args: &[&str]| {
+        let mut cmd = takeoff_cmd(home, home);
+        cmd.env("TAKEOFF_API_TOKEN", "test-token")
+            .env("PFLY_BRANCH", "staging")
+            .env("PFLY_REVISION", "a".repeat(40))
+            .env("PFLY_ENVIRONMENT", "preview")
+            .env("PFLY_TARGET_URL", "https://other.invalid")
+            .env("PFLY_SITE", "other")
+            .env("PFLY_API_ORIGIN", format!("{}/other", server.origin))
+            .env("PFLY_API_TOKEN", "foreign-token")
+            .env("R2WARE_PUBLISH_INTENT", INTENT)
+            .args(args);
+        cmd
+    };
+    for args in [
+        &["site-status", "--json"][..],
+        &["cdn-url", "--branch", "main", "--json"],
+        &["prepare-deploy", "--branch", "main"],
+        &["push", "--branch", "main", "--json"],
+    ] {
+        let out = command(args).output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{args:?}: {stderr}");
+        if args.contains(&"--json") {
+            let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
+            if args[0] == "site-status" {
+                assert_eq!(parsed["shared_preview"]["branch"], "preview");
+            } else {
+                assert_eq!(parsed["branch"], "main");
+            }
+        }
+        for secret in [INTENT, "foreign-token", "test-token"] {
+            assert!(!stderr.contains(secret));
+            assert!(!String::from_utf8_lossy(&out.stdout).contains(secret));
+        }
+    }
+    let calls = std::mem::take(&mut *server.calls.lock().unwrap());
+    assert!(calls.iter().any(|route| route.ends_with("/finalize")));
+    let no_branch = command(&["push"]).output().unwrap();
+    assert!(!no_branch.status.success());
+    assert!(String::from_utf8_lossy(&no_branch.stderr).contains("--branch"));
+    let no_token = command(&["push", "--branch", "main"])
+        .env_remove("TAKEOFF_API_TOKEN")
+        .output()
+        .unwrap();
+    assert!(!no_token.status.success());
+    assert!(String::from_utf8_lossy(&no_token.stderr).contains("TAKEOFF_API_TOKEN"));
+    assert!(server.calls.lock().unwrap().is_empty());
+    assert!(!home.join("invocations").exists());
 }
 
 #[test]
@@ -466,179 +629,6 @@ fn push_json_emits_single_line_contract_for_live_and_preview_and_empty_stdout_on
     );
 }
 
-fn run_git(cwd: &Path, args: &[&str]) {
-    let output = Command::new("git")
-        .args(args)
-        .current_dir(cwd)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "git {args:?}: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
-fn commit_all(cwd: &Path, msg: &str) {
-    run_git(cwd, &["add", "-A"]);
-    run_git(
-        cwd,
-        &[
-            "-c",
-            "user.name=Takeoff Test",
-            "-c",
-            "user.email=takeoff@example.invalid",
-            "-c",
-            "commit.gpgsign=false",
-            "commit",
-            "-m",
-            msg,
-        ],
-    );
-}
-
-fn setup_git_repo() -> (tempfile::TempDir, PathBuf) {
-    let root = tempfile::tempdir().unwrap();
-    let bare = root.path().join("origin.git");
-    let work = root.path().join("expfly");
-    std::fs::create_dir(&bare).unwrap();
-    std::fs::create_dir(&work).unwrap();
-    run_git(&bare, &["init", "--bare", "--initial-branch=main"]);
-    run_git(&work, &["init", "--initial-branch=main"]);
-    run_git(&work, &["remote", "add", "origin", bare.to_str().unwrap()]);
-    prepare_site(&work);
-    commit_all(&work, "initial");
-    run_git(&work, &["push", "-u", "origin", "main"]);
-    (root, work)
-}
-
-#[test]
-fn push_verify_git_guards_real_repo_before_network_and_allows_synced_push() {
-    // 1. Clean repo synced with origin/main passes `--verify-git --json`
-    let (_root, work) = setup_git_repo();
-    let server = MockServer::start(ServerConfig::default());
-    let output = takeoff_cmd(&work, &work)
-        .env("TAKEOFF_API_TOKEN", "test-token")
-        .args([
-            "push",
-            "--url",
-            &server.origin,
-            "--site",
-            "expfly",
-            "--concurrency",
-            "1",
-            "--verify-git",
-            "--json",
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let parsed: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(parsed["branch"], "main");
-    assert_eq!(parsed["environment"], "live");
-    assert!(!server.calls.lock().unwrap().is_empty());
-
-    // 2. Failure cases all abort BEFORE any HTTP call with empty stdout
-    let assert_rejected_before_network = |dir: &Path, extra_args: &[&str], expected_err: &str| {
-        let server = MockServer::start(ServerConfig::default());
-        let mut cmd = takeoff_cmd(dir, dir);
-        cmd.env("TAKEOFF_API_TOKEN", "test-token").args([
-            "push",
-            "--url",
-            &server.origin,
-            "--site",
-            "expfly",
-            "--concurrency",
-            "1",
-            "--verify-git",
-            "--json",
-        ]);
-        cmd.args(extra_args);
-        let output = cmd.output().unwrap();
-        assert!(!output.status.success(), "expected failure for {expected_err}");
-        assert!(
-            output.stdout.is_empty(),
-            "stdout must be empty on --verify-git failure"
-        );
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            stderr.contains(expected_err),
-            "expected {expected_err:?} in stderr, got: {stderr}"
-        );
-        assert!(
-            server.calls.lock().unwrap().is_empty(),
-            "no HTTP request may be sent when --verify-git fails"
-        );
-    };
-
-    // Dirty tracked file
-    {
-        let (_r, dir) = setup_git_repo();
-        std::fs::write(dir.join("_site/index.html"), "dirty\n").unwrap();
-        assert_rejected_before_network(&dir, &[], "not clean");
-
-        // Without `--verify-git`, dirty tree still deploys normally
-        let server = MockServer::start(ServerConfig::default());
-        let output = takeoff_cmd(&dir, &dir)
-            .env("TAKEOFF_API_TOKEN", "test-token")
-            .args([
-                "push",
-                "--url",
-                &server.origin,
-                "--site",
-                "expfly",
-                "--concurrency",
-                "1",
-            ])
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "omitting --verify-git must allow dirty tree: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-
-    // Untracked file
-    {
-        let (_r, dir) = setup_git_repo();
-        std::fs::write(dir.join("untracked.tmp"), "x").unwrap();
-        assert_rejected_before_network(&dir, &[], "not clean");
-    }
-
-    // Detached HEAD
-    {
-        let (_r, dir) = setup_git_repo();
-        run_git(&dir, &["switch", "--detach"]);
-        assert_rejected_before_network(&dir, &["--branch", "main"], "detached HEAD");
-    }
-
-    // Wrong branch
-    {
-        let (_r, dir) = setup_git_repo();
-        assert_rejected_before_network(&dir, &["--branch", "preview"], "does not match target branch");
-    }
-
-    // Unpushed local commit
-    {
-        let (_r, dir) = setup_git_repo();
-        std::fs::write(dir.join("_site/index.html"), "v2\n").unwrap();
-        commit_all(&dir, "local only");
-        assert_rejected_before_network(&dir, &[], "does not match origin/main");
-    }
-
-    // Missing remote branch
-    {
-        let (_r, dir) = setup_git_repo();
-        run_git(&dir, &["switch", "-c", "preview"]);
-        assert_rejected_before_network(&dir, &[], "origin/preview does not exist");
-    }
-}
-
 #[test]
 fn cdn_url_command_returns_branch_specific_urls_and_enforces_validation() {
     let server = MockServer::start(ServerConfig::default());
@@ -763,66 +753,72 @@ fn cdn_url_command_returns_branch_specific_urls_and_enforces_validation() {
     assert!(output.stdout.is_empty());
 }
 
-#[cfg(unix)]
 #[test]
-fn cdn_url_uses_the_configured_readonly_git_helper() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let server = MockServer::start(ServerConfig {
-        expected_token: "helper-token".into(),
-        ..Default::default()
-    });
+fn site_status_keeps_local_preview_for_an_unset_key_and_rejects_malformed_tokens() {
+    let server = MockServer::start(ServerConfig::default());
     let work = tempfile::tempdir().unwrap();
-    let bin_dir = tempfile::tempdir().unwrap();
-    let log_file = bin_dir.path().join("helper.log");
+    let home = work.path();
     std::fs::write(
-        work.path().join("project.toml"),
-        "[takeoff.default]\ncredential_helper = 'git-credential-r2ware'\n",
-    )
-    .unwrap();
-    let helper = bin_dir.path().join("git-credential-r2ware");
-    std::fs::write(
-        &helper,
+        home.join("project.toml"),
         format!(
-            "#!/bin/sh\necho \"$@\" >> '{}'\nif [ \"$1\" = \"whoami\" ]; then\n  exit 0\nfi\nprintf 'password=helper-token\\n\\n'\n",
-            log_file.display()
+            "[takeoff]\ndefault = '{0}/expfly'\n\
+             dev = {{ url = '{0}', site = 'expfly', api_key_env = 'DEV_TOKEN' }}\n",
+            server.origin
         ),
     )
     .unwrap();
-    let mut perms = std::fs::metadata(&helper).unwrap().permissions();
-    perms.set_mode(0o755);
-    std::fs::set_permissions(&helper, perms).unwrap();
-    let mut path = std::ffi::OsString::from(bin_dir.path().as_os_str());
-    path.push(":");
-    path.push(std::env::var_os("PATH").unwrap_or_default());
-
-    let output = takeoff_cmd(work.path(), work.path())
-        .env("PATH", &path)
-        .args([
-            "cdn-url",
-            "--url",
-            &server.origin,
-            "--site",
-            "expfly",
-            "--branch",
-            "preview",
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(
-        String::from_utf8(output.stdout).unwrap(),
-        "https://cdn.r2ware.dev/expfly/preview/assets-rev/\n"
-    );
-    let log = std::fs::read_to_string(&log_file).unwrap();
-    assert_eq!(
-        log.lines().collect::<Vec<_>>(),
-        vec![format!("whoami --json {}", server.origin), "get".into()]
-    );
+    let local = r#"{"running":true,"url":"http://127.0.0.1:4000/"}"#;
+    for (args, key) in [
+        (&[][..], "TAKEOFF_API_TOKEN"),
+        (&["--target", "dev"][..], "DEV_TOKEN"),
+        (
+            &["--target", "dev", "--api-key-env", "TASK_TOKEN"][..],
+            "TASK_TOKEN",
+        ),
+    ] {
+        let mut cmd = takeoff_cmd(home, home);
+        cmd.env("TAKEOFF_API_TOKEN", "test-token")
+            .env("DEV_TOKEN", "test-token")
+            .env_remove(key)
+            .args(["site-status", "--json", "--local-preview", "-"])
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for malformed in [false, true] {
+            if malformed {
+                cmd.env(key, "invalid secret");
+            }
+            let mut child = cmd.spawn().unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(local.as_bytes())
+                .unwrap();
+            let out = child.wait_with_output().unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(!stderr.contains("secret") && !stderr.contains("test-token"));
+            if malformed {
+                assert!(!out.status.success(), "{key}");
+                assert!(out.stdout.is_empty());
+                assert!(stderr.contains(key), "{key}: {stderr}");
+            } else {
+                assert!(out.status.success(), "{key}: {stderr}");
+                assert!(stderr.contains("warning:"), "{key}: {stderr}");
+                let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
+                assert_eq!(
+                    parsed,
+                    json!({
+                        "local_preview": {"running": true, "url": "http://127.0.0.1:4000/"},
+                        "shared_preview": null,
+                        "live_website": null
+                    })
+                );
+            }
+            assert!(server.calls.lock().unwrap().is_empty(), "{key}");
+        }
+    }
 }
 
 #[test]
@@ -830,7 +826,7 @@ fn site_status_merges_local_preview_selects_branches_and_degrades_gracefully() {
     let server = MockServer::start(ServerConfig::default());
     let work = tempfile::tempdir().unwrap();
 
-    // 1. Pipe `jigyll status --json` into `--local-preview -` (no Git repo, no --branch -> selects `preview` fallback)
+    // 1. Pipe `jigyll status --json` into `--local-preview -` without a branch to select `preview`
     let mut child = takeoff_cmd(work.path(), work.path())
         .env("TAKEOFF_API_TOKEN", "test-token")
         .args([
@@ -940,79 +936,7 @@ fn site_status_merges_local_preview_selects_branches_and_degrades_gracefully() {
     assert!(plain.contains("shared preview: preview (https://expfly-preview.r2ware.app)"), "{plain}");
     assert!(plain.contains("live website: main (https://expfly.com)"), "{plain}");
 
-    // 4. Unauthenticated degrades cleanly to null remote fields + warning on stderr + exit 0
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let work = tempfile::tempdir().unwrap();
-        let bin_dir = tempfile::tempdir().unwrap();
-        let log_file = bin_dir.path().join("helper.log");
-        std::fs::write(
-            work.path().join("project.toml"),
-            "[takeoff.default]\ncredential_helper = 'git-credential-r2ware'\n",
-        )
-        .unwrap();
-        let helper = bin_dir.path().join("git-credential-r2ware");
-        std::fs::write(
-            &helper,
-            format!("#!/bin/sh\necho \"$@\" >> '{}'\nexit 1\n", log_file.display()),
-        )
-        .unwrap();
-        let mut perms = std::fs::metadata(&helper).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&helper, perms).unwrap();
-        let mut path = std::ffi::OsString::from(bin_dir.path().as_os_str());
-        path.push(":");
-        path.push(std::env::var_os("PATH").unwrap_or_default());
-
-        let mut child = takeoff_cmd(work.path(), work.path())
-            .env("PATH", &path)
-            .args([
-                "site-status",
-                "--url",
-                &server.origin,
-                "--site",
-                "expfly",
-                "--json",
-                "--local-preview",
-                "-",
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(br#"{"running":true,"url":"http://127.0.0.1:4000/"}"#)
-            .unwrap();
-        let output = child.wait_with_output().unwrap();
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-        assert!(
-            String::from_utf8_lossy(&output.stderr).contains("warning:"),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let parsed: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(
-            parsed,
-            json!({
-                "local_preview": {"running": true, "url": "http://127.0.0.1:4000/"},
-                "shared_preview": null,
-                "live_website": null
-            })
-        );
-        // Must only call `whoami`, never `get`
-        let log = std::fs::read_to_string(&log_file).unwrap();
-        assert_eq!(
-            log.lines().collect::<Vec<_>>(),
-            vec![format!("whoami --json {}", server.origin)]
-        );
-    }
-
-    // 5. Unreachable Dash degrades cleanly to null remote fields + warning on stderr + exit 0
+    // 4. Unreachable Dash degrades cleanly to null remote fields + warning on stderr + exit 0
     let closed_listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let closed_origin = format!("http://{}", closed_listener.local_addr().unwrap());
     drop(closed_listener);
@@ -1042,7 +966,7 @@ fn site_status_merges_local_preview_selects_branches_and_degrades_gracefully() {
         })
     );
 
-    // 6. Invalid `--local-preview` JSON fails cleanly with empty stdout and stderr error
+    // 5. Invalid `--local-preview` JSON fails cleanly with empty stdout and stderr error
     for bad in ["not-json", "{}", r#"{"running":"true"}"#] {
         let mut child = takeoff_cmd(work.path(), work.path())
             .env("TAKEOFF_API_TOKEN", "test-token")
@@ -1081,36 +1005,9 @@ fn without_preview() -> Value {
     branches
 }
 
-fn deployment(work: &Path, origin: &str, command: &str, branch: &str) -> Command {
-    let head = Command::new("git")
-        .current_dir(work)
-        .args(["rev-parse", "HEAD"])
-        .output()
-        .unwrap();
-    assert!(head.status.success());
-    let mut cmd = takeoff_cmd(work, work);
-    cmd.env("TAKEOFF_API_TOKEN", "test-token")
-        .env(
-            "PFLY_REVISION",
-            String::from_utf8(head.stdout).unwrap().trim(),
-        )
-        .env("PFLY_BRANCH", branch)
-        .env(
-            "PFLY_ENVIRONMENT",
-            if branch == "main" { "live" } else { "preview" },
-        )
-        .args([command, "--url", origin, "--verify-git"]);
-    if branch == "main" {
-        cmd.env("PFLY_TARGET_URL", "https://EXPFLY.com:443/");
-    }
-    cmd
-}
-
 #[test]
 fn first_share_creates_once_and_requires_an_exact_enabled_target_after_creation_or_conflict() {
-    let (_root, work) = setup_git_repo();
-    run_git(&work, &["switch", "-c", "preview"]);
-    run_git(&work, &["push", "origin", "preview"]);
+    let work = tempfile::tempdir().unwrap();
     let created = json!({"version":1, "name":"preview", "host":"expfly-preview.r2ware.app"});
     let mut disabled = sample_branches_payload();
     disabled["branches"][2]["enabled"] = json!(false);
@@ -1139,7 +1036,17 @@ fn first_share_creates_once_and_requires_an_exact_enabled_target_after_creation_
             ..Default::default()
         });
         let run = || {
-            deployment(&work, &server.origin, "prepare-deploy", "preview")
+            takeoff_cmd(work.path(), work.path())
+                .env("TAKEOFF_API_TOKEN", "test-token")
+                .args([
+                    "prepare-deploy",
+                    "--site",
+                    "expfly",
+                    "--url",
+                    &server.origin,
+                    "--branch",
+                    "preview",
+                ])
                 .output()
                 .unwrap()
         };
@@ -1234,53 +1141,4 @@ fn prepare_never_creates_on_unknown_list_role_mismatch_or_missing_custom_target(
         .unwrap();
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("transport unavailable"));
-}
-
-#[test]
-fn expected_revision_branch_environment_and_live_url_bind_each_write() {
-    let (_root, work) = setup_git_repo();
-    let server = MockServer::start(ServerConfig::default());
-    for command in ["prepare-deploy", "push"] {
-        for (name, value) in [
-            ("PFLY_BRANCH", "preview"),
-            ("PFLY_ENVIRONMENT", "preview"),
-            ("PFLY_REVISION", &"0".repeat(40)),
-            ("PFLY_TARGET_URL", "https://expfly.com/other"),
-            ("PFLY_TARGET_URL", "https://expfly.com/?secret"),
-        ] {
-            let out = deployment(&work, &server.origin, command, "main")
-                .env(name, value)
-                .output()
-                .unwrap();
-            assert!(!out.status.success(), "{command} {name}");
-            assert!(out.stdout.is_empty());
-        }
-    }
-    assert!(server
-        .calls
-        .lock()
-        .unwrap()
-        .iter()
-        .all(|call| call.starts_with("GET ")));
-    let mut changed = sample_branches_payload();
-    changed["branches"][1]["url"] = json!("https://changed.test");
-    changed["branches"][1]["host"] = json!("changed.test");
-    let moved = MockServer::start(ServerConfig {
-        after_upload: Some(changed),
-        ..Default::default()
-    });
-    assert!(deployment(&work, &moved.origin, "prepare-deploy", "main")
-        .output()
-        .unwrap()
-        .status
-        .success());
-    let out = deployment(&work, &moved.origin, "push", "main")
-        .arg("--json")
-        .output()
-        .unwrap();
-    assert!(!out.status.success());
-    let calls = moved.calls.lock().unwrap();
-    assert!(calls.iter().any(|call| call.ends_with("/uploads")));
-    assert!(!calls.iter().any(|call| call.ends_with("/finalize")));
-    assert_eq!(calls.last().unwrap(), LIST);
 }
