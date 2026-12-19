@@ -755,6 +755,11 @@ impl ProbeProvider {
                 |State(state): State<Arc<ProbeProviderState>>,
                  request: axum::extract::Request| async move {
                     assert_eq!(request.method(), axum::http::Method::HEAD);
+                    assert!(!request.headers().contains_key("x-dash-service-authorization"));
+                    for value in request.headers().values() {
+                        let text = value.to_str().unwrap();
+                        assert!(!text.contains("owner-token") && !text.contains(SECRET));
+                    }
                     let current = state.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
                     state.peak.fetch_max(current, Ordering::SeqCst);
                     state.heads.fetch_add(1, Ordering::SeqCst);
@@ -973,6 +978,42 @@ async fn plan_batches_record_save_tracks_planned_keys_and_merges_concurrent_file
 }
 
 #[tokio::test]
+async fn delayed_provider_checks_cannot_commit_after_revocation_or_expiry() {
+    for planning in [true, false] {
+        let gate = HoldGate::new();
+        let probe = ProbeProvider::new(200, 0, Some(gate.clone())).await;
+        let f = Fixture::with_provider(Default::default(), probe.provider.clone()).await;
+        f.task_grant();
+        let created = create_value(&f, &single_request(false, b"abc")).await;
+        let id = created["upload_id"].as_str().unwrap();
+        let operation = if planning {
+            f.client.post(f.url(&format!("/{id}/plan")))
+        } else {
+            *f.policy.expiry.lock().unwrap() = Some(upload_sessions::now() + 20);
+            let entry = created["inventory"]["cdn_blobs"][0]["entry_id"].as_str().unwrap();
+            f.client.put(f.url(&format!("/{id}/assets/{entry}/single"))).body("abc")
+        };
+        let pending = tokio::spawn(operation.bearer_auth("owner-token").send());
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            gate.entered.subscribe().wait_for(|entered| *entered).await.unwrap();
+        }).await.expect("provider probe did not start");
+        if planning {
+            f.policy.denied.store(true, Ordering::SeqCst);
+            super::grant_tests::elapse_six_seconds().await;
+        } else {
+            *f.policy.expiry.lock().unwrap() = Some(upload_sessions::now() - 1);
+        }
+        gate.release.send_replace(true);
+        code(pending.await.unwrap().unwrap(), StatusCode::UNAUTHORIZED, "invalid_token").await;
+        assert_eq!(f.policy.actions(), ["plan", "create", "upload", "upload"]);
+        let session = f.boundary.sessions.get("example", id).await.unwrap();
+        let record = session.record.read().await;
+        assert!(matches!(record.provider[0], Operation::Pending));
+        assert!(record.planned_provider_keys.is_empty());
+    }
+}
+
+#[tokio::test]
 async fn plan_aborts_and_expires_cleanly_while_provider_heads_in_flight() {
     let value = multi_blob_request(4);
 
@@ -1139,10 +1180,10 @@ async fn plan_reuses_multichunk_file_and_fails_closed_on_corrupted_file() {
 }
 
 #[tokio::test]
-async fn one_approval_covers_plan_transfer_restart_lost_reply_and_recovery() {
+async fn task_transfer_requires_confirmation_and_only_observes_a_lost_publish_reply() {
     let provider = ProviderFixture::for_object(false, "example/test/assets-rev/asset.bin").await;
     let mut f = Fixture::with_provider(Default::default(), provider.provider.clone()).await;
-    f.approve();
+    f.task_grant();
     let value = single_request(false, b"abc");
     let site = format!("{}/v1/websites/example", f.origin);
     assert_eq!(
@@ -1150,85 +1191,102 @@ async fn one_approval_covers_plan_transfer_restart_lost_reply_and_recovery() {
         StatusCode::OK
     );
     assert_eq!(inspect_assets(&f, &value).await.status(), StatusCode::OK);
+    f.policy.assert_requests(&[
+        "GET /api/v1/sites/example/publication-site",
+        "POST /api/v1/sites/example/authorize",
+        "GET /api/v1/sites/example/manifest?branch=main",
+    ]);
+    assert_eq!(f.policy.actions(), ["plan"]);
     assert!(f.policy.bound_upload.lock().unwrap().is_none());
+    assert!(f.boundary.sessions.entries.lock().await.is_empty());
 
     let created = create_value(&f, &value).await;
+    assert_public(&created);
     let id = created["upload_id"].as_str().unwrap();
     let op = created["operation_id"].as_str().unwrap();
     let entry = created["inventory"]["cdn_blobs"][0]["entry_id"].as_str().unwrap();
+    assert_eq!(created["inventory"]["manifest"]["upload_id"], id);
     assert_eq!(f.policy.bound_upload.lock().unwrap().as_ref(), Some(&json!(id)));
-    code(
-        f.client.post(f.url("")).bearer_auth("owner-token").json(&value).send().await.unwrap(),
-        StatusCode::FORBIDDEN, "deploy_forbidden",
-    ).await;
     assert_eq!(mutation(&f, id, "plan").await.status(), StatusCode::OK);
     upload(&f, id).await;
     let asset = format!("/{id}/assets/{entry}/single");
     assert_eq!(asset_part(&f, &asset, "abc").await.status(), StatusCode::NO_CONTENT);
     assert!(provider.object_is(b"abc"));
+    assert_eq!(f.policy.actions(), [
+        "plan", "plan", "create", "upload", "upload", "upload", "upload",
+    ]);
     let record = f.directory.path().join(format!("sessions/{id}/record.json"));
     let persisted = std::fs::read_to_string(record).unwrap();
-    for secret in [INTENT, "owner-token", SECRET] {
+    for secret in ["owner-token", SECRET, "token_expires_at"] {
         assert!(!persisted.contains(secret));
     }
+    assert_eq!(serde_json::from_str::<Value>(&persisted).unwrap()["binding"]["grant_id"], GRANT);
+
+    f.policy.seen.lock().unwrap().clear();
     f.restart().await;
     f.policy.publish_success.store(true, Ordering::SeqCst);
     f.policy.lose_publish_response.store(true, Ordering::SeqCst);
-    for action in ["finalize", "finalize", "recover"] {
-        let result: Value = mutation(&f, id, action).await.json().await.unwrap();
+    code(mutation(&f, id, "finalize").await, StatusCode::FORBIDDEN, "deploy_forbidden").await;
+    code(mutation(&f, id, "recover").await, StatusCode::FORBIDDEN, "deploy_forbidden").await;
+    assert!(f.policy.publishes.lock().unwrap().is_empty());
+    assert!(f.policy.recoveries.lock().unwrap().is_empty());
+    assert_eq!(f.policy.actions(), ["upload", "upload", "publish", "recover"]);
+
+    f.policy.confirmed.store(true, Ordering::SeqCst);
+    f.policy.seen.lock().unwrap().clear();
+    f.policy.requests.lock().unwrap().clear();
+    for _ in 0..2 {
+        let result: Value = mutation(&f, id, "finalize").await.json().await.unwrap();
+        assert_public(&result);
         let publication = &result["publication"];
         assert_eq!(publication["result"], "succeeded");
-        assert_eq!(publication["deploy_id"], id);
+        assert_eq!(publication["upload_id"], id);
         assert_eq!(publication["operation_id"], op);
-        assert!(!result.to_string().contains(INTENT));
+        assert_eq!(publication["manifest_id"], created["manifest_id"]);
     }
+    let observe = format!("GET /api/v1/sites/example/publications/{op}");
+    f.policy.assert_requests(&[
+        "POST /api/v1/sites/example/authorize",
+        "POST /api/v1/sites/example/authorize",
+        "POST /api/v1/sites/example/publications",
+        &observe,
+        "POST /api/v1/sites/example/authorize",
+        &observe,
+    ]);
+    assert_eq!(f.policy.actions(), ["inspect", "publish", "inspect"]);
     assert_eq!(f.policy.publishes.lock().unwrap().len(), 1);
     assert_eq!(f.policy.ack_reads.load(Ordering::SeqCst), 2);
-    assert_eq!(f.policy.recoveries.lock().unwrap()[0]["deploy_id"], id);
+    code(mutation(&f, id, "recover").await, StatusCode::FORBIDDEN, "deploy_forbidden").await;
+    assert!(f.policy.recoveries.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
-async fn approved_upload_rejects_changed_or_missing_metadata_and_expiry_during_lock_wait() {
+async fn changed_grant_cannot_authorize_publication_or_recovery_after_restart() {
     let mut f = Fixture::new(Default::default()).await;
-    f.approve();
+    f.task_grant();
+    f.policy.confirmed.store(true, Ordering::SeqCst);
+    f.policy.publish_success.store(true, Ordering::SeqCst);
+    f.policy.publish_pending.store(true, Ordering::SeqCst);
     let created = f.create().await;
     let id = created["upload_id"].as_str().unwrap();
+    upload(&f, id).await;
     f.restart().await;
-    let path = f.url(&format!("/{id}"));
-    let status = || reqwest::Client::new().get(&path)
-        .header("x-website-protocol-version", "1")
-        .bearer_auth("owner-token");
-    for request in [status(), status().header(PUBLISH_INTENT, upload_sessions::uuid())] {
-        code(request.send().await.unwrap(), StatusCode::FORBIDDEN, "deploy_forbidden").await;
-    }
-    for request in [
-        status().header(PUBLISH_INTENT, "bad"),
-        status().header(PUBLISH_INTENT, INTENT).header(PUBLISH_INTENT, INTENT),
-    ] {
-        code(request.send().await.unwrap(), StatusCode::UNPROCESSABLE_ENTITY, "invalid_request").await;
-    }
-    code(
-        f.client.get(&path).bearer_auth("substituted").send().await.unwrap(),
-        StatusCode::FORBIDDEN, "deploy_forbidden",
-    ).await;
-
-    let session = f.boundary.sessions.get("example", id).await.unwrap();
-    let gate = session.active_writes.write().await;
-    let before = f.policy.seen.lock().unwrap().len();
-    let put = f.client.put(format!("{path}/files/public/index.html"))
-        .bearer_auth("owner-token").body("abc");
-    let pending = tokio::spawn(put.send());
-    tokio::time::timeout(std::time::Duration::from_secs(3), async {
-        while f.policy.seen.lock().unwrap().len() == before {
-            tokio::task::yield_now().await;
-        }
-    }).await.unwrap();
-    f.policy.denied.store(true, Ordering::SeqCst);
-    drop(gate);
-    code(pending.await.unwrap().unwrap(), StatusCode::UNAUTHORIZED, "invalid_token").await;
-    assert_eq!(f.policy.seen.lock().unwrap().len(), before + 2);
-    assert!(!f.directory.path().join(format!("sites/example/builds/{id}/public/index.html")).exists());
+    *f.policy.change_decision.lock().unwrap() = Some(("publish", json!({"grant_id":OTHER_GRANT})));
+    code(mutation(&f, id, "finalize").await, StatusCode::NOT_FOUND, "upload_not_found").await;
     assert!(f.policy.publishes.lock().unwrap().is_empty());
+    *f.policy.change_decision.lock().unwrap() = None;
+    let submitted: Value = mutation(&f, id, "finalize").await.json().await.unwrap();
+    assert_eq!(submitted["publication"]["result"], "pending");
+
+    f.restart().await;
+    *f.policy.change_decision.lock().unwrap() = Some(("recover", json!({"grant_id":OTHER_GRANT})));
+    code(mutation(&f, id, "recover").await, StatusCode::NOT_FOUND, "upload_not_found").await;
+    assert!(f.policy.recoveries.lock().unwrap().is_empty());
+    *f.policy.change_decision.lock().unwrap() = None;
+    let recovered: Value = mutation(&f, id, "recover").await.json().await.unwrap();
+    assert_eq!(recovered["publication"], submitted["publication"]);
+    assert_eq!(f.policy.publishes.lock().unwrap().len(), 1);
+    assert_eq!(f.policy.recoveries.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]

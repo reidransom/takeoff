@@ -13,15 +13,24 @@ use std::{
 use tokio::task::JoinHandle;
 
 const SECRET: &str = "synthetic-service-secret-longer-than-32-characters";
-const INTENT: &str = "32317240-4c86-4a90-beb2-b2d5edf55617";
+const GRANT: &str = "32317240-4c86-4a90-beb2-b2d5edf55617";
+const OTHER_GRANT: &str = "14c3259d-5d7b-4c75-8546-fc1f03037a59";
+
+#[derive(Default)]
 struct Policy {
-    approved: AtomicBool,
+    task: AtomicBool,
+    confirmed: AtomicBool,
+    expiry: Mutex<Option<u64>>,
+    pause_create: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    lose_create_response: AtomicBool,
+    change_decision: Mutex<Option<(&'static str, Value)>>,
     bound_upload: Mutex<Option<Value>>,
     storage_policy: Mutex<Option<Value>>,
     denied: AtomicBool,
     generation: AtomicU64,
     fault: Mutex<Option<(StatusCode, String)>>,
-    seen: Mutex<Vec<(HeaderMap, Value)>>,
+    requests: Mutex<Vec<(String, HeaderMap)>>,
+    seen: Mutex<Vec<Value>>,
     publication: Mutex<Option<Value>>,
     ack_reads: AtomicU64,
     token_checks: AtomicU64,
@@ -54,83 +63,165 @@ impl Drop for Fixture {
         }
     }
 }
-fn problem_response(status: StatusCode, code: &str, detail: &str) -> Response {
-    (
-        status,
-        [(axum::http::header::CONTENT_TYPE, "application/problem+json")],
-        serde_json::to_string(&json!({
-            "type": "about:blank",
-            "title": status.canonical_reason().unwrap_or("Error"),
-            "status": status.as_u16(),
-            "detail": detail,
-            "code": code,
-        }))
-        .unwrap(),
-    )
-        .into_response()
-}
-async fn me(State(policy): State<Arc<Policy>>, headers: HeaderMap) -> Response {
-    assert!(!headers.keys().any(|name| name.as_str().starts_with("x-dash-service-")));
-    policy.token_checks.fetch_add(1, Ordering::SeqCst);
-    if policy.denied.load(Ordering::SeqCst) || headers["authorization"] == "Bearer invalid" {
-        problem_response(StatusCode::UNAUTHORIZED, "invalid_token", "Invalid or expired token")
-    } else {
-        Json(json!({"id":1})).into_response()
+impl Policy {
+    fn invalid(&self, headers: &HeaderMap) -> bool {
+        self.denied.load(Ordering::SeqCst) || headers["authorization"] == "Bearer invalid"
+    }
+
+    fn actions(&self) -> Vec<String> {
+        self.seen.lock().unwrap().iter()
+            .map(|request| request["action"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    fn assert_requests(&self, expected: &[&str]) {
+        let requests = self.requests.lock().unwrap();
+        assert_eq!(requests.iter().map(|(route, _)| route.as_str()).collect::<Vec<_>>(), expected);
+        for (_, headers) in requests.iter() {
+            assert_eq!(headers["authorization"], "Bearer owner-token");
+        }
     }
 }
+
+fn denial(status: StatusCode, code: &str) -> Response {
+    (status, Json(json!({"version":1,"error":{
+        "code":code,"stage":"authorization","message":"Access denied","details":{}
+    }}))).into_response()
+}
+
+// Record every Dash call, including failed authentication and operation reads.
+async fn record_request(
+    State(policy): State<Arc<Policy>>,
+    request: axum::extract::Request,
+    next: middleware::Next,
+) -> Response {
+    let headers = request.headers();
+    for key in ["authorization", "x-dash-service-authorization", "x-website-protocol-version"] {
+        assert_eq!(headers.get_all(key).iter().count(), 1, "{key}");
+    }
+    assert_eq!(headers["x-website-protocol-version"], "1");
+    assert_eq!(headers["x-dash-service-authorization"], format!("Bearer {SECRET}"));
+    assert!(headers["authorization"].to_str().unwrap().starts_with("Bearer "));
+    assert!(!headers.contains_key("x-r2ware-publish-intent"));
+    assert!(!headers.contains_key("x-client-untrusted"));
+    assert!(!headers.keys().any(|name| name.as_str().starts_with("x-dash-service-")
+        && name != "x-dash-service-authorization"));
+    if !request.uri().path().ends_with("/manifest") {
+        assert!(request.uri().query().is_none());
+    }
+    policy.requests.lock().unwrap().push((
+        format!("{} {}", request.method(), request.uri()), headers.clone(),
+    ));
+    let mut response = next.run(request).await;
+    response.headers_mut().insert("cache-control", "private, no-store".parse().unwrap());
+    response
+}
+
+async fn authenticate(State(policy): State<Arc<Policy>>, headers: HeaderMap) -> Response {
+    policy.token_checks.fetch_add(1, Ordering::SeqCst);
+    if policy.invalid(&headers) {
+        denial(StatusCode::UNAUTHORIZED, "invalid_token")
+    } else {
+        StatusCode::NO_CONTENT.into_response()
+    }
+}
+
+// The server committed the request but the response stream ended prematurely.
+fn lost_response() -> Response {
+    let stream = tokio_util::io::ReaderStream::new(&b"{"[..]);
+    Response::builder()
+        .header("content-length", "100")
+        .body(Body::from_stream(stream))
+        .unwrap()
+}
+
+fn fingerprint(policy: &Value) -> String {
+    // Dash hashes compact UTF-8 JSON with sorted keys.
+    format!("{:x}", Sha256::digest(policy.to_string()))
+}
+
 async fn authorize(
     State(policy): State<Arc<Policy>>,
     Path(site): Path<String>,
     headers: HeaderMap,
-    Json(body): Json<Value>,
+    bytes: Bytes,
 ) -> Response {
-    assert_eq!(headers["x-website-protocol-version"], "1");
-    assert_eq!(body["version"], 1);
-    assert!(body.get("target").is_none());
-    assert!(!headers.contains_key("x-dash-service-id"));
-    assert_eq!(
-        headers["x-dash-service-authorization"],
-        format!("Bearer {SECRET}")
-    );
-    assert!(headers.get("x-client-untrusted").is_none());
-    assert!(!body.to_string().contains("Bearer"));
-    policy
-        .seen
-        .lock()
-        .unwrap()
-        .push((headers.clone(), body.clone()));
-    if let Some((status, body)) = &*policy.fault.lock().unwrap() {
-        return (*status, body.clone()).into_response();
-    }
-    if policy.denied.load(Ordering::SeqCst) || headers["authorization"] == "Bearer invalid" {
-        return (StatusCode::UNAUTHORIZED,Json(json!({"version":1,"error":{"code":"invalid_token","stage":"authorization","message":"Invalid client credential","details":{}}}))).into_response();
-    }
-    if policy.approved.load(Ordering::SeqCst) {
-        assert_eq!(headers[PUBLISH_INTENT], INTENT);
-        assert_eq!(body["branch"], "main");
-        assert_eq!(body.as_object().unwrap().len(), 4);
-        let mut bound = policy.bound_upload.lock().unwrap();
-        if headers["authorization"] != "Bearer owner-token"
-            || bound.as_ref().is_some_and(|id| id != &body["deploy_id"])
-        {
-            return (StatusCode::FORBIDDEN, Json(json!({"version":1,"error":{
-                "code":"deploy_forbidden","stage":"authorization",
-                "message":"Publication approval is not valid","details":{}
-            }}))).into_response();
-        }
-        if body["action"] == "upload" {
-            *bound = Some(body["deploy_id"].clone());
-        }
-    }
-    let user_id = if headers["authorization"] == "Bearer another-owner" {
-        2
-    } else {
-        1
-    };
+    assert_eq!(headers["content-type"], "application/json");
+    let body: Value = strict_json(&bytes).unwrap();
+    let action = body["action"].as_str().unwrap();
     let storage_policy = policy.storage_policy.lock().unwrap().clone().unwrap_or_else(|| {
         json!({"environment":"test","cdn_base_url":format!("http://127.0.0.1:9/{site}/test/assets-rev/")})
     });
-    Json(json!({"version":1,"user_id":user_id,"website_id":if site == "example" {3}else{4},"website":site,"branch":body["branch"],"action":body["action"],"deploy_id":body["deploy_id"],"expected_generation":policy.generation.load(Ordering::SeqCst),"token_expires_at":"2026-11-12T21:02:03.123456Z","storage_policy":storage_policy})).into_response()
+    let generation = policy.generation.load(Ordering::SeqCst);
+    let digest = fingerprint(&storage_policy);
+    let mut expected = json!({"version":1,"branch":"main","action":action});
+    if action != "plan" {
+        assert!(deploy_core::publication::canonical_uuid(body["upload_id"].as_str().unwrap()));
+        expected["upload_id"] = body["upload_id"].clone();
+    }
+    match action {
+        "create" => {
+            expected["expected_generation"] = json!(generation);
+            expected["policy_fingerprint"] = json!(digest);
+        }
+        "plan" | "inspect" | "upload" | "publish" | "recover" => {}
+        other => panic!("unknown authorization action {other}"),
+    }
+    assert_eq!(body, expected);
+    policy.seen.lock().unwrap().push(body.clone());
+    if let Some((status, body)) = &*policy.fault.lock().unwrap() {
+        return (*status, body.clone()).into_response();
+    }
+    if policy.invalid(&headers) {
+        return denial(StatusCode::UNAUTHORIZED, "invalid_token");
+    }
+    // Deliberately return well-formed decisions for substitute credentials so
+    // that a daemon skipping the durable binding check would accept them.
+    let grant = match headers["authorization"].to_str().unwrap() {
+        "Bearer other-task" => Some(OTHER_GRANT),
+        "Bearer owner-token" if policy.task.load(Ordering::SeqCst) => Some(GRANT),
+        _ => None,
+    };
+    if action == "create" {
+        let gate = policy.pause_create.lock().unwrap().take();
+        if let Some(gate) = gate {
+            gate.notified().await;
+        }
+    }
+    if grant == Some(GRANT) {
+        let mut bound = policy.bound_upload.lock().unwrap();
+        match action {
+            "plan" => {}
+            "create" if bound.is_some() => return denial(StatusCode::CONFLICT, "identity_conflict"),
+            "create" => *bound = Some(body["upload_id"].clone()),
+            _ if bound.as_ref() != Some(&body["upload_id"]) => {
+                return denial(StatusCode::FORBIDDEN, "deploy_forbidden")
+            }
+            "inspect" => {}
+            _ if policy.publication.lock().unwrap().as_ref().is_some_and(|v| v["state"] == "committed")
+                || matches!(action, "publish" | "recover") && !policy.confirmed.load(Ordering::SeqCst) => {
+                return denial(StatusCode::FORBIDDEN, "deploy_forbidden")
+            }
+            _ => {}
+        }
+    }
+    if action == "create" && policy.lose_create_response.load(Ordering::SeqCst) {
+        return lost_response();
+    }
+    let user_id = if headers["authorization"] == "Bearer another-owner" { 2 } else { 1 };
+    let expiry = policy.expiry.lock().unwrap().or_else(|| grant.map(|_| upload_sessions::now() + 600));
+    let mut decision = json!({
+        "version":1,"user_id":user_id,"website_id":if site == "example" {3}else{4},
+        "website":site,"branch":body["branch"],"action":action,"upload_id":body["upload_id"],
+        "grant_id":grant,"token_expires_at":expiry.map(timestamp),"expected_generation":generation,
+        "storage_policy":storage_policy,"policy_fingerprint":digest,
+    });
+    if let Some((target, fields)) = &*policy.change_decision.lock().unwrap() {
+        if action == *target {
+            decision.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+        }
+    }
+    Json(decision).into_response()
 }
 fn append_retry_after(policy: &Policy, response: &mut Response) {
     for raw in policy.retry_after_headers.lock().unwrap().iter() {
@@ -140,23 +231,17 @@ fn append_retry_after(policy: &Policy, response: &mut Response) {
         );
     }
 }
-async fn publication(State(policy): State<Arc<Policy>>, headers: HeaderMap) -> Response {
-    assert_eq!(headers["x-website-protocol-version"], "1");
-    if policy.approved.load(Ordering::SeqCst) {
-        assert_eq!(headers[PUBLISH_INTENT], INTENT);
-        assert_eq!(headers["authorization"], "Bearer owner-token");
-    } else {
-        assert!(!headers.contains_key("authorization"));
-        assert!(!headers.contains_key(PUBLISH_INTENT));
-    }
-    assert!(!headers.contains_key("x-dash-service-id"));
-    assert_eq!(
-        headers["x-dash-service-authorization"],
-        format!("Bearer {SECRET}")
-    );
+async fn publication(
+    State(policy): State<Arc<Policy>>,
+    Path((site, operation)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    assert_eq!(headers["authorization"], "Bearer owner-token");
+    assert_eq!(site, "example");
     policy.ack_reads.fetch_add(1, Ordering::SeqCst);
     match policy.publication.lock().unwrap().clone() {
         Some(value) => {
+            assert_eq!(operation, value["operation_id"]);
             let mut response = Json(value).into_response();
             append_retry_after(&policy, &mut response);
             response
@@ -165,28 +250,24 @@ async fn publication(State(policy): State<Arc<Policy>>, headers: HeaderMap) -> R
     }
 }
 async fn ready(State(policy): State<Arc<Policy>>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
-    if policy.approved.load(Ordering::SeqCst) {
-        assert_eq!(headers[PUBLISH_INTENT], INTENT);
-    }
-    assert_eq!(headers["x-website-protocol-version"], "1");
-    assert_eq!(headers["x-dash-service-authorization"], format!("Bearer {SECRET}"));
     assert_eq!(headers["authorization"], "Bearer owner-token");
     assert_eq!(body["version"], 1);
+    assert_eq!(body["upload_id"], body["manifest"]["upload_id"]);
     assert_eq!(body.as_object().unwrap().keys().map(String::as_str).collect::<Vec<_>>(),
-        ["branch", "deploy_id", "expected_generation", "manifest", "manifest_id", "operation_id", "version"]);
+        ["branch", "expected_generation", "manifest", "manifest_id", "operation_id", "upload_id", "version"]);
     policy.publishes.lock().unwrap().push(body.clone());
     if !policy.publish_success.load(Ordering::SeqCst) {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     let pending = policy.publish_pending.load(Ordering::SeqCst);
     let outcome = if pending {
-        json!({"version":1,"operation_id":body["operation_id"],"deploy_id":body["deploy_id"],
+        json!({"version":1,"operation_id":body["operation_id"],"upload_id":body["upload_id"],
             "website_id":3,"branch":body["branch"],"manifest_id":body["manifest_id"],
             "expected_generation":body["expected_generation"],"state":"prepared","result":"pending",
             "release_id":null,"generation":null,
             "manifest":body["manifest"],"error":null,"attempt":1,"original_evidence":null})
     } else {
-        json!({"version":1,"operation_id":body["operation_id"],"deploy_id":body["deploy_id"],
+        json!({"version":1,"operation_id":body["operation_id"],"upload_id":body["upload_id"],
             "website_id":3,"branch":body["branch"],"manifest_id":body["manifest_id"],
             "expected_generation":body["expected_generation"],"state":"committed","result":"succeeded",
             "release_id":101,"generation":body["expected_generation"].as_u64().unwrap()+1,
@@ -194,7 +275,7 @@ async fn ready(State(policy): State<Arc<Policy>>, headers: HeaderMap, Json(body)
     };
     *policy.publication.lock().unwrap() = Some(outcome.clone());
     if policy.lose_publish_response.load(Ordering::SeqCst) {
-        StatusCode::SERVICE_UNAVAILABLE.into_response()
+        lost_response()
     } else {
         let status = if pending { StatusCode::ACCEPTED } else { StatusCode::OK };
         let mut response = (status, Json(outcome)).into_response();
@@ -211,17 +292,10 @@ async fn ready(State(policy): State<Arc<Policy>>, headers: HeaderMap, Json(body)
 async fn website_metadata(
     State(policy): State<Arc<Policy>>,
     Path(site): Path<String>,
-    axum::extract::RawQuery(query): axum::extract::RawQuery,
     headers: HeaderMap,
 ) -> Response {
-    if policy.approved.load(Ordering::SeqCst) {
-        assert_eq!(headers[PUBLISH_INTENT], INTENT);
-        assert_eq!(headers["x-website-protocol-version"], "1");
-    }
-    assert_eq!(query.as_deref(), Some("include=branches"));
-    assert!(!headers.contains_key("x-dash-service-authorization"));
-    if headers.get("authorization").and_then(|v| v.to_str().ok()) != Some("Bearer owner-token") {
-        return problem_response(StatusCode::UNAUTHORIZED, "invalid_token", "Invalid or expired token");
+    if policy.invalid(&headers) {
+        return denial(StatusCode::UNAUTHORIZED, "invalid_token");
     }
     Json(json!({
         "id": if site == "example" { 3 } else { 4 },
@@ -237,30 +311,27 @@ async fn selected(
     axum::extract::RawQuery(query): axum::extract::RawQuery,
     headers: HeaderMap,
 ) -> Response {
-    if policy.approved.load(Ordering::SeqCst) {
-        assert_eq!(headers[PUBLISH_INTENT], INTENT);
-    }
     assert_eq!(query.as_deref(), Some("branch=main"));
-    assert_eq!(headers["x-website-protocol-version"], "1");
-    assert_eq!(headers["x-dash-service-authorization"], format!("Bearer {SECRET}"));
     assert_eq!(headers["authorization"], "Bearer owner-token");
     Json(policy.selection.lock().unwrap().clone().unwrap_or_else(|| json!({
         "version":1,"website_id":3,"branch":"main","generation":0,
         "manifest":null,"original_evidence":null
     }))).into_response()
 }
-async fn recovery(State(policy): State<Arc<Policy>>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
-    if policy.approved.load(Ordering::SeqCst) {
-        assert_eq!(headers[PUBLISH_INTENT], INTENT);
-    }
-    assert_eq!(headers["x-website-protocol-version"], "1");
-    assert_eq!(headers["x-dash-service-authorization"], format!("Bearer {SECRET}"));
+async fn recovery(
+    State(policy): State<Arc<Policy>>,
+    Path((site, operation)): Path<(String, String)>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
     assert_eq!(headers["authorization"], "Bearer owner-token");
-    assert_eq!(body.as_object().unwrap().keys().map(String::as_str).collect::<Vec<_>>(),
-        ["deploy_id", "manifest_id", "version"]);
-    assert_eq!(body["version"], 1);
-    policy.recoveries.lock().unwrap().push(body);
+    assert_eq!(site, "example");
     let outcome = policy.publication.lock().unwrap().clone().expect("recorded publication");
+    assert_eq!(operation, outcome["operation_id"]);
+    assert_eq!(body, json!({
+        "version":1,"upload_id":outcome["upload_id"],"manifest_id":outcome["manifest_id"],
+    }));
+    policy.recoveries.lock().unwrap().push(body);
     let status = if outcome.get("result").and_then(Value::as_str) == Some("pending") {
         StatusCode::ACCEPTED
     } else {
@@ -284,31 +355,12 @@ impl Fixture {
 
     async fn with_provider(limits: crate::limits::Limits, provider: Arc<crate::provider::Provider>) -> Self {
         let directory = tempfile::tempdir().unwrap();
-        let policy = Arc::new(Policy {
-            approved: AtomicBool::new(false),
-            bound_upload: Mutex::new(None),
-            storage_policy: Mutex::new(None),
-            denied: AtomicBool::new(false),
-            generation: AtomicU64::new(0),
-            fault: Mutex::new(None),
-            seen: Mutex::new(vec![]),
-            publication: Mutex::new(None),
-            ack_reads: AtomicU64::new(0),
-            token_checks: AtomicU64::new(0),
-            selection: Mutex::new(None),
-            publish_success: AtomicBool::new(false),
-            publish_pending: AtomicBool::new(false),
-            lose_publish_response: AtomicBool::new(false),
-            publish_server_timing: Mutex::new(None),
-            retry_after_headers: Mutex::new(vec![]),
-            publishes: Mutex::new(vec![]),
-            recoveries: Mutex::new(vec![]),
-        });
+        let policy = Arc::new(Policy::default());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let dash_origin = format!("http://{}", listener.local_addr().unwrap());
         let app = Router::new()
-            .route("/api/v1/me", axum::routing::get(me))
-            .route("/api/v1/sites/{site}", axum::routing::get(website_metadata))
+            .route("/api/v1/publications/authenticate", axum::routing::get(authenticate))
+            .route("/api/v1/sites/{site}/publication-site", axum::routing::get(website_metadata))
             .route("/api/v1/sites/{site}/authorize", post(authorize))
             .route("/api/v1/sites/{site}/publications", post(ready))
             .route(
@@ -317,6 +369,7 @@ impl Fixture {
             )
             .route("/api/v1/sites/{site}/manifest", axum::routing::get(selected))
             .route("/api/v1/sites/{site}/publications/{operation}/recover", post(recovery))
+            .layer(middleware::from_fn_with_state(policy.clone(), record_request))
             .with_state(policy.clone());
         let dash = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let root = storage::directory(directory.path()).unwrap();
@@ -341,16 +394,11 @@ impl Fixture {
             client: reqwest::Client::builder().default_headers(HeaderMap::from_iter([(axum::http::HeaderName::from_static("x-website-protocol-version"), axum::http::HeaderValue::from_static("1"))])).build().unwrap(),
         }
     }
-    fn approve(&mut self) {
-        self.policy.approved.store(true, Ordering::SeqCst);
-        self.client = reqwest::Client::builder()
-            .default_headers(HeaderMap::from_iter([
-                ("x-website-protocol-version".parse().unwrap(), "1".parse().unwrap()),
-                (PUBLISH_INTENT.parse().unwrap(), INTENT.parse().unwrap()),
-            ]))
-            .build()
-            .unwrap();
+    fn task_grant(&self) {
+        self.policy.task.store(true, Ordering::SeqCst);
+        *self.policy.expiry.lock().unwrap() = Some(upload_sessions::now() + 600);
     }
+
     fn url(&self, path: &str) -> String {
         format!("{}/v1/websites/example/uploads{path}", self.origin)
     }
@@ -366,7 +414,9 @@ impl Fixture {
             .unwrap();
         assert_eq!(response.status(), StatusCode::CREATED);
         assert_eq!(response.headers()["cache-control"], "no-store");
-        response.json().await.unwrap()
+        let body = response.json().await.unwrap();
+        assert_public(&body);
+        body
     }
     async fn restart(&mut self) {
         self.server.abort();
@@ -395,12 +445,19 @@ async fn serve(boundary: Arc<Boundary>) -> (String, JoinHandle<()>) {
 fn request() -> Value {
     json!({"version":1,"branch":"main","files":[{"role":"public","path":"index.html","size":3,"sha256":format!("{:x}",Sha256::digest(b"abc"))},{"role":"private","path":"_emails/receipt.html","size":3,"sha256":format!("{:x}",Sha256::digest(b"def"))}]})
 }
+fn assert_public(body: &Value) {
+    let text = body.to_string();
+    for private in [SECRET, "owner-token", "other-task", GRANT, OTHER_GRANT, "grant_id",
+        "token_expires_at", "private diagnostics"] {
+        assert!(!text.contains(private), "private data in transfer response");
+    }
+}
+
 async fn code(response: reqwest::Response, status: StatusCode, code: &str) {
     assert_eq!(response.status(), status);
-    assert_eq!(
-        response.json::<Value>().await.unwrap()["error"]["code"],
-        code
-    );
+    let body: Value = response.json().await.unwrap();
+    assert_public(&body);
+    assert_eq!(body["error"]["code"], code);
 }
 #[tokio::test]
 async fn discovers_site_through_dash_v1_before_creating_upload() {
@@ -427,9 +484,13 @@ async fn discovers_site_through_dash_v1_before_creating_upload() {
 
     let created = f.create().await;
     let upload_id = created["upload_id"].as_str().unwrap();
-    let calls = f.policy.seen.lock().unwrap();
-    assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0].1["deploy_id"], upload_id);
+    f.policy.assert_requests(&[
+        "GET /api/v1/sites/example/publication-site",
+        "POST /api/v1/sites/example/authorize",
+        "POST /api/v1/sites/example/authorize",
+    ]);
+    assert_eq!(f.policy.actions(), ["plan", "create"]);
+    assert_eq!(f.policy.seen.lock().unwrap()[1]["upload_id"], upload_id);
 }
 
 #[tokio::test]
@@ -535,7 +596,7 @@ async fn mixed_upload_restarts_without_credentials_and_reauthorizes_every_write(
     )
     .await;
     assert_eq!(
-        f.policy.seen.lock().unwrap().last().unwrap().1["action"],
+        f.policy.seen.lock().unwrap().last().unwrap()["action"],
         "upload"
     );
     let session = f.boundary.sessions.get("example", id).await.unwrap();
@@ -548,7 +609,7 @@ async fn mixed_upload_restarts_without_credentials_and_reauthorizes_every_write(
         .await
         .is_err());
     assert_eq!(
-        f.policy.seen.lock().unwrap().last().unwrap().1["action"],
+        f.policy.seen.lock().unwrap().last().unwrap()["action"],
         "publish"
     );
 }
@@ -615,19 +676,16 @@ async fn ownership_generation_policy_and_integrity_are_enforced() {
     )
     .await;
     f.policy.generation.store(0, Ordering::SeqCst);
-    let session = f.boundary.sessions.get("example", id).await.unwrap();
-    let mut decision:Authorization = serde_json::from_value(json!({"version":1,"user_id":1,"website_id":3,"website":"example","branch":"main","action":"publish","deploy_id":id,"expected_generation":0,"token_expires_at":null,"storage_policy":session.binding.storage_policy})).unwrap();
-    decision.storage_policy.environment = "changed".into();
-    assert_eq!(
-        session
-            .binding
-            .check(&decision, Action::Publish)
-            .err()
-            .unwrap()
-            .body
-            .code,
-        "policy_changed"
-    );
+    *f.policy.storage_policy.lock().unwrap() = Some(json!({
+        "environment":"test", "cdn_base_url":"http://127.0.0.1:9/example/test/assets-rev/",
+        "bucket_key_prefix":"example/test/changed/"
+    }));
+    code(
+        f.client.put(f.url(&format!("/{id}/files/public/index.html")))
+            .bearer_auth("owner-token").body("abc").send().await.unwrap(),
+        StatusCode::CONFLICT,
+        "policy_changed",
+    ).await;
 }
 #[tokio::test]
 async fn rejects_untrusted_headers_and_malformed_or_unavailable_authorizer() {
@@ -651,7 +709,16 @@ async fn rejects_untrusted_headers_and_malformed_or_unavailable_authorizer() {
         )
         .await;
     }
-    assert!(f.policy.seen.lock().unwrap().is_empty());
+    for value in [upload_sessions::uuid(), "invalid".to_owned()] {
+        code(
+            f.client.post(f.url("")).bearer_auth("owner-token")
+                .header("x-r2ware-publish-intent", value)
+                .json(&request()).send().await.unwrap(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_request",
+        ).await;
+    }
+    assert!(f.policy.requests.lock().unwrap().is_empty());
     code(
         f.client
             .post(f.url(""))
@@ -884,17 +951,36 @@ async fn mismatched_authorization_scope_never_grants_a_write() {
     let created = f.create().await;
     let id = created["upload_id"].as_str().unwrap();
     let session = f.boundary.sessions.get("example", id).await.unwrap();
-    let base = json!({"version":1,"user_id":1,"website_id":3,"website":"example","branch":"main","action":"upload","deploy_id":id,"expected_generation":0,"token_expires_at":null,"storage_policy":session.binding.storage_policy});
+    let base = json!({
+        "version":1,"user_id":1,"website_id":3,"website":"example","branch":"main",
+        "action":"upload","upload_id":id,"expected_generation":0,"token_expires_at":null,
+        "grant_id":null,"storage_policy":session.binding.storage_policy,
+        "policy_fingerprint":policy_fingerprint(&session.binding.storage_policy),
+    });
+    let mut invalid = Vec::new();
+    for field in ["grant_id", "token_expires_at", "policy_fingerprint", "upload_id"] {
+        let mut reply = base.clone();
+        reply.as_object_mut().unwrap().remove(field);
+        invalid.push(reply);
+    }
     for (field, value) in [
         ("website", json!("other")),
         ("branch", json!("staging")),
         ("action", json!("inspect")),
-        ("deploy_id", json!(upload_sessions::uuid())),
+        ("upload_id", json!(upload_sessions::uuid())),
+        ("upload_id", Value::Null),
         ("user_id", json!(0)),
         ("version", json!(2)),
+        ("grant_id", json!(GRANT)), // A grant requires a deadline.
+        ("token_expires_at", json!("2027-02-30T00:00:00Z")),
+        ("policy_fingerprint", json!("0".repeat(64))),
+        ("policy_fingerprint", Value::Null),
     ] {
         let mut reply = base.clone();
         reply[field] = value;
+        invalid.push(reply);
+    }
+    for reply in invalid {
         *f.policy.fault.lock().unwrap() = Some((StatusCode::OK, reply.to_string()));
         code(
             f.client
@@ -1011,8 +1097,9 @@ async fn persisted_bindings_contain_only_authorization_scope_and_storage_policy(
     let binding = serde_json::to_value(&record.binding).unwrap();
     assert_eq!(
         binding.as_object().unwrap().keys().map(String::as_str).collect::<Vec<_>>(),
-        vec!["branch", "expected_generation", "storage_policy", "user_id", "website", "website_id"]
+        vec!["branch", "expected_generation", "grant_id", "storage_policy", "user_id", "website", "website_id"]
     );
+    assert_eq!(binding["grant_id"], Value::Null);
     assert_eq!(
         binding["storage_policy"].as_object().unwrap().keys().map(String::as_str).collect::<Vec<_>>(),
         vec!["cdn_base_url", "environment"]
@@ -1028,6 +1115,7 @@ async fn persisted_bindings_contain_only_authorization_scope_and_storage_policy(
 }
 
 mod revision_tests;
+mod grant_tests;
 
 #[tokio::test]
 async fn server_timing_emitted_on_authenticated_endpoints_and_forwards_sanitized_dash_metrics() {

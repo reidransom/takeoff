@@ -61,7 +61,19 @@ async fn json_revisions_shapes_and_obsolete_branch_fail_before_allocation() {
             .json(&json!({"version":version,"target":"live","files":[]}))
             .send().await.unwrap(), StatusCode::UPGRADE_REQUIRED, "protocol_version_unsupported").await;
     }
-    let mut shapes = Vec::new();
+    let mut shapes = vec![json!([1,"main",false,[],[]]).to_string()];
+    let mut object_role = request();
+    object_role["files"][0]["role"] = json!({"public":null});
+    shapes.push(object_role.to_string());
+    for (key, value) in [
+        ("action", json!("create")), ("grant_id", json!(GRANT)),
+        ("upload_id", json!(upload_sessions::uuid())), ("expected_generation", json!(1)),
+        ("policy_fingerprint", json!("a".repeat(64))),
+    ] {
+        let mut injected = request();
+        injected[key] = value;
+        shapes.push(injected.to_string());
+    }
     for version in [json!("1"), json!(1.0), json!(true), Value::Null, json!(-1), json!(9007199254740992u64)] {
         let mut value = request();
         value["version"] = version;
@@ -131,6 +143,17 @@ async fn incompatible_record_anywhere_blocks_all_rewriting_accounting_and_orphan
         let mut value = original.clone();
         *value.pointer_mut(pointer).unwrap() = json!("preview");
         incompatible.push(value);
+    }
+    let mut positional = original.clone();
+    positional["binding"] = json!([null,1,3,"example","main",0,original["binding"]["storage_policy"]]);
+    incompatible.push(positional);
+    let mut missing_grant = original.clone();
+    missing_grant["binding"].as_object_mut().unwrap().remove("grant_id");
+    incompatible.push(missing_grant);
+    for (key, value) in [("grant_id", json!("invalid")), ("intent_digest", json!("a".repeat(64)))] {
+        let mut obsolete = original.clone();
+        obsolete["binding"][key] = value;
+        incompatible.push(obsolete);
     }
     let mut duplicate_operation = original.clone();
     duplicate_operation["operation_id"] = first_value["operation_id"].clone();
@@ -215,21 +238,18 @@ async fn lost_publication_response_restart_and_recovery_keep_the_original_identi
     let session = f.boundary.sessions.get("example", id).await.unwrap();
     let mut policy = serde_json::to_value(&session.binding.storage_policy).unwrap();
     policy["bucket_key_prefix"] = json!("example/test/changed/");
-    *f.policy.fault.lock().unwrap() = Some((StatusCode::OK, json!({
-        "version":1,"user_id":1,"website_id":3,"website":"example","branch":"main",
-        "action":"recover","deploy_id":id,"expected_generation":0,
-        "token_expires_at":null,"storage_policy":policy
-    }).to_string()));
+    *f.policy.storage_policy.lock().unwrap() = Some(policy);
     code(f.client.post(f.url(&format!("/{id}/recover"))).bearer_auth("owner-token")
         .send().await.unwrap(), StatusCode::CONFLICT, "policy_changed").await;
     assert!(f.policy.recoveries.lock().unwrap().is_empty());
-    *f.policy.fault.lock().unwrap() = None;
+    *f.policy.storage_policy.lock().unwrap() = None;
+    f.policy.generation.store(1, Ordering::SeqCst);
     let recovered: Value = f.client.post(f.url(&format!("/{id}/recover")))
         .bearer_auth("owner-token").send().await.unwrap().json().await.unwrap();
     assert_eq!(recovered["publication"], result["publication"]);
     let recoveries = f.policy.recoveries.lock().unwrap();
     assert_eq!(recoveries.len(), 1);
-    assert_eq!(recoveries[0]["deploy_id"], created["upload_id"]);
+    assert_eq!(recoveries[0]["upload_id"], created["upload_id"]);
     assert_eq!(recoveries[0]["manifest_id"], created["manifest_id"]);
     assert_eq!(f.policy.publishes.lock().unwrap().len(), 1);
 }
