@@ -8,6 +8,8 @@ mod source;
 mod transfer;
 mod upload;
 
+pub use upload::{finalize_upload, push_directory, upload_directory};
+
 use std::{
     error::Error,
     fmt,
@@ -52,6 +54,16 @@ pub struct PushSummary {
     pub cdn_uploaded: usize,
     pub cdn_reused: usize,
 }
+/// A committed publication. Transfer counters belong to the process that sent the files.
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+pub struct FinalizeSummary {
+    pub url: String,
+    pub branch: String,
+    pub environment: &'static str,
+    pub upload_id: String,
+    pub operation_id: String,
+    pub manifest_id: String,
+}
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct PushJson<'a> {
     pub url: &'a str,
@@ -64,15 +76,18 @@ pub struct PushJson<'a> {
     pub upload_id: &'a str,
     pub operation_id: &'a str,
 }
+fn environment(branch: &str, default_branch: &str) -> &'static str {
+    if branch == default_branch {
+        "live"
+    } else {
+        "preview"
+    }
+}
+
 impl PushSummary {
     pub fn environment(&self) -> &'static str {
-        if self.branch == self.default_branch {
-            "live"
-        } else {
-            "preview"
-        }
+        environment(&self.branch, &self.default_branch)
     }
-
     pub fn json_output(&self) -> PushJson<'_> {
         PushJson {
             url: &self.live_url,
@@ -137,25 +152,4 @@ pub fn dry_run_directory(
         eprintln!("  total: {:.1}", total_started.elapsed().as_secs_f64() * 1000.0);
     }
     Ok(summary)
-}
-/// Transfer through the authenticated daemon, then require Dash's committed outcome.
-pub fn push_directory(
-    directory: impl AsRef<Path>,
-    base_url: &str,
-    options: &PushOptions,
-) -> Result<PushSummary, PushError> {
-    let total_started = std::time::Instant::now();
-    let scan_started = std::time::Instant::now();
-    let request = source::scan(directory.as_ref(), options)?;
-    let scan_elapsed = scan_started.elapsed();
-    let endpoint = endpoint::Endpoint::daemon(base_url, &options.site, &options.credentials.token()?)?
-        .context(options.target.as_deref(), &options.credentials);
-    upload::push(
-        directory.as_ref(),
-        &endpoint,
-        options,
-        &request,
-        scan_elapsed,
-        total_started,
-    )
 }

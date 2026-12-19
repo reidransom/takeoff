@@ -17,6 +17,88 @@ use std::{
 
 const UPLOAD: &str = "00000000-0000-4000-8000-000000000001";
 const OP: &str = "00000000-0000-4000-8000-000000000002";
+const OTHER: &str = "00000000-0000-4000-8000-000000000003";
+
+fn storage_policy(origin: &str) -> StoragePolicy {
+    StoragePolicy {
+        environment: "test".into(),
+        cdn_base_url: format!("{origin}/provider-tripwire/"),
+        bucket_key_prefix: Some("site/test/assets-rev/".into()),
+    }
+}
+
+fn website(fault: &str, allocated: bool) -> Value {
+    let mut site = json!({
+        "id": 1, "slug": "site", "default_branch": "main",
+        "live_url": "https://actual.example.test:8444/",
+        "branches": [{"name": "preview", "url": "https://preview.example.test/"}]
+    });
+    match fault {
+        "unsafe_metadata" => site["live_url"] = json!("https://token@actual.example.test/"),
+        "website_changed" if allocated => site["id"] = json!(2),
+        "preview_removed" if allocated => site["branches"] = json!([]),
+        "preview_is_live" if allocated => {
+            site["branches"][0]["url"] = json!("https://actual.example.test/preview/")
+        }
+        "ambiguous_preview" if allocated => {
+            let preview = site["branches"][0].clone();
+            site["branches"].as_array_mut().unwrap().push(preview);
+        }
+        "unsafe_destination" if allocated => {
+            site["live_url"] = json!("https://actual.example.test/?token=test-token")
+        }
+        _ => {}
+    }
+    site
+}
+
+fn bound_response(mut view: Value, fault: &str) -> Value {
+    match fault {
+        "cancelled" | "expired" | "finalizing" | "completed" => view["state"] = json!(fault),
+        "past_deadline" => view["expires_at"] = json!("2000-01-01T00:00:00Z"),
+        "incomplete" => {
+            let file = view["received"].as_array_mut().unwrap().pop().unwrap();
+            view["missing_files"] = json!([file]);
+        }
+        "omitted_file" => view["received"] = json!([]),
+        "bad_received" => view["received"][0]["sha256"] = json!("f".repeat(64)),
+        "provider_pending" => view["provider"][0] = json!({"state":"pending"}),
+        "provider_aborted" => view["provider"][0] = json!({"state":"aborted"}),
+        "wrong_site" => view["inventory"]["manifest"]["site"] = json!("another"),
+        "wrong_branch" => {
+            view["branch"] = json!("preview");
+            view["inventory"]["manifest"]["branch"] = json!("preview");
+        }
+        "wrong_upload" => {
+            view["upload_id"] = json!(OTHER);
+            view["inventory"]["manifest"]["upload_id"] = json!(OTHER);
+        }
+        "wrong_manifest_upload" => view["inventory"]["manifest"]["upload_id"] = json!(OTHER),
+        "bad_operation_id" => view["operation_id"] = json!("test-token"),
+        "same_operation_id" => view["operation_id"] = json!(UPLOAD),
+        "bad_bound_manifest" => view["manifest_id"] = json!("test-token"),
+        _ => {}
+    }
+    // Keep the altered inventory internally consistent to exercise binding checks.
+    if fault.starts_with("wrong_") {
+        let inventory = serde_json::from_value(view["inventory"].clone()).unwrap();
+        view["inventory_id"] = json!(inventory_digest(&inventory));
+        view["manifest_id"] = json!(manifest_digest(&inventory.manifest));
+    }
+    view
+}
+
+fn recovery_response(fault: &str, original: &Value) -> Value {
+    let mut publication = original.clone();
+    match fault {
+        "recovery_upload" => publication["upload_id"] = json!(OTHER),
+        "recovery_manifest_upload" => publication["manifest"]["upload_id"] = json!(OTHER),
+        "recovery_digest" => publication["manifest_id"] = json!("f".repeat(64)),
+        _ => {}
+    }
+    publication
+}
+
 struct Fixture {
     home: tempfile::TempDir,
     origin: String,
@@ -109,7 +191,7 @@ impl Fixture {
                         code = 503;
                         json!({"version":1,"error":{"code":"publication_unavailable","stage":"authorization","message":"Metadata unavailable","details":{}}})
                     } else {
-                        json!({"id":1,"slug":"site","default_branch":"main","live_url":if fault == "unsafe_metadata" {"https://token@actual.example.test/"} else {"https://actual.example.test:8444/"},"branches":[]})
+                        website(fault, !view.is_null())
                     }
                 } else if fault == "branch_unavailable" && route.ends_with("/uploads") {
                     code = 409;
@@ -117,7 +199,12 @@ impl Fixture {
                 } else if fault == "revoked" && route.ends_with("/finalize") {
                     code = 401;
                     json!({"version":1,"error":{"code":"invalid_token","stage":"authorization","message":"Token revoked","details":{}}})
+                } else if fault == "unconfirmed" && route.ends_with("/finalize") {
+                    code = 403;
+                    json!({"version":1,"error":{"code":"deploy_forbidden","stage":"authorization","message":"Confirmation required","details":{}}})
                 } else if route == "POST /v1/websites/site/uploads" {
+                    finalized = false;
+                    polls = 0;
                     let mut request: UploadRequest = strict_json(&bytes).unwrap();
                     assert_eq!(
                         request
@@ -131,11 +218,7 @@ impl Fixture {
                         "site",
                         UPLOAD,
                         &mut request,
-                        &StoragePolicy {
-                            environment: "test".into(),
-                            cdn_base_url: format!("{url}/provider-tripwire/"),
-                            bucket_key_prefix: Some("site/test/assets-rev/".into()),
-                        },
+                        &storage_policy(&url),
                     )
                     .unwrap();
                     if fault == "integrated" {
@@ -145,10 +228,12 @@ impl Fixture {
                         assert_eq!(asset.key, "site/test/assets-rev/file.1234.bin");
                         assert_eq!(asset.url, format!("{url}/provider-tripwire/file.1234.bin"));
                     }
-                    view = json!({"version":1,"upload_id":UPLOAD,"operation_id":OP,"inventory_id":inventory_digest(&inventory),"manifest_id":manifest_digest(&inventory.manifest),"website_id":1,"branch":"main","expected_generation":0,"state":"uploading","expires_at":"2099-01-01T00:00:00Z","reserved_bytes":100,"received":[],"missing_files":request.files,"inventory":inventory,"provider":[{"state":"pending"}],"publication":null});
+                    view = json!({"version":1,"upload_id":UPLOAD,"operation_id":OP,"inventory_id":inventory_digest(&inventory),"manifest_id":manifest_digest(&inventory.manifest),"website_id":1,"branch":request.branch,"expected_generation":0,"state":"uploading","expires_at":"2099-01-01T00:00:00Z","reserved_bytes":100,"received":[],"missing_files":request.files,"inventory":inventory,"provider":[{"state":"pending"}],"publication":null});
                     code = 201;
                     if fault == "unsupported_response" { view["version"] = json!(2); }
                     if fault == "mixed_response" { view["target"] = json!("live"); }
+                    if fault == "lost_create" { continue; }
+                    if fault == "invalid_created_id" { view["upload_id"] = json!("test-token"); }
                     view.clone()
                 } else if route.ends_with("/plan")
                     && route.starts_with("POST /v1/websites/site/uploads/")
@@ -162,6 +247,9 @@ impl Fixture {
                     if fault == "reused" {
                         view["provider"][0] = json!({"state":"verified"});
                     }
+                    if fault == "cancelled_plan" {
+                        view["state"] = json!("cancelled");
+                    }
                     view.clone()
                 } else if route.starts_with("PUT /v1/websites/site/uploads/") {
                     assert!(!bytes.is_empty());
@@ -173,30 +261,59 @@ impl Fixture {
                         if size <= deploy_core::transfer::PART_BYTES {
                             assert_eq!(route, format!("{base}/single"));
                             assert_eq!(bytes.len() as u64, size);
+                            view["provider"][0] = json!({"state":"verified"});
                         } else {
                             let number: u64 = route.strip_prefix(&format!("{base}/parts/")).unwrap().parse().unwrap();
                             assert_eq!(bytes.len() as u64, (size - (number - 1) * deploy_core::transfer::PART_BYTES).min(deploy_core::transfer::PART_BYTES));
                         }
+                    } else {
+                        let files = view["missing_files"].as_array_mut().unwrap();
+                        let index = files.iter().position(|file| {
+                            route == format!(
+                                "PUT /v1/websites/site/uploads/{UPLOAD}/files/{}/{}",
+                                file["role"].as_str().unwrap(),
+                                deploy_core::encode_path(file["path"].as_str().unwrap()),
+                            )
+                        }).expect("only one write per missing file");
+                        let file = files.remove(index);
+                        assert_eq!(file["size"], bytes.len());
+                        view["received"].as_array_mut().unwrap().push(file);
                     }
-                    code = if fault == "write_rejected" { 422 } else { 204 };
+                    code = match fault {
+                        "lost_put" => continue,
+                        "write_rejected" => 422,
+                        "write_unavailable" => 503,
+                        _ => 204,
+                    };
                     Value::Null
                 } else if route.ends_with("/complete") {
                     let entry = view["inventory"]["cdn_blobs"][0]["entry_id"].as_str().unwrap();
                     assert_eq!(route, format!("POST /v1/websites/site/uploads/{UPLOAD}/assets/{entry}/complete"));
+                    view["provider"][0] = json!({"state":"verified"});
                     code = 204;
                     Value::Null
+                } else if !finalized && route == format!("GET /v1/websites/site/uploads/{UPLOAD}") {
+                    bound_response(view.clone(), fault)
                 } else if route.ends_with("/finalize")
                     || route == format!("GET /v1/websites/site/uploads/{UPLOAD}")
                 {
                     if route.ends_with("/finalize") {
+                        assert!(!finalized, "a publication can only be submitted once");
+                        assert_eq!(view["missing_files"], json!([]));
+                        assert_eq!(view["provider"][0]["state"], "verified");
                         finalized = true;
-                        if fault == "lost" {
+                        if matches!(fault, "lost" | "lost_pending" | "lost_observation") {
+                            continue;
+                        }
+                        if fault == "truncated" {
+                            write!(reader.into_inner(), "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{{").unwrap();
                             continue;
                         }
                     }
                     assert!(finalized);
                     if route.starts_with("GET ") {
                         polls += 1;
+                        if fault == "lost_observation" { continue; }
                     }
                     let result = if fault == "failed" {
                         "failed"
@@ -204,6 +321,7 @@ impl Fixture {
                         "unknown"
                     } else if (fault == "pending" && route.ends_with("/finalize"))
                         || (fault == "timings" && polls < 2)
+                        || (fault == "lost_pending" && polls == 1)
                     {
                         "pending"
                     } else {
@@ -215,11 +333,18 @@ impl Fixture {
                     }
                     view["state"] = json!("completed");
                     let mut p = json!({"version":1,"operation_id":OP,"upload_id":UPLOAD,"website_id":1,"branch":"main","manifest_id":view["manifest_id"],"expected_generation":0,"state":if result == "succeeded" {"committed"} else if result == "failed" {"rejected"} else {"prepared"},"result":result,"release_id":if result == "succeeded" {json!(7)} else {Value::Null},"generation":if result == "succeeded" {json!(1)} else {Value::Null},"manifest":view["inventory"]["manifest"],"error":if result == "failed" {json!({"code":"private_input_invalid","stage":"parse","message":"Private input could not be parsed","details":{"path":"_emails/receipt.html","reason":"invalid_template"}})} else {Value::Null},"attempt":1,"original_evidence":null});
+                    p["branch"] = view["branch"].clone();
                     if fault == "wrong_manifest" {
                         p["manifest"]["private_files"] = json!([]);
                     }
                     if fault == "wrong_operation" {
                         p["operation_id"] = json!(UPLOAD);
+                    }
+                    if fault == "wrong_publication_upload" {
+                        p["upload_id"] = json!(OTHER);
+                    }
+                    if fault == "wrong_publication_manifest_upload" {
+                        p["manifest"]["upload_id"] = json!(OTHER);
                     }
                     if fault == "premature_publication" {
                         view["state"] = json!("finalizing");
@@ -227,10 +352,12 @@ impl Fixture {
                     view["publication"] = p;
                     view.clone()
                 } else if route == format!("POST /v1/websites/site/uploads/{UPLOAD}/recover") {
-                    view.clone()
-                } else if route == format!("GET /api/v1/sites/site/publications/{OP}")
-                    || route == format!("POST /api/v1/sites/site/publications/{OP}/recover")
-                {
+                    let mut response = view.clone();
+                    response["publication"] = recovery_response(fault, &view["publication"]);
+                    response
+                } else if route == format!("POST /api/v1/sites/site/publications/{OP}/recover") {
+                    recovery_response(fault, &view["publication"])
+                } else if route == format!("GET /api/v1/sites/site/publications/{OP}") {
                     view["publication"].clone()
                 } else if route == "POST /v1/websites/site/plan" {
                     json!({"version":1,"added":["index.html"],"changed":[],"removed":[],"missing_bytes":6})
@@ -300,15 +427,71 @@ impl Fixture {
         command
     }
     fn command_for(&self, operation: Option<&str>) -> Command {
+        self.command_for_branch(operation, "main")
+    }
+    fn command_for_branch(&self, operation: Option<&str>, branch: &str) -> Command {
         let mut command = self.project_command();
         if let Some(operation) = operation {
             command.arg(operation);
         }
-        command.args(["--site", "site", "--url", &self.origin, "--branch", "main"]);
-        if matches!(operation, None | Some("push")) {
+        command.args(["--site", "site", "--url", &self.origin, "--branch", branch]);
+        if matches!(operation, None | Some("push" | "upload")) {
             command.args(["--concurrency", "1"]);
         }
         command
+    }
+    fn take_routes(&self) -> Vec<String> {
+        std::mem::take(&mut *self.calls.lock().unwrap())
+            .into_iter()
+            .map(|(route, _)| route)
+            .collect()
+    }
+    fn upload(&self, branch: &str, json: bool) -> String {
+        let mut command = self.command_for_branch(Some("upload"), branch);
+        if json {
+            command.arg("--json");
+        }
+        let output = command.args(["--checksum", "--timings"]).output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        let expected = if json {
+            format!("{{\"upload_id\":\"{UPLOAD}\"}}\n")
+        } else {
+            format!("{UPLOAD}\n")
+        };
+        assert_eq!(output.stdout, expected.as_bytes());
+        assert!(stderr.contains("upload_cdn:") && !stderr.contains("finalize:"));
+        assert!(!stderr.contains("test-token"));
+
+        let calls = std::mem::take(&mut *self.calls.lock().unwrap());
+        assert_eq!(calls[0].0, "GET /v1/websites/site");
+        assert_eq!(calls[1].0, "POST /v1/websites/site/uploads");
+        let mut request: UploadRequest = serde_json::from_value(calls[1].1.clone()).unwrap();
+        assert!(request.checksum);
+        assert_eq!(request.branch, branch);
+        let inventory =
+            prepare_inventory("site", UPLOAD, &mut request, &storage_policy(&self.origin)).unwrap();
+        let manifest = manifest_digest(&inventory.manifest);
+        for id in [UPLOAD, OP, &manifest] {
+            assert!(stderr.contains(id), "{stderr}");
+        }
+        assert_eq!(
+            calls[2].0,
+            format!("POST /v1/websites/site/uploads/{UPLOAD}/plan")
+        );
+        assert!(calls[3..].iter().all(|(r, _)| r.starts_with("PUT ")));
+        assert_eq!(
+            calls.iter().filter(|(r, _)| r.contains("/files/")).count(),
+            2
+        );
+        assert!(calls.iter().all(|(r, _)| !r.contains("provider-tripwire")));
+        manifest
+    }
+    fn finalize(&self, branch: &str) -> std::process::Output {
+        self.command_for_branch(Some("finalize"), branch)
+            .args(["--upload", UPLOAD, "--json"])
+            .output()
+            .unwrap()
     }
 }
 impl Drop for Fixture {
@@ -321,6 +504,208 @@ impl Drop for Fixture {
         }
     }
 }
+
+#[test]
+fn split_publication_matches_push_after_removing_the_build_directory() {
+    for (branch, json, fault) in [("main", false, "success"), ("preview", true, "reused")] {
+        let fixture = Fixture::new(fault);
+        let manifest = fixture.upload(branch, json);
+        std::fs::remove_dir_all(fixture.home.path().join("_site")).unwrap();
+        let output = fixture.finalize(branch);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        assert!(!stderr.contains("test-token"));
+        let finalized: Value = strict_json(&output.stdout).unwrap();
+        assert_eq!(String::from_utf8(output.stdout).unwrap().lines().count(), 1);
+        let inspect = format!("GET /v1/websites/site/uploads/{UPLOAD}");
+        assert_eq!(
+            fixture.take_routes(),
+            [
+                inspect.clone(),
+                "GET /v1/websites/site".to_owned(),
+                format!("POST /v1/websites/site/uploads/{UPLOAD}/finalize"),
+            ]
+        );
+        // A second invocation cannot submit an already sealed transfer.
+        let second = fixture.finalize(branch);
+        assert!(!second.status.success() && second.stdout.is_empty());
+        assert_eq!(fixture.take_routes(), [inspect]);
+
+        let standalone = Fixture::new(fault);
+        let pushed = standalone
+            .command_for_branch(Some("push"), branch)
+            .args(["--checksum", "--json"])
+            .output()
+            .unwrap();
+        assert!(
+            pushed.status.success(),
+            "{}",
+            String::from_utf8_lossy(&pushed.stderr)
+        );
+        let pushed: Value = strict_json(&pushed.stdout).unwrap();
+        assert_eq!(pushed["cdn_uploaded"], usize::from(fault != "reused"));
+        assert_eq!(pushed["cdn_reused"], usize::from(fault == "reused"));
+        assert_eq!(
+            finalized,
+            json!({
+                "url": pushed["url"], "branch": branch, "environment": pushed["environment"],
+                "upload_id": UPLOAD, "operation_id": OP, "manifest_id": manifest
+            })
+        );
+    }
+}
+
+#[test]
+fn failed_uploads_do_not_replay_writes_or_submit_a_publication() {
+    for fault in [
+        "invalid_created_id",
+        "lost_create",
+        "cancelled_plan",
+        "lost_put",
+        "write_unavailable",
+        "write_rejected",
+    ] {
+        let fixture = Fixture::new(fault);
+        let output = fixture
+            .command_for(Some("upload"))
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert!(
+            !output.status.success() && output.stdout.is_empty(),
+            "{fault}"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!stderr.contains("test-token"), "{fault}: {stderr}");
+        let routes = fixture.take_routes();
+        assert_eq!(routes.iter().filter(|r| r.ends_with("/uploads")).count(), 1);
+        assert!(routes
+            .iter()
+            .all(|r| !r.ends_with("/finalize") && !r.ends_with("/recover")));
+        let writes = routes.iter().filter(|r| r.starts_with("PUT ")).count();
+        if matches!(fault, "invalid_created_id" | "lost_create") {
+            assert_eq!(routes.len(), 2);
+        } else {
+            assert!(
+                stderr.contains(UPLOAD) && stderr.contains(OP) && stderr.contains("manifest_id")
+            );
+            assert_eq!(writes, usize::from(fault != "cancelled_plan"), "{routes:?}");
+        }
+    }
+}
+
+#[test]
+fn finalize_checks_the_original_transfer_and_current_destination_before_mutation() {
+    for fault in [
+        "cancelled",
+        "expired",
+        "past_deadline",
+        "finalizing",
+        "completed",
+        "incomplete",
+        "omitted_file",
+        "bad_received",
+        "provider_pending",
+        "provider_aborted",
+        "wrong_site",
+        "wrong_branch",
+        "wrong_upload",
+        "wrong_manifest_upload",
+        "bad_operation_id",
+        "same_operation_id",
+        "bad_bound_manifest",
+        "website_changed",
+        "preview_removed",
+        "preview_is_live",
+        "ambiguous_preview",
+        "unsafe_destination",
+    ] {
+        let fixture = Fixture::new(fault);
+        let branch = if fault.contains("preview") {
+            "preview"
+        } else {
+            "main"
+        };
+        let manifest = fixture.upload(branch, true);
+        let output = fixture.finalize(branch);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && output.stdout.is_empty(),
+            "{fault}"
+        );
+        assert!(
+            !stderr.contains("test-token") && stderr.contains(UPLOAD),
+            "{fault}: {stderr}"
+        );
+        if matches!(
+            fault,
+            "incomplete" | "provider_pending" | "website_changed" | "expired"
+        ) {
+            assert!(
+                stderr.contains(OP) && stderr.contains(&manifest),
+                "{fault}: {stderr}"
+            );
+        }
+        let routes = fixture.take_routes();
+        assert_eq!(routes[0], format!("GET /v1/websites/site/uploads/{UPLOAD}"));
+        assert!(
+            routes.iter().all(|r| r.starts_with("GET ")),
+            "{fault}: {routes:?}"
+        );
+    }
+}
+
+#[test]
+fn finalize_observes_lost_replies_and_pending_results_without_replaying_or_recovering() {
+    for (fault, observed) in [
+        ("lost", 1),
+        ("truncated", 1),
+        ("lost_pending", 2),
+        ("lost_observation", 1),
+        ("unconfirmed", 0),
+        ("revoked", 0),
+        ("failed", 0),
+        ("unknown", 0),
+        ("wrong_operation", 0),
+        ("wrong_publication_upload", 0),
+        ("wrong_publication_manifest_upload", 0),
+        ("premature_publication", 0),
+    ] {
+        let fixture = Fixture::new(fault);
+        let manifest = fixture.upload("main", true);
+        let output = fixture.finalize("main");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!stderr.contains("test-token"), "{stderr}");
+        if matches!(fault, "lost" | "truncated" | "lost_pending") {
+            assert!(output.status.success(), "{fault}: {stderr}");
+            let result: Value = strict_json(&output.stdout).unwrap();
+            assert_eq!(result["upload_id"], UPLOAD);
+            assert_eq!(result["manifest_id"], manifest);
+        } else {
+            assert!(
+                !output.status.success() && output.stdout.is_empty(),
+                "{fault}"
+            );
+            for field in [OP, UPLOAD, &manifest, "API token"] {
+                assert!(stderr.contains(field), "{fault}: {stderr}");
+            }
+            if fault == "unconfirmed" {
+                assert!(stderr.contains("deploy_forbidden"), "{stderr}");
+            } else if matches!(fault, "unknown" | "lost_observation") {
+                assert!(stderr.contains("unknown"), "{stderr}");
+            }
+        }
+        let inspect = format!("GET /v1/websites/site/uploads/{UPLOAD}");
+        let mut expected = vec![
+            inspect.clone(),
+            "GET /v1/websites/site".to_owned(),
+            format!("POST /v1/websites/site/uploads/{UPLOAD}/finalize"),
+        ];
+        expected.extend(vec![inspect; observed]);
+        assert_eq!(fixture.take_routes(), expected, "{fault}");
+    }
+}
+
 #[test]
 fn real_cli_requires_committed_publication_and_never_calls_provider_urls() {
     for fault in [
@@ -954,7 +1339,12 @@ fn recover_uses_the_same_upload_via_the_daemon_or_with_both_dash_identifiers() {
     let publication: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(publication["upload_id"], UPLOAD);
     assert_eq!(publication["operation_id"], OP);
+    assert_eq!(publication["manifest"]["upload_id"], UPLOAD);
     let manifest = publication["manifest_id"].as_str().unwrap();
+    assert_eq!(
+        manifest,
+        manifest_digest(&serde_json::from_value(publication["manifest"].clone()).unwrap())
+    );
     let calls = std::mem::take(&mut *fixture.calls.lock().unwrap());
     assert_eq!(calls.len(), 2);
     assert_eq!(
@@ -992,6 +1382,42 @@ fn recover_uses_the_same_upload_via_the_daemon_or_with_both_dash_identifiers() {
         json!({"version":1,"upload_id":UPLOAD,"manifest_id":manifest})
     );
     assert_eq!(calls[2].0, "GET /api/v1/sites/site/releases?branch=main");
+}
+
+#[test]
+fn neither_recovery_path_accepts_a_substituted_transfer_or_manifest() {
+    for fault in [
+        "recovery_upload",
+        "recovery_manifest_upload",
+        "recovery_digest",
+    ] {
+        let fixture = Fixture::new(fault);
+        let manifest = fixture.upload("main", true);
+        assert!(fixture.finalize("main").status.success());
+        fixture.take_routes();
+        for direct in [false, true] {
+            let mut command = fixture.command_for(Some("recover"));
+            command.args(["--upload", UPLOAD]);
+            if direct {
+                command.args(["--publication", OP, "--manifest", &manifest]);
+            }
+            let output = command.output().unwrap();
+            assert!(
+                !output.status.success() && output.stdout.is_empty(),
+                "{fault}: {direct}"
+            );
+            assert!(!String::from_utf8_lossy(&output.stderr).contains("test-token"));
+            let root = if direct {
+                format!("/api/v1/sites/site/publications/{OP}")
+            } else {
+                format!("/v1/websites/site/uploads/{UPLOAD}")
+            };
+            assert_eq!(
+                fixture.take_routes(),
+                [format!("GET {root}"), format!("POST {root}/recover")]
+            );
+        }
+    }
 }
 
 #[test]

@@ -3,14 +3,32 @@ use crate::{
     upload::View,
     PushError,
 };
-use deploy_core::publication::Publication;
+use deploy_core::publication::{canonical_uuid, Publication};
 use reqwest::blocking::Client;
 use std::time::{Duration, Instant};
+
+/// Include only validated identifiers from the requested transfer. In particular,
+/// never echo arbitrary response fields when reporting an invalid binding.
+pub(crate) fn with_upload(error: PushError, upload_id: &str, view: Option<&View>) -> PushError {
+    if !canonical_uuid(upload_id) {
+        return error;
+    }
+    let mut message = format!("{}; upload_id: {upload_id}", error.source);
+    if let Some(view) = view.filter(|view| view.upload_id == upload_id) {
+        if canonical_uuid(&view.operation_id) && view.operation_id != upload_id {
+            message.push_str(&format!("; operation_id: {}", view.operation_id));
+        }
+        if deploy_core::validate_digest(&view.manifest_id).is_ok() {
+            message.push_str(&format!("; manifest_id: {}", view.manifest_id));
+        }
+    }
+    PushError::new(error.path, message)
+}
 
 pub(crate) fn hint(options: &str, view: &View) -> String {
     let branch = endpoint::shell_quote(&view.branch);
     let executable = endpoint::executable();
-    format!("inspect: {executable} status {options} --branch {branch} --upload {}; explicit recovery: {executable} recover {options} --branch {branch} --upload {}", view.upload_id, view.upload_id)
+    format!("inspect: {executable} status {options} --branch {branch} --upload {}; standalone recovery requires an API token: {executable} recover {options} --branch {branch} --upload {}", view.upload_id, view.upload_id)
 }
 pub(crate) fn unresolved(site: &str, view: &View, result: &str) -> PushError {
     PushError::new(
@@ -55,7 +73,15 @@ pub(crate) fn mutate(
 ) -> Result<Publication, PushError> {
     mutate_timed(client, endpoint, original, suffix, false).map(|outcome| outcome.publication)
 }
-pub(crate) fn mutate_timed(
+pub(crate) fn finalize(
+    client: &Client,
+    endpoint: &Endpoint<'_>,
+    original: &View,
+    timings: bool,
+) -> Result<MutateOutcome, PushError> {
+    mutate_timed(client, endpoint, original, "/finalize", timings)
+}
+fn mutate_timed(
     client: &Client,
     endpoint: &Endpoint<'_>,
     original: &View,
@@ -67,28 +93,33 @@ pub(crate) fn mutate_timed(
         endpoint.post(client, &original.route(suffix)),
         timings.then_some("finalize response"),
     );
-    let first = match first {
-        Ok(reply) => reply,
-        Err(error) if !error.uncertain_transport() => return Err(unresolved(&endpoint.options, original, &error.to_string())),
-        Err(_) => endpoint::timed_json_reply(
-            endpoint.get(client, &original.route("")),
+    let observe = |remaining| {
+        endpoint::timed_json_reply(
+            endpoint.get(client, &original.route("")).timeout(remaining),
             timings.then_some("poll response"),
         )
-            .map_err(|error| if error.uncertain_transport() { unresolved(&endpoint.options, original, "unknown") } else { unresolved(&endpoint.options, original, &error.to_string()) })?,
+    };
+    let first = match first {
+        Ok(reply) => reply,
+        Err(error) if error.uncertain_transport() => observe(DEADLINE)
+            .map_err(|error| observation_error(&endpoint.options, original, error))?,
+        Err(error) => return Err(unresolved(&endpoint.options, original, &error.to_string())),
     };
     follow(
         &endpoint.options,
         original,
         first,
         DEADLINE,
-        |remaining| {
-            endpoint::timed_json_reply(
-                endpoint.get(client, &original.route("")).timeout(remaining),
-                timings.then_some("poll response"),
-            )
-        },
+        observe,
         std::thread::sleep,
     )
+}
+fn observation_error(options: &str, original: &View, error: PushError) -> PushError {
+    if error.uncertain_transport() {
+        unresolved(options, original, "unknown")
+    } else {
+        unresolved(options, original, &format!("unknown ({error})"))
+    }
 }
 const INITIAL_POLL_BACKOFF: Duration = Duration::from_millis(200);
 const MAX_POLL_BACKOFF: Duration = Duration::from_secs(1);
@@ -155,7 +186,7 @@ fn follow(
             return Err(unresolved(site, original, "pending"));
         }
         polls += 1;
-        reply = observe(remaining).map_err(|error| if error.uncertain_transport() { unresolved(site, original, "unknown") } else { unresolved(site, original, &error.to_string()) })?;
+        reply = observe(remaining).map_err(|error| observation_error(site, original, error))?;
     }
 }
 

@@ -45,7 +45,9 @@ impl Read for Reader {
         Ok(n)
     }
 }
-fn once(
+/// Send the selected slice once. A lost acknowledgement cannot establish
+/// whether the daemon installed a file or completed a provider write.
+pub(crate) fn send(
     client: &Client,
     endpoint: &Endpoint<'_>,
     directory: &Path,
@@ -88,7 +90,7 @@ fn once(
         reader.set_limit(slice.length);
     }
     let complete = Arc::new(AtomicBool::new(slice.length == 0));
-    let response = endpoint
+    let request = endpoint
         .put(client, &slice.route)
         .header("content-type", "application/octet-stream")
         .body(Body::sized(
@@ -97,52 +99,16 @@ fn once(
                 complete: Arc::clone(&complete),
             },
             slice.length,
-        ))
-        .send()
-        .map_err(|e| PushError::new(slice.path, e.without_url()))?;
+        ));
+    let response = endpoint::send(request).map_err(|e| PushError::new(slice.path, e))?;
     endpoint::report_timing(response.headers(), phase);
     if response.status() != StatusCode::NO_CONTENT {
-        let status = response.status();
-        return Err(PushError::new(slice.path, HttpFailure(status, crate::endpoint::response_error(response))));
+        return Err(PushError::new(slice.path, endpoint::response_error(response)));
     }
     if !complete.load(Ordering::Relaxed) {
         return Err(PushError::new(slice.path, "short source slice"));
     }
     Ok(())
-}
-#[derive(Debug)]
-struct HttpFailure(StatusCode, PushError);
-impl std::fmt::Display for HttpFailure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.1)
-    }
-}
-impl std::error::Error for HttpFailure {}
-fn retryable(error: &PushError) -> bool {
-    if let Some(http) = error.source.downcast_ref::<HttpFailure>() {
-        return http.0.is_server_error();
-    }
-    error
-        .source
-        .downcast_ref::<reqwest::Error>()
-        .is_some_and(|e| e.is_connect() || e.is_timeout() || e.is_body() || e.is_request())
-}
-pub(crate) fn send(
-    client: &Client,
-    endpoint: &Endpoint<'_>,
-    directory: &Path,
-    slice: &Slice<'_>,
-    phase: Option<&str>,
-) -> Result<(), PushError> {
-    for attempt in 0..3 {
-        match once(client, endpoint, directory, slice, phase) {
-            Err(e) if attempt < 2 && retryable(&e) => {
-                std::thread::sleep(std::time::Duration::from_millis(250 << attempt))
-            }
-            result => return result,
-        }
-    }
-    unreachable!()
 }
 pub(crate) fn parallel(
     client: &Client,

@@ -1,22 +1,25 @@
 use crate::{
+    credentials::CredentialSource,
     endpoint::{self, Endpoint},
-    outcomes,
+    operations, outcomes, source,
     transfer::{self, Slice},
-    PushError, PushOptions, PushSummary,
+    FinalizeSummary, PushError, PushOptions, PushSummary,
 };
 use deploy_core::{
-    boundary::{upload_manifest, FileRole, UploadFile, UploadRequest, MAX_SAFE_INTEGER},
+    boundary::{FileRole, UploadFile, UploadRequest, MAX_SAFE_INTEGER},
     encode_path,
     publication::{canonical_uuid, Publication, PublicationExpectation},
     transfer::{inventory_digest, manifest_digest, multipart_count, Inventory, PART_BYTES},
+    validate_branch,
 };
+use reqwest::blocking::Client;
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
     collections::BTreeSet,
     fmt::Write as _,
     path::Path,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 
@@ -64,7 +67,7 @@ impl View {
         source: Option<(&str, &UploadRequest)>,
     ) -> Result<(), PushError> {
         self.validate_identity()?;
-        self.validate_inventory()?;
+        self.validate_inventory(source.map(|(_, request)| request))?;
         let invalid = || PushError::new("takeoffd", "inconsistent upload response");
         if let Some(old) = original {
             if self.upload_id != old.upload_id
@@ -80,15 +83,8 @@ impl View {
             }
         }
         if let Some((site, request)) = source {
-            let mut expected = upload_manifest(site, &self.upload_id, request);
-            expected.assets = self
-                .inventory
-                .cdn_blobs
-                .iter()
-                .map(|b| b.url.clone())
-                .collect();
-            expected.assets.sort_unstable();
-            if self.inventory.manifest != expected
+            if self.inventory.manifest.site != site
+                || self.branch != request.branch
                 || self.inventory.checksum != request.checksum
                 || self.inventory.cdn_blobs.len() != request.cdn_blobs.len()
             {
@@ -104,14 +100,6 @@ impl View {
                     return Err(invalid());
                 }
             }
-            let mut files = self.received.clone();
-            files.extend(self.missing_files.clone());
-            files.sort_by(|a, b| a.path.cmp(&b.path));
-            let mut expected = request.files.clone();
-            expected.sort_by(|a, b| a.path.cmp(&b.path));
-            if files != expected {
-                return Err(invalid());
-            }
         }
         if let Some(publication) = &self.publication {
             self.validate_publication(publication)?;
@@ -126,16 +114,17 @@ impl View {
             || self.website_id == 0
             || self.website_id > MAX_SAFE_INTEGER
             || self.expected_generation > MAX_SAFE_INTEGER
-            || deploy_core::validate_branch(&self.branch).is_err()
+            || validate_branch(&self.branch).is_err()
             || self.reserved_bytes > MAX_SAFE_INTEGER
         {
             return Err(PushError::new("takeoffd", "invalid upload identity"));
         }
         Ok(())
     }
-    fn validate_inventory(&self) -> Result<(), PushError> {
+    fn validate_inventory(&self, request: Option<&UploadRequest>) -> Result<(), PushError> {
         let mut ids = BTreeSet::new();
         let mut keys = BTreeSet::new();
+        let mut urls = BTreeSet::new();
         if !crate::responses::timestamp(&self.expires_at)
             || !matches!(
                 self.state.as_str(),
@@ -146,12 +135,15 @@ impl View {
             || self.inventory.manifest.upload_id != self.upload_id
             || self.inventory.manifest.version != 1
             || deploy_core::validate_site(&self.inventory.manifest.site).is_err()
-            || self.received.iter().chain(&self.missing_files).any(|f| f.size > MAX_SAFE_INTEGER || deploy_core::validate_digest(&f.sha256).is_err() || deploy_core::validate_relative_path(&f.path).is_err())
+            || !self.files_match_manifest(request)
+            || (self.state == "completed" && !self.inputs_complete())
             || self.inventory.manifest.branch != self.branch
             || self.provider.len() != self.inventory.cdn_blobs.len()
             || self.inventory.cdn_blobs.iter().zip(&self.provider).any(|(b, p)| {
                 !keys.insert(&b.key)
                     || !ids.insert(&b.entry_id)
+                    || b.url.is_empty()
+                    || !urls.insert(&b.url)
                     || b.validate_transfer(self.inventory.checksum).is_err()
                     || !valid_provider(p)
                     || match p["state"].as_str() {
@@ -163,8 +155,57 @@ impl View {
                         _ => false,
                     }
             })
+            || !urls.into_iter().eq(&self.inventory.manifest.assets)
         {
             return Err(PushError::new("takeoffd", "invalid upload inventory"));
+        }
+        Ok(())
+    }
+    // GET /uploads has no local scan to compare against. The two lists must
+    // partition exactly the manifest's files, including roles and digests.
+    fn files_match_manifest(&self, request: Option<&UploadRequest>) -> bool {
+        let mut public = self.inventory.manifest.files.iter();
+        let mut private = self.inventory.manifest.private_files.iter();
+        let mut files: Vec<_> = self.received.iter().chain(&self.missing_files).collect();
+        files.sort_unstable_by_key(|file| &file.path);
+        if files.windows(2).any(|pair| pair[0].path == pair[1].path)
+            || request.is_some_and(|request| files.iter().copied().ne(&request.files))
+        {
+            return false;
+        }
+        for file in files {
+            let expected = match file.role {
+                FileRole::Public => public.next(),
+                FileRole::Private => private.next(),
+            };
+            if file.size > deploy_core::MAX_SITE_FILE_BYTES
+                || deploy_core::validate_relative_path(&file.path).is_err()
+                || deploy_core::validate_digest(&file.sha256).is_err()
+                || expected.is_none_or(|entry| {
+                    entry.path != file.path || entry.size != file.size || entry.sha256 != file.sha256
+                })
+            {
+                return false;
+            }
+        }
+        public.next().is_none() && private.next().is_none()
+    }
+    fn inputs_complete(&self) -> bool {
+        self.missing_files.is_empty() && self.provider.iter().all(|p| p["state"] == "verified")
+    }
+    fn require_open(&self) -> Result<(), PushError> {
+        // Sealing and submission happen together at /finalize. A completed
+        // upload may already have been submitted, even if the reply was lost.
+        if self.state != "uploading" {
+            return Err(PushError::new("takeoffd", format!("upload is {}", self.state)));
+        }
+        if crate::responses::parse_timestamp(&self.expires_at)
+            .is_none_or(|expiry| SystemTime::from(expiry) <= SystemTime::now())
+        {
+            return Err(PushError::new("takeoffd", "upload expired"));
+        }
+        if self.provider.iter().any(|p| p["state"] == "aborted") {
+            return Err(PushError::new("takeoffd", "provider upload aborted"));
         }
         Ok(())
     }
@@ -195,42 +236,91 @@ struct Website {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct WebsiteBranch { name: String, url: String }
+struct WebsiteBranch {
+    name: String,
+    url: String,
+}
 impl Website {
     fn url(&self, site: &str, branch: &str) -> Result<String, PushError> {
-        let value = if branch == self.default_branch {
-            Some(self.live_url.as_str())
-        } else {
-            self.branches.iter().find(|b| b.name == branch).map(|b| b.url.as_str())
-        }.ok_or_else(|| PushError::new("website", "no authoritative URL for selected branch"))?;
-        let url = reqwest::Url::parse(value)
-            .map_err(|_| PushError::new("website", "invalid authoritative live URL"))?;
-        if self.slug != site || !matches!(url.scheme(), "https" | "http")
-            || url.host_str().is_none() || !url.username().is_empty() || url.password().is_some()
-            || value.chars().any(char::is_control)
+        let invalid = || PushError::new("website", "invalid authoritative website metadata");
+        if self.id == 0
+            || self.id > MAX_SAFE_INTEGER
+            || self.slug != site
+            || validate_branch(&self.default_branch).is_err()
         {
-            return Err(PushError::new("website", "invalid authoritative website metadata"));
+            return Err(invalid());
         }
-        Ok(value.to_owned())
+        let live = crate::responses::destination(&self.live_url)?;
+        let mut selected = (branch == self.default_branch).then_some(&self.live_url);
+        let mut names = BTreeSet::new();
+        for entry in &self.branches {
+            let url = crate::responses::destination(&entry.url)?;
+            let is_default = entry.name == self.default_branch;
+            if validate_branch(&entry.name).is_err()
+                || !names.insert(&entry.name)
+                || (is_default && entry.url != self.live_url)
+                || (!is_default
+                    && url.host_str().map(|h| h.trim_end_matches('.'))
+                        == live.host_str().map(|h| h.trim_end_matches('.')))
+            {
+                return Err(invalid());
+            }
+            if entry.name == branch {
+                selected = Some(&entry.url);
+            }
+        }
+        selected
+            .cloned()
+            .ok_or_else(|| PushError::new("website", "no authoritative URL for selected branch"))
     }
 }
+
+struct Destination {
+    website_id: u64,
+    default_branch: String,
+    url: String,
+}
+impl Destination {
+    fn read(
+        client: &Client,
+        endpoint: &Endpoint<'_>,
+        branch: &str,
+        timings: bool,
+    ) -> Result<Self, PushError> {
+        let website = endpoint::timed_json_reply::<Website>(
+            endpoint.get(client, ""),
+            timings.then_some("website response"),
+        )?
+        .value;
+        Ok(Self {
+            website_id: website.id,
+            url: website.url(endpoint.site, branch)?,
+            default_branch: website.default_branch,
+        })
+    }
+
+    fn check(&self, view: &View) -> Result<(), PushError> {
+        if view.website_id != self.website_id {
+            return Err(PushError::new("takeoffd", "website identity mismatch"));
+        }
+        view.require_open()
+    }
+}
+
 struct UploadTimings {
     plan: Duration,
     upload_files: Duration,
     upload_cdn: Duration,
 }
 struct PushTimings {
+    started: Instant,
     scan: Duration,
     website: Duration,
     create: Duration,
     upload: UploadTimings,
-    finalize: Duration,
-    finalize_polls: usize,
-    finalize_sleep: Duration,
-    total: Duration,
 }
 impl PushTimings {
-    fn format(&self) -> String {
+    fn report(&self, finalize: Option<(Duration, &outcomes::MutateOutcome)>) {
         fn ms(duration: Duration) -> f64 {
             duration.as_secs_f64() * 1000.0
         }
@@ -244,86 +334,174 @@ impl PushTimings {
         push_line(&mut out, "plan", self.upload.plan);
         push_line(&mut out, "upload_files", self.upload.upload_files);
         push_line(&mut out, "upload_cdn", self.upload.upload_cdn);
-        let _ = writeln!(
-            &mut out,
-            "  finalize: {:.1} (polls={}, sleep={:.1}ms)",
-            ms(self.finalize),
-            self.finalize_polls,
-            ms(self.finalize_sleep),
-        );
-        push_line(&mut out, "total", self.total);
-        out
+        if let Some((elapsed, outcome)) = finalize {
+            let _ = writeln!(
+                &mut out,
+                "  finalize: {:.1} (polls={}, sleep={:.1}ms)",
+                ms(elapsed),
+                outcome.polls,
+                ms(outcome.sleep),
+            );
+        }
+        push_line(&mut out, "total", self.started.elapsed());
+        eprint!("{out}");
     }
 }
-pub(crate) fn push(
+
+struct Transferred<'a> {
+    client: Client,
+    endpoint: Endpoint<'a>,
+    view: View,
+    destination: Destination,
+    cdn_uploaded: usize,
+    cdn_reused: usize,
+    timings: PushTimings,
+}
+
+fn transfer_directory<'a>(
     directory: &Path,
-    endpoint: &Endpoint<'_>,
-    options: &PushOptions,
-    request: &UploadRequest,
-    scan_elapsed: Duration,
-    total_started: Instant,
-) -> Result<PushSummary, PushError> {
+    base_url: &str,
+    options: &'a PushOptions,
+    report_id: bool,
+) -> Result<Transferred<'a>, PushError> {
+    let started = Instant::now();
+    let request = source::scan(directory, options)?;
+    let scan = started.elapsed();
+    let endpoint = Endpoint::daemon(base_url, &options.site, &options.credentials.token()?)?
+        .context(options.target.as_deref(), &options.credentials);
     let client = endpoint::client()?;
     // Resolve output metadata before creating any upload/publication mutation.
     let website_started = Instant::now();
-    let website_reply = endpoint::timed_json_reply::<Website>(
-        endpoint.get(&client, ""),
-        options.timings.then_some("website response"),
-    )?;
-    let website_elapsed = website_started.elapsed();
-    let website = website_reply.value;
-    let live_url = website.url(endpoint.site, &options.branch)?;
+    let destination = Destination::read(&client, &endpoint, &options.branch, options.timings)?;
+    let website = website_started.elapsed();
     let create_started = Instant::now();
-    let create_reply = endpoint::timed_json_reply::<View>(
-        endpoint.post(&client, "uploads").json(request),
+    let view = endpoint::timed_json_reply::<View>(
+        endpoint.post(&client, "uploads").json(&request),
         options.timings.then_some("create response"),
-    )?;
-    let create_elapsed = create_started.elapsed();
-    let initial = create_reply.value;
-    initial.validate(None, Some((endpoint.site, request)))?;
-    if initial.website_id != website.id {
-        return Err(outcomes::unresolved(&endpoint.options, &initial, "website identity mismatch"));
+    )?
+    .value;
+    let create = create_started.elapsed();
+    let identified = |error| outcomes::with_upload(error, &view.upload_id, Some(&view));
+    view.validate(None, Some((endpoint.site, &request)))
+        .map_err(identified)?;
+    destination.check(&view).map_err(identified)?;
+    if report_id {
+        // Make the original identifiers available even if transfer is interrupted.
+        eprintln!(
+            "upload_id: {}; operation_id: {}; manifest_id: {}",
+            view.upload_id, view.operation_id, view.manifest_id
+        );
     }
-    let (uploaded, reused, upload_timings) =
-        push_upload(directory, endpoint, options, request, &client, &initial)
-            .map_err(|error| outcomes::unresolved(&endpoint.options, &initial, &error.to_string()))?;
-    let finalize_started = Instant::now();
-    let finalize = outcomes::mutate_timed(&client, endpoint, &initial, "/finalize", options.timings)?;
-    let finalize_elapsed = finalize_started.elapsed();
+    let (cdn_uploaded, cdn_reused, upload) =
+        push_upload(directory, &endpoint, options, &client, &view).map_err(identified)?;
+    view.require_open().map_err(identified)?;
+    Ok(Transferred {
+        client,
+        endpoint,
+        view,
+        destination,
+        cdn_uploaded,
+        cdn_reused,
+        timings: PushTimings {
+            started,
+            scan,
+            website,
+            create,
+            upload,
+        },
+    })
+}
+
+/// Transfer all required files without sealing or submitting a publication.
+pub fn upload_directory(
+    directory: impl AsRef<Path>,
+    base_url: &str,
+    options: &PushOptions,
+) -> Result<String, PushError> {
+    let transfer = transfer_directory(directory.as_ref(), base_url, options, true)?;
     if options.timings {
-        let report = PushTimings {
-            scan: scan_elapsed,
-            website: website_elapsed,
-            create: create_elapsed,
-            upload: upload_timings,
-            finalize: finalize_elapsed,
-            finalize_polls: finalize.polls,
-            finalize_sleep: finalize.sleep,
-            total: total_started.elapsed(),
-        };
-        eprint!("{}", report.format());
+        transfer.timings.report(None);
+    }
+    Ok(transfer.view.upload_id)
+}
+
+/// Re-read an existing transfer and publish it without reading any local files.
+pub fn finalize_upload(
+    url: &str,
+    site: &str,
+    branch: &str,
+    id: &str,
+    source: &CredentialSource,
+    target: Option<&str>,
+) -> Result<FinalizeSummary, PushError> {
+    let selected = |error| outcomes::with_upload(error, id, None);
+    let token = source.token().map_err(selected)?;
+    let endpoint = Endpoint::daemon(url, site, &token)
+        .map_err(selected)?
+        .context(target, source);
+    let client = endpoint::client().map_err(selected)?;
+    let view = operations::bound_upload(&client, &endpoint, branch, id)?;
+    let identified = |error| outcomes::with_upload(error, id, Some(&view));
+    view.require_open().map_err(identified)?;
+    if !view.inputs_complete() {
+        return Err(identified(PushError::new(
+            "takeoffd",
+            "transfer incomplete",
+        )));
+    }
+    let destination = Destination::read(&client, &endpoint, branch, false).map_err(identified)?;
+    destination.check(&view).map_err(identified)?;
+    outcomes::finalize(&client, &endpoint, &view, false)?;
+    Ok(FinalizeSummary {
+        url: destination.url,
+        environment: crate::environment(&view.branch, &destination.default_branch),
+        branch: view.branch,
+        upload_id: view.upload_id,
+        operation_id: view.operation_id,
+        manifest_id: view.manifest_id,
+    })
+}
+
+/// Transfer through the authenticated daemon, then require Dash's committed outcome.
+pub fn push_directory(
+    directory: impl AsRef<Path>,
+    base_url: &str,
+    options: &PushOptions,
+) -> Result<PushSummary, PushError> {
+    let transfer = transfer_directory(directory.as_ref(), base_url, options, false)?;
+    let finalize_started = Instant::now();
+    let outcome = outcomes::finalize(
+        &transfer.client,
+        &transfer.endpoint,
+        &transfer.view,
+        options.timings,
+    )?;
+    if options.timings {
+        transfer
+            .timings
+            .report(Some((finalize_started.elapsed(), &outcome)));
     }
     Ok(PushSummary {
-        upload_id: initial.upload_id,
-        operation_id: initial.operation_id,
-        site: endpoint.site.to_owned(),
-        branch: initial.branch,
-        default_branch: website.default_branch,
-        release_id: finalize
+        upload_id: transfer.view.upload_id,
+        operation_id: transfer.view.operation_id,
+        site: options.site.clone(),
+        branch: transfer.view.branch,
+        default_branch: transfer.destination.default_branch,
+        release_id: outcome
             .publication
             .release_id
             .expect("validated succeeded release"),
-        live_url,
-        cdn_uploaded: uploaded,
-        cdn_reused: reused,
+        live_url: transfer.destination.url,
+        cdn_uploaded: transfer.cdn_uploaded,
+        cdn_reused: transfer.cdn_reused,
     })
 }
+
 fn push_upload(
     directory: &Path,
     endpoint: &Endpoint<'_>,
     options: &PushOptions,
-    request: &UploadRequest,
-    client: &reqwest::blocking::Client,
+    client: &Client,
     initial: &View,
 ) -> Result<(usize, usize, UploadTimings), PushError> {
     let plan_started = Instant::now();
@@ -333,7 +511,8 @@ fn push_upload(
     )?;
     let plan_elapsed = plan_started.elapsed();
     let plan = plan_reply.value;
-    plan.validate(Some(initial), Some((endpoint.site, request)))?;
+    plan.validate(Some(initial), None)?;
+    plan.require_open()?;
     let files_started = Instant::now();
     let mut jobs = vec![];
     for file in &plan.missing_files {
