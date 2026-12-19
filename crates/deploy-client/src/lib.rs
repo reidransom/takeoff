@@ -1,3 +1,4 @@
+pub mod artifact;
 pub mod credentials;
 mod endpoint;
 pub mod operations;

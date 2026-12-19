@@ -100,6 +100,28 @@ Without a token, Takeoff still reports any local preview supplied via --local-pr
     Recover(RecoverArgs),
     /// Select an explicit retained release using a generation-bound operation UUID
     Rollback(RollbackArgs),
+    /// Publish immutable versioned artifact directories
+    #[command(subcommand)]
+    Artifact(ArtifactCommand),
+}
+#[derive(Subcommand)]
+enum ArtifactCommand {
+    /// Publish a versioned directory through takeoffd and verify its public URLs
+    Publish(ArtifactPublishArgs),
+}
+#[derive(Args)]
+struct ArtifactPublishArgs {
+    /// Artifact namespace (for example, pfly-theme)
+    name: String,
+    /// Release version (vMAJOR.MINOR.PATCH)
+    version: String,
+    /// Prepared local directory to publish
+    directory: std::path::PathBuf,
+    /// File within the directory to write last as the release marker
+    #[arg(long)]
+    publish_last: String,
+    #[command(flatten)]
+    connection: config::ConnectionArgs,
 }
 #[derive(Args)]
 struct PushArgs {
@@ -250,6 +272,21 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let cwd = std::env::current_dir()?;
     match Cli::parse().into_command() {
         Command::Target(command) => command.run(&cwd)?,
+        Command::Artifact(ArtifactCommand::Publish(args)) => {
+            let c = args.connection.resolve_optional_branch(&cwd)?;
+            let summary = deploy_client::artifact::publish_artifact(
+                &args.directory,
+                &c.url,
+                &deploy_client::artifact::ArtifactPublishOptions {
+                    site: c.site,
+                    artifact: args.name,
+                    version: args.version,
+                    publish_last: args.publish_last,
+                    credentials: c.credentials,
+                },
+            )?;
+            println!("{}", summary.url);
+        }
         Command::Push(args) => {
             let resolved = args.transfer.resolve(&cwd)?;
             if args.dry_run {
