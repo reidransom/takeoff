@@ -114,10 +114,15 @@ takeoff finalize --branch preview --upload "$upload_id" --json
 `takeoff site-status --json` reports the standard preview and live website
 without requiring a branch. Supply `--branch draft` to prefer that enabled
 custom preview. Add `--local-preview -` to include a local preview report
-from stdin.
+from stdin. For a standalone transfer, use
+[`takeoff status --upload`](#inspect-and-recover-a-publication) with the site's
+API token.
+
+To inspect a managed publication, the caller supplies a fresh read grant
+scoped to the original upload. For example, with the grant in `STATUS_TOKEN`,
 
 ```bash
-takeoff site-status --json --branch draft --upload "$upload_id"
+takeoff site-status --json --branch draft --upload "$upload_id" --api-key-env STATUS_TOKEN
 ```
 
 The optional `--upload` performs a separate read for the original publication.
