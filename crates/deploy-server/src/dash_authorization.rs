@@ -314,9 +314,9 @@ fn site_metadata(bytes: &[u8], website: &str) -> Result<Value> {
     let branches = value["branches"]
         .as_array()
         .ok_or_else(Error::unavailable)?;
-    if !value.as_object().is_some_and(|fields| fields.len() == 5)
+    if value.as_object().is_none_or(|fields| fields.len() != 5)
         || value["slug"].as_str() != Some(website)
-        || !value["id"].as_u64().is_some_and(|id| id > 0)
+        || value["id"].as_u64().is_none_or(|id| id == 0)
         || validate_branch(default).is_err()
         || !public_url(live)
     {
@@ -326,7 +326,7 @@ fn site_metadata(bytes: &[u8], website: &str) -> Result<Value> {
     for branch in branches {
         let name = branch["name"].as_str().ok_or_else(Error::unavailable)?;
         let url = branch["url"].as_str().ok_or_else(Error::unavailable)?;
-        if !branch.as_object().is_some_and(|fields| fields.len() == 2)
+        if branch.as_object().is_none_or(|fields| fields.len() != 2)
             || validate_branch(name).is_err()
             || !names.insert(name)
             || !public_url(url)
