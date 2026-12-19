@@ -255,19 +255,27 @@ pub fn rollback(
     ))
 }
 
-fn bound_upload(
+pub(crate) fn bound_upload(
     client: &Client,
     endpoint: &Endpoint<'_>,
     branch: &str,
     id: &str,
 ) -> Result<crate::upload::View, PushError> {
-    let view: crate::upload::View = endpoint::json(endpoint.get(client, &format!("uploads/{id}")))?;
-    view.validate(None, None)?;
+    identifier(id)?;
+    validate_branch(branch).map_err(|e| PushError::new("takeoffd", e))?;
+    let view: crate::upload::View = endpoint::json(endpoint.get(client, &format!("uploads/{id}")))
+        .map_err(|e| outcomes::with_upload(e, id, None))?;
+    view.validate(None, None)
+        .map_err(|e| outcomes::with_upload(e, id, Some(&view)))?;
     if view.upload_id != id
         || view.branch != branch
         || view.inventory.manifest.site != endpoint.site
     {
-        return Err(PushError::new("takeoffd", "upload binding mismatch"));
+        return Err(outcomes::with_upload(
+            PushError::new("takeoffd", "upload binding mismatch"),
+            id,
+            Some(&view),
+        ));
     }
     Ok(view)
 }
@@ -313,27 +321,34 @@ pub fn history(url: &str, site: &str, branch: &str, id: &str, source: &Credentia
     Ok(crate::responses::value(response))
 }
 
-fn branches_with_token(
+fn dash_session<'a>(
     url: &str,
-    site: &str,
+    site: &'a str,
     token: &str,
     source: &CredentialSource,
     target: Option<&str>,
-) -> Result<ExternalBranches, PushError> {
+) -> Result<(Client, Endpoint<'a>), PushError> {
     let endpoint = Endpoint::dash(url, site, token)?.context(target, source);
-    list_branches(&endpoint::client()?, &endpoint)
+    Ok((endpoint::client()?, endpoint))
 }
 
 pub(crate) fn list_branches(
     client: &Client,
     endpoint: &Endpoint<'_>,
 ) -> Result<ExternalBranches, PushError> {
-    let reply = endpoint::send(endpoint.get(client, "external/branches"))?;
+    branch_snapshot(endpoint.get(client, "external/branches"), endpoint.site)
+}
+
+pub(crate) fn branch_snapshot(
+    request: reqwest::blocking::RequestBuilder,
+    site: &str,
+) -> Result<ExternalBranches, PushError> {
+    let reply = endpoint::send(request)?;
     if reply.status() != reqwest::StatusCode::OK {
         return Err(endpoint::response_error(reply));
     }
     let response: ExternalBranches = endpoint::parse_json_reply(reply, None)?.value;
-    response.validate(endpoint.site)?;
+    response.validate(site)?;
     Ok(response)
 }
 
@@ -344,7 +359,8 @@ pub fn branches(
     source: &CredentialSource,
     target: Option<&str>,
 ) -> Result<ExternalBranches, PushError> {
-    branches_with_token(url, site, &source.token()?, source, target)
+    let (client, endpoint) = dash_session(url, site, &source.token()?, source, target)?;
+    list_branches(&client, &endpoint)
 }
 
 /// Return the authorized `cdn_base_url` for an enabled branch in `branches`.
@@ -408,12 +424,66 @@ impl RemoteEnvironmentStatus {
     }
 }
 
+/// Evidence for a single transfer, independent of the current branch selections.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UploadOutcome {
+    pub upload_id: String,
+    pub branch: String,
+    #[serde(deserialize_with = "crate::responses::nullable")]
+    pub operation_id: Option<String>,
+    pub state: String,
+    pub result: String,
+}
+
+impl UploadOutcome {
+    fn from_reply(mut fields: serde_json::Map<String, Value>, id: &str) -> Result<Self, PushError> {
+        let invalid = || PushError::new("Dash", "invalid upload outcome");
+        if fields.remove("version") != Some(json!(1)) {
+            return Err(invalid());
+        }
+        let outcome: Self = serde_json::from_value(Value::Object(fields)).map_err(|_| invalid())?;
+        if outcome.upload_id != id || validate_branch(&outcome.branch).is_err() {
+            return Err(invalid());
+        }
+        match &outcome.operation_id {
+            Some(op) if op == id || !canonical_uuid(op) => return Err(invalid()),
+            None if outcome.state != "unknown" => return Err(invalid()),
+            _ => {}
+        }
+        match (outcome.state.as_str(), outcome.result.as_str()) {
+            ("committed", "succeeded")
+            | ("conflicted" | "rejected", "failed")
+            | ("prepared" | "admitted" | "activating", "pending" | "unknown" | "failed")
+            | ("unknown", "unknown") => Ok(outcome),
+            _ => Err(invalid()),
+        }
+    }
+}
+
+fn publication_outcome(
+    client: &Client,
+    endpoint: &Endpoint<'_>,
+    id: &str,
+) -> Result<UploadOutcome, PushError> {
+    let reply = endpoint::send(endpoint.get(client, &format!("publication-outcomes/{id}")))?;
+    if reply.status() != reqwest::StatusCode::OK {
+        return Err(PushError::new(
+            "Dash",
+            format!("HTTP {}", reply.status().as_u16()),
+        ));
+    }
+    UploadOutcome::from_reply(endpoint::parse_json_reply(reply, None)?.value, id)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SiteStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_preview: Option<LocalPreviewStatus>,
     pub shared_preview: Option<RemoteEnvironmentStatus>,
     pub live_website: Option<RemoteEnvironmentStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<UploadOutcome>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -479,32 +549,54 @@ pub fn site_status(
     source: &CredentialSource,
     target: Option<&str>,
     local_preview: Option<LocalPreviewStatus>,
+    upload_id: Option<&str>,
 ) -> Result<SiteStatusReport, PushError> {
-    let (shared_preview, live_website, warning) = match source.optional_token()? {
-        Some(token) => match branches_with_token(url, site, &token, source, target) {
-            Ok(branches) => {
-                let (shared, live) = select_remote_status(&branches, current_branch);
-                (shared, live, None)
-            }
-            Err(error) => (
-                None,
-                None,
-                Some(format!("remote status unavailable: {error}")),
-            ),
-        },
-        None => (
-            None,
-            None,
-            Some("remote status unavailable: not authenticated".into()),
-        ),
+    if upload_id.is_some_and(|id| !canonical_uuid(id)) {
+        return Err(PushError::new(
+            "Dash",
+            "upload identifier must be a canonical UUID v4",
+        ));
+    }
+    let mut status = SiteStatus {
+        local_preview,
+        shared_preview: None,
+        live_website: None,
+        outcome: None,
     };
+    let connection = source
+        .optional_token()?
+        .ok_or_else(|| "not authenticated".to_owned())
+        .and_then(|token| {
+            dash_session(url, site, &token, source, target).map_err(|e| e.to_string())
+        });
+    let (client, endpoint) = match connection {
+        Ok(session) => session,
+        Err(reason) => {
+            return Ok(SiteStatusReport {
+                status,
+                warning: Some(format!("remote status unavailable: {reason}")),
+            });
+        }
+    };
+
+    // One failed read must not hide evidence returned by the other.
+    let mut warnings = Vec::new();
+    match list_branches(&client, &endpoint) {
+        Ok(branches) => {
+            (status.shared_preview, status.live_website) =
+                select_remote_status(&branches, current_branch);
+        }
+        Err(error) => warnings.push(format!("remote status unavailable: {error}")),
+    }
+    if let Some(id) = upload_id {
+        match publication_outcome(&client, &endpoint, id) {
+            Ok(outcome) => status.outcome = Some(outcome),
+            Err(error) => warnings.push(format!("upload outcome unknown for {id}: {error}")),
+        }
+    }
     Ok(SiteStatusReport {
-        status: SiteStatus {
-            local_preview,
-            shared_preview,
-            live_website,
-        },
-        warning,
+        status,
+        warning: (!warnings.is_empty()).then(|| warnings.join(". ")),
     })
 }
 
@@ -666,15 +758,17 @@ mod tests {
             running: false,
             url: None,
         };
-        let report = site_status("", "site", None, &source, None, Some(local.clone())).unwrap();
+        let report =
+            site_status("", "site", None, &source, None, Some(local.clone()), None).unwrap();
         assert_eq!(report.status.local_preview, Some(local));
         assert!(report.status.shared_preview.is_none());
         assert!(report.status.live_website.is_none());
         assert!(report.warning.unwrap().contains("not authenticated"));
         assert!(source.token().unwrap_err().to_string().contains(&name));
+        assert!(site_status("", "site", None, &source, None, None, Some("invalid")).is_err());
 
         let invalid = CredentialSource::Environment("invalid name".into());
-        assert!(site_status("", "site", None, &invalid, None, None).is_err());
+        assert!(site_status("", "site", None, &invalid, None, None, None).is_err());
     }
 
     #[test]
