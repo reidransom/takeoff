@@ -36,6 +36,7 @@ pub struct Boundary {
     pub dash: Dash,
     pub sessions: Sessions,
     pub provider: Arc<crate::provider::Provider>,
+    pub artifact_provider: Option<Arc<crate::provider::Provider>>,
 }
 impl Boundary {
     /// Every request, including future publication submission, obtains a fresh

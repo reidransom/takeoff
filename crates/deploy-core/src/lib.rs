@@ -1,4 +1,7 @@
 mod inspection;
+pub mod artifact;
+#[cfg(test)]
+mod artifact_tests;
 pub mod boundary;
 #[cfg(test)]
 mod boundary_tests;

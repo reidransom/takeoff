@@ -381,6 +381,7 @@ impl Fixture {
             dash: Dash::new(&dash_origin, SECRET, None).unwrap(),
             sessions,
             provider,
+            artifact_provider: None,
         });
         let (origin, server) = serve(boundary.clone()).await;
         Self {
@@ -431,6 +432,7 @@ impl Fixture {
             dash: Dash::new(&self.dash_origin, SECRET, None).unwrap(),
             sessions,
             provider: self.boundary.provider.clone(),
+            artifact_provider: self.boundary.artifact_provider.clone(),
         });
         (self.origin, self.server) = serve(self.boundary.clone()).await;
     }

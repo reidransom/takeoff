@@ -12,6 +12,10 @@ mod signing;
 use signing::{checksum, encode, hash, hex, xml, Signing};
 #[path = "provider_uploads.rs"]
 mod uploads;
+#[path = "provider_artifacts.rs"]
+mod artifacts;
+#[allow(unused_imports)]
+pub use artifacts::{ArtifactConfiguration, ConditionalPut};
 
 #[derive(clap::Args)]
 #[group(id = "provider")]
@@ -79,10 +83,23 @@ impl Provider {
         config: Configuration,
         environment: impl Fn(&str) -> std::result::Result<String, std::env::VarError>,
     ) -> std::result::Result<Self, Box<dyn std::error::Error>> {
+        Self::configure_with_env_names(
+            config,
+            "TAKEOFF_PROVIDER_ACCESS_KEY",
+            "TAKEOFF_PROVIDER_SECRET_KEY",
+            environment,
+        )
+    }
+    fn configure_with_env_names(
+        config: Configuration,
+        access_key_env: &str,
+        secret_key_env: &str,
+        environment: impl Fn(&str) -> std::result::Result<String, std::env::VarError>,
+    ) -> std::result::Result<Self, Box<dyn std::error::Error>> {
         let credentials = Credentials {
-            access_key: environment("TAKEOFF_PROVIDER_ACCESS_KEY")
+            access_key: environment(access_key_env)
                 .map_err(|_| "missing or invalid provider access key")?,
-            secret_key: environment("TAKEOFF_PROVIDER_SECRET_KEY")
+            secret_key: environment(secret_key_env)
                 .map_err(|_| "missing or invalid provider secret key")?,
         };
         if credentials.access_key.is_empty()

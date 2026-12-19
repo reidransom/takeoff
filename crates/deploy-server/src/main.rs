@@ -43,6 +43,8 @@ struct Cli {
     authorization: dash_authorization::Configuration,
     #[command(flatten)]
     provider: provider::Configuration,
+    #[command(flatten)]
+    artifact_provider: provider::ArtifactConfiguration,
 }
 #[tokio::main]
 async fn main() {
@@ -77,6 +79,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     let sites = storage::directory(&cli.sites_root)?;
     let max_manifest_bytes = cli.limits.max_manifest_bytes;
     let provider = Arc::new(provider::Provider::from_configuration(cli.provider)?);
+    let artifact_provider =
+        provider::Provider::from_artifact_configuration(cli.artifact_provider)?.map(Arc::new);
     match (cli.listen, cli.socket) {
         (Some(address), None) => {
             let listener = tokio::net::TcpListener::bind(address).await?;
@@ -91,6 +95,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 dash,
                 sessions,
                 provider,
+                artifact_provider,
             });
             let router = authenticated_uploads::router(boundary.clone(), max_manifest_bytes);
             eprintln!("listening on {}", listener.local_addr()?);
@@ -109,6 +114,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 dash,
                 sessions,
                 provider,
+                artifact_provider,
             });
             let router = authenticated_uploads::router(boundary.clone(), max_manifest_bytes);
             let listener = unix_listener(&path)?;
@@ -194,6 +200,7 @@ mod tests {
                 limits: limits::Limits::default(),
                 authorization: authorization(),
                 provider: provider::test_configuration(),
+                artifact_provider: provider::ArtifactConfiguration::default(),
             })
             .await
             .unwrap_err()
@@ -218,6 +225,7 @@ mod tests {
             limits: limits::Limits::default(),
             authorization: authorization(),
             provider: provider::test_configuration(),
+            artifact_provider: provider::ArtifactConfiguration::default(),
         })
         .await
         .unwrap_err();
