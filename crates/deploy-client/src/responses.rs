@@ -1,11 +1,12 @@
-//! Exact revision-two observational envelopes; historical values are never rewritten.
+//! Version 1 Dash response envelopes preserve historical values.
 use deploy_core::{boundary::MAX_SAFE_INTEGER, publication::{canonical_uuid, OriginalEvidence}, validate_branch};
+use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use crate::PushError;
 
 pub(crate) fn nullable<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> { Option::deserialize(d) }
-fn invalid() -> PushError { PushError::new("Dash", "invalid revision-2 response") }
+fn invalid() -> PushError { PushError::new("Dash", "invalid website protocol v1 response") }
 fn id(v: Option<u64>) -> bool { v.is_none_or(|n| n > 0 && n <= MAX_SAFE_INTEGER) }
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -62,18 +63,18 @@ impl Releases {
         Ok(())
     }
 }
-pub(crate) fn timestamp(s: &str) -> bool {
-    // The contract requires UTC RFC3339, not a local-offset timestamp.
-    s.ends_with('Z') && s.len() >= 20 && s.as_bytes().get(10) == Some(&b'T')
-        && { let b = s.as_bytes();
-            let number = |a: usize, z: usize| s.get(a..z).and_then(|x| x.parse::<u32>().ok());
-            b.get(4) == Some(&b'-') && b.get(7) == Some(&b'-') && b.get(13) == Some(&b':') && b.get(16) == Some(&b':')
-                && number(0,4).is_some() && number(5,7).is_some_and(|v| (1..=12).contains(&v))
-                && number(8,10).is_some_and(|v| { let year = number(0,4).unwrap_or(0); let days = match number(5,7) { Some(2) => if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) { 29 } else { 28 }, Some(4 | 6 | 9 | 11) => 30, _ => 31 }; (1..=days).contains(&v) }) && number(11,13).is_some_and(|v| v < 24)
-                && number(14,16).is_some_and(|v| v < 60) && number(17,19).is_some_and(|v| v < 60)
-                && (s.len() == 20 || (b.get(19) == Some(&b'.') && b[20..b.len()-1].iter().all(u8::is_ascii_digit) && s.len() > 21))
-        }
+pub(crate) fn parse_timestamp(s: &str) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+    // Wire timestamps use uppercase UTC designators and seconds in 00..=59.
+    if s.as_bytes().get(10) != Some(&b'T') || !s.ends_with('Z') || s.get(17..19) == Some("60") {
+        return None;
+    }
+    chrono::DateTime::parse_from_rfc3339(s).ok()
 }
+
+pub(crate) fn timestamp(s: &str) -> bool {
+    parse_timestamp(s).is_some()
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Rollback {
@@ -131,17 +132,23 @@ fn inspection_error<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Ins
     InspectionError::deserialize(d).map(Some)
 }
 
-fn valid_http_url(value: &str) -> bool {
-    if value.is_empty() || value.chars().any(char::is_control) {
-        return false;
+pub(crate) fn destination(raw: &str) -> Result<Url, PushError> {
+    let url = Url::parse(raw).map_err(|_| invalid())?;
+    let (scheme, rest) = raw.split_once("://").ok_or_else(invalid)?;
+    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+    if !matches!(url.scheme(), "http" | "https")
+        || !scheme.eq_ignore_ascii_case(url.scheme())
+        || url.host_str().is_none()
+        || authority.is_empty()
+        || authority.ends_with(':')
+        || authority.contains('@')
+        || raw.chars().any(|c| c.is_control() || c.is_whitespace())
+        || raw.contains(['?', '#', '\\'])
+        || url.path().strip_prefix('/') != Some(path)
+    {
+        return Err(invalid());
     }
-    let Ok(url) = reqwest::Url::parse(value) else {
-        return false;
-    };
-    matches!(url.scheme(), "http" | "https")
-        && url.host_str().is_some()
-        && url.username().is_empty()
-        && url.password().is_none()
+    Ok(url)
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -159,7 +166,7 @@ pub struct ExternalBranchSummary {
     pub name: String,
     pub host: String,
     pub url: String,
-    #[serde(default, deserialize_with = "nullable")]
+    #[serde(deserialize_with = "nullable")]
     pub cdn_base_url: Option<String>,
     pub enabled: bool,
     pub is_default: bool,
@@ -181,19 +188,18 @@ impl ExternalBranches {
         }
         let mut seen = std::collections::BTreeSet::new();
         for branch in &self.branches {
+            let url = destination(&branch.url)?;
             if validate_branch(&branch.name).is_err()
                 || !seen.insert(branch.name.as_str())
-                || branch.host.is_empty()
-                || branch.host.chars().any(char::is_control)
-                || !valid_http_url(&branch.url)
+                || !branch.host.eq_ignore_ascii_case(url.host_str().unwrap_or_default())
                 || branch
                     .cdn_base_url
                     .as_deref()
-                    .is_some_and(|cdn| !valid_http_url(cdn))
+                    .is_some_and(|cdn| deploy_core::validate_cdn_base_url(cdn).is_err())
                 || branch.is_default != (branch.name == self.default_branch)
                 || !id(branch.release_id)
                 || branch.deployed_at.as_deref().is_some_and(|ts| !timestamp(ts))
-                || branch.generation > MAX_SAFE_INTEGER
+                || branch.generation != branch.inspection.generation
                 || !branch.inspection.validate()
             {
                 return Err(invalid());
@@ -208,6 +214,42 @@ mod tests {
     use super::*;
     use serde_json::json;
     const OP: &str = "00000000-0000-4000-8000-000000000002";
+
+    #[test]
+    fn timestamps_require_valid_utc_dates_and_uppercase_designators() {
+        assert!(timestamp("2024-02-29T01:02:03Z"));
+        assert!(timestamp("2026-01-01T00:00:00.123456Z"));
+        for bad in [
+            "2026-02-29T00:00:00Z",
+            "2026-01-01t00:00:00Z",
+            "2026-01-01 00:00:00Z",
+            "2026-01-01T00:00:00z",
+            "2026-01-01T00:00:00+00:00",
+            "2026-01-01T00:00:00.Z",
+            "2026-01-01T00:00:60Z",
+        ] {
+            assert!(!timestamp(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn destinations_allow_mounts_but_reject_credentials_and_ambiguous_paths() {
+        assert!(destination("https://example.test").is_ok());
+        assert!(destination("http://localhost:8080/mount").is_ok());
+        for bad in [
+            "https://user@example.test",
+            "https://@example.test",
+            "https://example.test:/mount",
+            "https:///example.test/mount",
+            "https://example.test/mount/../other",
+            "https://example.test/mount/%2e./other",
+            "https://example.test/mount#fragment",
+            "https://example.test/mount?query",
+        ] {
+            assert!(destination(bad).is_err(), "{bad}");
+        }
+    }
+
     #[test]
     fn rollback_requires_exact_revision_identity_generation_and_evidence_field() {
         let value = json!({"version":1,"operation_id":OP,"branch":"main","release_id":3,"expected_generation":4,"generation":5,"state":"committed","original_evidence":null});
@@ -315,6 +357,14 @@ mod tests {
         let mut empty_cdn = value.clone();
         empty_cdn["branches"][0]["cdn_base_url"] = json!("");
         assert!(serde_json::from_value::<ExternalBranches>(empty_cdn).unwrap().validate("expfly").is_err());
+
+        let mut missing_cdn = value.clone();
+        missing_cdn["branches"][1].as_object_mut().unwrap().remove("cdn_base_url");
+        assert!(serde_json::from_value::<ExternalBranches>(missing_cdn).is_err());
+
+        let mut wrong_generation = value.clone();
+        wrong_generation["branches"][0]["generation"] = json!(3);
+        assert!(serde_json::from_value::<ExternalBranches>(wrong_generation).unwrap().validate("expfly").is_err());
 
         let mut bad_default = value.clone();
         bad_default["branches"][1]["is_default"] = json!(true);

@@ -31,7 +31,7 @@ struct ServerConfig {
     fail_push: bool,
     branches_status: u16,
     branches_payload: Value,
-    creation: Option<(u16, Value, Value)>,
+    prepare_branch: &'static str,
 }
 
 impl Default for ServerConfig {
@@ -40,7 +40,7 @@ impl Default for ServerConfig {
             fail_push: false,
             branches_status: 200,
             branches_payload: sample_branches_payload(),
-            creation: None,
+            prepare_branch: "main",
         }
     }
 }
@@ -116,7 +116,7 @@ fn sample_branches_payload() -> Value {
 }
 
 impl MockServer {
-    fn start(mut config: ServerConfig) -> Self {
+    fn start(config: ServerConfig) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -241,8 +241,31 @@ impl MockServer {
                 } else if route == format!("POST /v1/websites/expfly/uploads/{UPLOAD}/plan") {
                     view.clone()
                 } else if route.starts_with(&format!("PUT /v1/websites/expfly/uploads/{UPLOAD}/")) {
+                    if route.contains("/files/") {
+                        let missing = view["missing_files"].as_array_mut().unwrap();
+                        let index = missing
+                            .iter()
+                            .position(|file| route.ends_with(file["path"].as_str().unwrap()))
+                            .unwrap();
+                        let file = missing.remove(index);
+                        view["received"].as_array_mut().unwrap().push(file);
+                    } else {
+                        let blobs = view["inventory"]["cdn_blobs"].as_array().unwrap();
+                        let index = blobs
+                            .iter()
+                            .position(|blob| {
+                                route.ends_with(&format!(
+                                    "/{}/single",
+                                    blob["entry_id"].as_str().unwrap()
+                                ))
+                            })
+                            .unwrap();
+                        view["provider"][index] = json!({"state": "verified"});
+                    }
                     code = 204;
                     Value::Null
+                } else if route == format!("GET /v1/websites/expfly/uploads/{UPLOAD}") {
+                    view.clone()
                 } else if route == format!("POST /v1/websites/expfly/uploads/{UPLOAD}/finalize") {
                     view["state"] = json!("completed");
                     view["publication"] = json!({
@@ -263,13 +286,13 @@ impl MockServer {
                         "original_evidence": null
                     });
                     view.clone()
-                } else if route == CREATE {
-                    assert_eq!(strict_json::<Value>(&bytes).unwrap(), json!({"version": 1, "name":"preview"}));
-                    let (status, reply, next) = config.creation.take().expect("unexpected creation");
-                    code = status;
-                    config.branches_payload = next;
-                    reply
-                } else if route == LIST {
+                } else if route == PREPARE || route == LIST {
+                    if route == PREPARE {
+                        assert_eq!(
+                            strict_json::<Value>(&bytes).unwrap(),
+                            json!({"version": 1, "branch": config.prepare_branch})
+                        );
+                    }
                     code = config.branches_status;
                     config.branches_payload.clone()
                 } else {
@@ -341,6 +364,8 @@ fn every_branch_specific_command_requires_a_branch_before_connecting() {
         &[][..],
         &["push"],
         &["push", "--dry-run"],
+        &["upload"],
+        &["finalize", "--upload", UPLOAD],
         &["prepare-deploy"],
         &["cdn-url"],
         &["releases"],
@@ -389,6 +414,8 @@ fn expect_site_checks_the_selected_target_even_with_an_explicit_site() {
         &["--branch", "main"][..],
         &["push", "--branch", "main", "--site", "expfly"],
         &["prepare-deploy", "--branch", "preview"],
+        &["upload", "--branch", "preview"],
+        &["finalize", "--upload", UPLOAD, "--branch", "preview"],
         &["site-status"],
         &["site-status", "--target", "dev", "--site", "other"],
         &["push", "dev", "--site", "other"],
@@ -465,19 +492,25 @@ fn standalone_commands_ignore_foreign_environment_and_never_run_git_or_helpers()
     for args in [
         &["site-status", "--json"][..],
         &["cdn-url", "--branch", "main", "--json"],
-        &["prepare-deploy", "--branch", "main"],
+        &["prepare-deploy", "--branch", "main", "--json"],
+        &["upload", "--branch", "main", "--json"],
+        &["finalize", "--upload", UPLOAD, "--branch", "main", "--json"],
         &["push", "--branch", "main", "--json"],
     ] {
         let out = command(args).output().unwrap();
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success(), "{args:?}: {stderr}");
-        if args.contains(&"--json") {
-            let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
-            if args[0] == "site-status" {
-                assert_eq!(parsed["shared_preview"]["branch"], "preview");
-            } else {
-                assert_eq!(parsed["branch"], "main");
-            }
+        let parsed: Value = strict_json(&out.stdout).unwrap();
+        match args[0] {
+            "site-status" => assert_eq!(parsed["shared_preview"]["branch"], "preview"),
+            "prepare-deploy" => assert_eq!(
+                parsed,
+                json!({
+                    "cdn_url": "https://cdn.r2ware.dev/expfly/prod/assets-rev/"
+                })
+            ),
+            "upload" => assert_eq!(parsed, json!({"upload_id": UPLOAD})),
+            _ => assert_eq!(parsed["branch"], "main"),
         }
         for secret in [INTENT, "foreign-token", "test-token"] {
             assert!(!stderr.contains(secret));
@@ -485,7 +518,14 @@ fn standalone_commands_ignore_foreign_environment_and_never_run_git_or_helpers()
         }
     }
     let calls = std::mem::take(&mut *server.calls.lock().unwrap());
-    assert!(calls.iter().any(|route| route.ends_with("/finalize")));
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|route| route.ends_with("/finalize"))
+            .count(),
+        2
+    );
+    assert_eq!(calls.iter().filter(|route| *route == PREPARE).count(), 1);
     let no_branch = command(&["push"]).output().unwrap();
     assert!(!no_branch.status.success());
     assert!(String::from_utf8_lossy(&no_branch.stderr).contains("--branch"));
@@ -751,6 +791,8 @@ fn cdn_url_command_returns_branch_specific_urls_and_enforces_validation() {
         .unwrap();
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
+    assert_eq!(*server.calls.lock().unwrap(), [LIST; 6]);
+    assert_eq!(*bad_server.calls.lock().unwrap(), [LIST]);
 }
 
 #[test]
@@ -994,151 +1036,210 @@ fn site_status_merges_local_preview_selects_branches_and_degrades_gracefully() {
 }
 
 const LIST: &str = "GET /api/v1/sites/expfly/external/branches";
-const CREATE: &str = "POST /api/v1/sites/expfly/external/branches";
+const PREPARE: &str = "POST /api/v1/sites/expfly/external/prepare-deploy";
 
-fn without_preview() -> Value {
-    let mut branches = sample_branches_payload();
-    branches["branches"]
-        .as_array_mut()
-        .unwrap()
-        .retain(|b| b["name"] != "preview");
-    branches
-}
-
-#[test]
-fn first_share_creates_once_and_requires_an_exact_enabled_target_after_creation_or_conflict() {
-    let work = tempfile::tempdir().unwrap();
-    let created = json!({"version":1, "name":"preview", "host":"expfly-preview.r2ware.app"});
-    let mut disabled = sample_branches_payload();
-    disabled["branches"][2]["enabled"] = json!(false);
-    let mut missing_cdn = sample_branches_payload();
-    missing_cdn["branches"][2]["cdn_base_url"] = Value::Null;
-
-    for (code, reply, next, ok) in [
-        (201, created.clone(), sample_branches_payload(), true),
-        (409, json!({}), sample_branches_payload(), true),
-        (
-            409,
-            json!({"error":"hostname_conflict"}),
-            without_preview(),
-            false,
-        ),
-        (409, json!({}), disabled, false),
-        (201, created.clone(), missing_cdn, false),
-        (201, created, without_preview(), false),
-        (403, json!({}), sample_branches_payload(), false),
-        (201, json!({}), sample_branches_payload(), false),
-    ] {
-        let reread = code == 409 || (code == 201 && reply["version"] == 1);
-        let server = MockServer::start(ServerConfig {
-            branches_payload: without_preview(),
-            creation: Some((code, reply, next)),
-            ..Default::default()
-        });
-        let run = || {
-            takeoff_cmd(work.path(), work.path())
-                .env("TAKEOFF_API_TOKEN", "test-token")
-                .args([
-                    "prepare-deploy",
-                    "--site",
-                    "expfly",
-                    "--url",
-                    &server.origin,
-                    "--branch",
-                    "preview",
-                ])
-                .output()
-                .unwrap()
-        };
-        let out = run();
-        assert_eq!(
-            out.status.success(),
-            ok,
-            "{code}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert!(out.stdout.is_empty());
-        let mut expected = vec![LIST, CREATE];
-        if reread {
-            expected.push(LIST);
-        }
-        if ok {
-            assert!(run().status.success());
-            expected.push(LIST);
-        }
-        assert_eq!(*server.calls.lock().unwrap(), expected);
-    }
-}
-
-#[test]
-fn prepare_never_creates_on_unknown_list_role_mismatch_or_missing_custom_target() {
-    let work = tempfile::tempdir().unwrap();
-    let mut wrong_default = without_preview();
-    wrong_default["default_branch"] = json!("staging");
-    wrong_default["branches"][1]["is_default"] = json!(false);
-    wrong_default["branches"][2]["is_default"] = json!(true);
-    let mut disabled = sample_branches_payload();
-    disabled["branches"][2]["enabled"] = json!(false);
-    let mut collision = sample_branches_payload();
-    collision["branches"][2]["host"] = json!("expfly.com");
-    collision["branches"][2]["url"] = json!("https://expfly.com");
-    let mut no_live = without_preview();
-    no_live["branches"].as_array_mut().unwrap().remove(1);
-    let mut custom = sample_branches_payload();
-    custom["branches"][3]["cdn_base_url"] = json!("https://cdn.example.test/staging/");
-    for (status, payload, branch, ok) in [
-        (401, without_preview(), "preview", false),
-        (206, without_preview(), "preview", false),
-        (200, json!({}), "preview", false),
-        (200, no_live, "preview", false),
-        (200, wrong_default, "preview", false),
-        (200, disabled, "preview", false),
-        (200, collision, "preview", false),
-        (200, sample_branches_payload(), "feature", false),
-        (200, sample_branches_payload(), "staging", false),
-        (200, custom, "staging", true),
-        (200, without_preview(), "main", true),
-    ] {
-        let server = MockServer::start(ServerConfig {
-            branches_status: status,
-            branches_payload: payload,
-            ..Default::default()
-        });
-        let out = takeoff_cmd(work.path(), work.path())
-            .env("TAKEOFF_API_TOKEN", "test-token")
-            .args([
-                "prepare-deploy",
-                "--site",
-                "expfly",
-                "--url",
-                &server.origin,
-                "--branch",
-                branch,
-            ])
-            .output()
-            .unwrap();
-        assert_eq!(
-            out.status.success(),
-            ok,
-            "{branch}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert_eq!(*server.calls.lock().unwrap(), [LIST]);
-    }
-    let stopped = MockServer::start(ServerConfig::default()).origin.clone();
-    let out = takeoff_cmd(work.path(), work.path())
-        .env("TAKEOFF_API_TOKEN", "test-token")
+fn prepare_command(work: &Path, origin: &str) -> Command {
+    let mut cmd = takeoff_cmd(work, work);
+    cmd.env("TAKEOFF_API_TOKEN", "foreign-token")
+        .env("TASK_TOKEN", "test-token")
         .args([
             "prepare-deploy",
-            "--url",
-            &stopped,
             "--site",
             "expfly",
-            "--branch",
+            "--url",
+            origin,
+            "--api-key-env",
+            "TASK_TOKEN",
+        ]);
+    cmd
+}
+
+#[test]
+fn prepare_uses_one_authorized_snapshot_for_new_existing_and_concurrently_created_previews() {
+    let work = tempfile::tempdir().unwrap();
+    let mut first = sample_branches_payload();
+    let preview = &mut first["branches"][2];
+    preview["release_id"] = Value::Null;
+    preview["deployed_at"] = Value::Null;
+    preview["generation"] = json!(0);
+    preview["inspection"] = ready_inspection(None, 0);
+    let mut winner = first.clone();
+    let assigned = "https://cdn.example.test/expfly/winner/assets-rev/";
+    winner["branches"][2]["cdn_base_url"] = json!(assigned);
+    let standard = "https://cdn.r2ware.dev/expfly/preview/assets-rev/";
+    let mut live_only = sample_branches_payload();
+    live_only["branches"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|b| b["name"] == "main");
+
+    for (branch, snapshot, cdn) in [
+        ("preview", first, standard),
+        ("preview", sample_branches_payload(), standard),
+        ("preview", winner, assigned),
+        (
+            "main",
+            live_only,
+            "https://cdn.r2ware.dev/expfly/prod/assets-rev/",
+        ),
+    ] {
+        let server = MockServer::start(ServerConfig {
+            prepare_branch: branch,
+            branches_payload: snapshot,
+            ..Default::default()
+        });
+        let out = prepare_command(work.path(), &server.origin)
+            .args(["--branch", branch, "--json"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap(),
+            format!("{}\n", json!({"cdn_url": cdn}))
+        );
+        assert!(out.stderr.is_empty());
+        assert_eq!(*server.calls.lock().unwrap(), [PREPARE]);
+    }
+}
+
+#[test]
+fn prepare_resolves_custom_branch_from_target_and_prints_the_returned_cdn_without_json() {
+    let work = tempfile::tempdir().unwrap();
+    std::fs::write(
+        work.path().join("project.toml"),
+        "[takeoff.default]\nbranch = 'staging'\ncdn_base_url = 'https://ignored.example.test/'\n",
+    )
+    .unwrap();
+    let mut snapshot = sample_branches_payload();
+    snapshot["branches"][3]["cdn_base_url"] = json!("https://cdn.example.test/staging/");
+    let server = MockServer::start(ServerConfig {
+        prepare_branch: "staging",
+        branches_payload: snapshot,
+        ..Default::default()
+    });
+    let out = prepare_command(work.path(), &server.origin)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.stdout, b"https://cdn.example.test/staging/\n");
+    assert_eq!(*server.calls.lock().unwrap(), [PREPARE]);
+}
+
+fn assert_prepare_rejected(status: u16, branch: &'static str, snapshot: Value) {
+    let work = tempfile::tempdir().unwrap();
+    let server = MockServer::start(ServerConfig {
+        prepare_branch: branch,
+        branches_status: status,
+        branches_payload: snapshot.clone(),
+        ..Default::default()
+    });
+    let out = prepare_command(work.path(), &server.origin)
+        .args(["--branch", branch, "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "accepted {branch} HTTP {status} with {snapshot}"
+    );
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.is_empty());
+    assert!(!stderr.contains("test-token") && !stderr.contains("foreign-token"));
+    assert_eq!(*server.calls.lock().unwrap(), [PREPARE]);
+}
+
+#[test]
+fn prepare_fails_without_retry_or_fallback_on_conflict_or_missing_destinations() {
+    let mut no_live = sample_branches_payload();
+    no_live["branches"].as_array_mut().unwrap().remove(1);
+    let mut no_preview = sample_branches_payload();
+    no_preview["branches"].as_array_mut().unwrap().remove(2);
+
+    for (status, branch, snapshot) in [
+        (401, "preview", sample_branches_payload()),
+        (403, "preview", json!({"error":"test-token"})),
+        (409, "preview", json!({"error":"branch_conflict"})),
+        (
+            201,
             "preview",
-        ])
+            json!({"version":1, "name":"preview", "host":"expfly-preview.r2ware.app"}),
+        ),
+        (206, "preview", sample_branches_payload()),
+        (200, "preview", json!({})),
+        (200, "preview", no_live),
+        (200, "preview", no_preview),
+        (200, "feature", sample_branches_payload()),
+        (200, "staging", sample_branches_payload()),
+    ] {
+        assert_prepare_rejected(status, branch, snapshot);
+    }
+
+    let work = tempfile::tempdir().unwrap();
+    let stopped = MockServer::start(ServerConfig::default()).origin.clone();
+    let out = prepare_command(work.path(), &stopped)
+        .args(["--branch", "preview", "--json"])
         .output()
         .unwrap();
     assert!(!out.status.success());
+    assert!(out.stdout.is_empty());
     assert!(String::from_utf8_lossy(&out.stderr).contains("transport unavailable"));
+}
+
+#[test]
+fn prepare_rejects_malformed_snapshots_and_preview_collisions() {
+    let mut wrong_default = sample_branches_payload();
+    wrong_default["default_branch"] = json!("preview");
+    wrong_default["branches"][1]["is_default"] = json!(false);
+    wrong_default["branches"][2]["is_default"] = json!(true);
+    assert_prepare_rejected(200, "preview", wrong_default);
+
+    let mut collision = sample_branches_payload();
+    collision["branches"][2]["host"] = json!("EXPFLY.com.");
+    collision["branches"][2]["url"] = json!("https://expfly.com./different-path");
+    assert_prepare_rejected(200, "preview", collision);
+
+    let mut extra = sample_branches_payload();
+    extra["branches"][2]["grant_id"] = json!("test-token");
+    assert_prepare_rejected(200, "preview", extra);
+
+    for (pointer, value) in [
+        ("/version", json!(2)),
+        ("/site", json!("other")),
+        ("/branches/3/name", json!("preview")),
+        ("/branches/1/enabled", json!(false)),
+        ("/branches/2/enabled", json!(false)),
+        ("/branches/2/is_default", json!(true)),
+        ("/branches/1/host", json!("wrong.example.test")),
+        ("/branches/2/host", json!("wrong.example.test")),
+        (
+            "/branches/2/url",
+            json!("https://expfly-preview.r2ware.app/?test-token"),
+        ),
+        ("/branches/1/cdn_base_url", Value::Null),
+        ("/branches/2/cdn_base_url", Value::Null),
+        (
+            "/branches/1/cdn_base_url",
+            json!("http://cdn.example.test/live/"),
+        ),
+        (
+            "/branches/2/cdn_base_url",
+            json!("https://cdn.example.test/../preview/"),
+        ),
+        (
+            "/branches/2/cdn_base_url",
+            json!("https://CDN.r2ware.dev.:443/expfly/prod/assets-rev/"),
+        ),
+    ] {
+        let mut snapshot = sample_branches_payload();
+        *snapshot.pointer_mut(pointer).unwrap() = value;
+        assert_prepare_rejected(200, "preview", snapshot);
+    }
 }
