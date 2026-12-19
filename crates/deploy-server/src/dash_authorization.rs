@@ -9,6 +9,9 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+// This header belongs exclusively to a Git push. Refuse it at ingress.
+const GIT_INTENT_HEADER: &str = "x-r2ware-publish-intent";
+
 #[derive(clap::Args)]
 pub struct Configuration {
     #[arg(long)]
@@ -174,7 +177,7 @@ impl Dash {
                 "Client service headers are forbidden",
             ));
         }
-        if headers.contains_key(PUBLISH_INTENT) {
+        if headers.contains_key(GIT_INTENT_HEADER) {
             return Err(Error::invalid());
         }
         let mut values = headers.get_all("authorization").iter();

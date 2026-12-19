@@ -85,7 +85,7 @@ fn headers(token: &str) -> HeaderMap {
 #[test]
 fn retired_header_is_rejected_even_with_valid_credentials_and_uuid() {
     let mut headers = headers("valid-token");
-    headers.insert(PUBLISH_INTENT, GRANT_ID.parse().unwrap());
+    headers.insert(GIT_INTENT_HEADER, GRANT_ID.parse().unwrap());
     assert_eq!(
         Dash::client_header(&headers).unwrap_err().body.code,
         "invalid_request"
@@ -320,7 +320,7 @@ async fn metadata_uses_both_credentials_and_bounded_narrow_endpoints() {
             headers["x-dash-service-authorization"],
             format!("Bearer {SECRET}")
         );
-        assert!(!headers.contains_key(PUBLISH_INTENT));
+        assert!(!headers.contains_key(GIT_INTENT_HEADER));
     }
     let app = Router::new()
         .route("/api/v1/publications/authenticate",
