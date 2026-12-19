@@ -157,6 +157,61 @@ impl Dash {
         }
     }
 
+    pub async fn authorize_artifact(
+        &self,
+        headers: &HeaderMap,
+        request: &deploy_core::artifact::ArtifactAuthRequest,
+    ) -> Result<deploy_core::artifact::ArtifactAuthDecision> {
+        request.validate().map_err(|_| Error::invalid())?;
+        let url = self
+            .origin
+            .join("api/v1/artifacts/authorize")
+            .map_err(|_| Error::unavailable())?;
+        let builder = self
+            .client
+            .post(url)
+            .header("authorization", Self::client_header(headers)?)
+            .header("x-dash-service-authorization", &self.service_authorization)
+            .json(request);
+        let (status, bytes) = bounded(builder).await?;
+        match status {
+            StatusCode::OK => {
+                let decision: deploy_core::artifact::ArtifactAuthDecision =
+                    serde_json::from_slice(&bytes).map_err(|_| Error::unavailable())?;
+                decision
+                    .validate_for(
+                        &request.site,
+                        &request.artifact,
+                        &request.version,
+                        &request.publish_last,
+                    )
+                    .map_err(|_| Error::unavailable())?;
+                Ok(decision)
+            }
+            StatusCode::UNAUTHORIZED => Err(invalid_token()),
+            StatusCode::FORBIDDEN => Err(Error::new(
+                StatusCode::FORBIDDEN,
+                "artifact_forbidden",
+                "authorization",
+                "Artifact publication is not permitted",
+            )),
+            StatusCode::NOT_FOUND => Err(Error::new(
+                StatusCode::NOT_FOUND,
+                "website_not_found",
+                "authorization",
+                "Website not found",
+            )),
+            StatusCode::CONFLICT => Err(Error::new(
+                StatusCode::CONFLICT,
+                "version_reserved",
+                "authorization",
+                "Artifact version is reserved",
+            )),
+            StatusCode::UNPROCESSABLE_ENTITY | StatusCode::BAD_REQUEST => Err(Error::invalid()),
+            _ => Err(Error::unavailable()),
+        }
+    }
+
     pub fn protocol(headers: &HeaderMap) -> Result<()> {
         let mut values = headers.get_all("x-website-protocol-version").iter();
         if values.next().is_some_and(|v| v == "1") && values.next().is_none() {

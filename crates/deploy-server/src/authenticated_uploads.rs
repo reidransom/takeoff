@@ -159,7 +159,7 @@ impl Boundary {
     }
 }
 pub fn router(state: Arc<Boundary>, max_manifest_bytes: usize) -> Router {
-    Router::new()
+    let websites = Router::new()
         .route("/v1/websites/{website}", axum::routing::get(website))
         .route(
             "/v1/websites/{website}/plan",
@@ -199,8 +199,18 @@ pub fn router(state: Arc<Boundary>, max_manifest_bytes: usize) -> Router {
             post(crate::provider_transfers::complete),
         )
         .route_layer(middleware::from_fn_with_state(state.clone(), request_gate))
+        .layer(axum::extract::DefaultBodyLimit::max(max_manifest_bytes));
+    let artifacts = Router::new()
+        .route(
+            "/v1/artifacts/{name}/{version}",
+            post(crate::artifact_publish::publish),
+        )
+        .layer(axum::extract::DefaultBodyLimit::max(
+            deploy_core::artifact::MAX_ARTIFACT_BUNDLE_BYTES,
+        ));
+    websites
+        .merge(artifacts)
         .fallback(|| async { Error::missing() })
-        .layer(axum::extract::DefaultBodyLimit::max(max_manifest_bytes))
         .layer(middleware::from_fn(no_store))
         .layer(middleware::from_fn(server_timing::trace))
         .with_state(state)

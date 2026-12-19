@@ -14,7 +14,6 @@ use signing::{checksum, encode, hash, hex, xml, Signing};
 mod uploads;
 #[path = "provider_artifacts.rs"]
 mod artifacts;
-#[allow(unused_imports)]
 pub use artifacts::{ArtifactConfiguration, ConditionalPut};
 
 #[derive(clap::Args)]

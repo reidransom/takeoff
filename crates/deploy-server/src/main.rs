@@ -1,3 +1,4 @@
+mod artifact_publish;
 mod authenticated_uploads;
 mod boundary_error;
 mod build_completion;
