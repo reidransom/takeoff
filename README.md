@@ -25,12 +25,12 @@ The script and release assets must be publicly accessible.
 On Windows (x86-64 or ARM64), extract `takeoff.exe` from the matching
 [release ZIP](https://github.com/reidransom/takeoff/releases) and put it on `PATH`.
 
-## Deploy
+## Deploy from a build directory or CI
 
-You can [use a Git session](#use-a-git-session) or set `TAKEOFF_API_TOKEN` to
-an API key for the website owner or an authorized superuser. Use your CI
-secret store or enter the token in Bash without putting it in your shell
-history.
+Takeoff works with built files. It needs a service URL, a website, a deployment
+branch and an API token. You can deploy from an extracted archive without a Git
+checkout. Set `TAKEOFF_API_TOKEN` through your CI secret store or read it
+interactively in Bash.
 
 ```bash
 read -rsp 'Takeoff API token: ' TAKEOFF_API_TOKEN
@@ -38,72 +38,35 @@ echo
 export TAKEOFF_API_TOKEN
 ```
 
-If you're upgrading, rename `DASH_API_TOKEN` to `TAKEOFF_API_TOKEN`.
-Takeoff no longer reads `~/.config/dash/credentials.toml`. Move any custom
-`api_endpoint` to the target's `url` or use `--url`, omitting `/api/v1`.
-
-For a project with built output in `_site/`:
-
-```text
-my-project/
-└── _site/
-    ├── index.html
-    └── assets/
-        └── app.css
-```
-
-Change into `my-project`, preview the changes, then publish:
+For example, run these commands in a directory named `my-project` containing
+`_site/index.html`. The site `my-project` and its `preview` branch must exist.
+A dry run contacts the service to compare files. A push transfers missing
+content and publishes a release. Removing a file from the build also removes
+it from the next release.
 
 ```bash
-cd my-project
-
-takeoff --dry-run   # Preview added, changed and removed paths.
-takeoff             # Upload missing content and publish.
-takeoff releases    # Inspect retained releases and current selection.
+takeoff --branch preview --dry-run
+takeoff push --branch preview
+takeoff releases --branch preview
 ```
 
-Without project configuration, the defaults are:
+Running `takeoff --branch preview` also pushes. To publish the live website,
+select `--branch main` explicitly or configure that branch on the target.
+Each branch-specific command takes `--branch` first and the selected target's
+`branch` second. It fails before connecting when both are absent.
 
 | Setting | Default | Command-line override |
 | --- | --- | --- |
-| Takeoff URL | `https://r2ware.dev` | `--url https://dash.example` |
-| Website | Current working directory name, such as `my-project` | `--site existing-site` |
-| Target / branch | `default` / current Git branch | `--target dev` / `--branch preview` |
+| Service URL | `https://r2ware.dev` | `--url https://dash.example` |
+| Website | Working directory name | `--site existing-site` |
+| Target | `default` | `--target dev` |
 | Source directory | `./_site` | `--directory ./dist` or positional `./dist` |
-| CDN prefixes | `["assets/"]` | Repeat `--cdn-prefix` to replace the list; `--no-cdn` to disable it |
+| CDN prefixes | `["assets/"]` | Repeat `--cdn-prefix` to replace the list or use `--no-cdn` |
 
-The site is the directory name as-is; pass `--site` if invalid. Outside Git or
-in detached HEAD, supply `--branch` or configure `branch`.
-
-Files under `assets/` go to the CDN by default, not their original site paths.
-Use their canonical CDN URLs in your pages. If your pages expect the original
-paths, pass `takeoff --no-cdn` for both previews and pushes. Site-local files
-cannot exceed 16 MiB.
-
-## Use a Git session
-
-Install `git-credential-r2ware` on your `PATH` and select it on the target in
-`project.toml`. For example, to use the existing Git session for `expfly`,
-replace the compact `default` URL with this table.
-
-```toml
-[takeoff.default]
-url = "https://r2ware.dev"
-site = "expfly"
-credential_helper = "git-credential-r2ware"
-```
-
-Run `takeoff releases` to check an existing session. A push can start sign-in.
-Takeoff only runs a helper when the selected target names it, even if Git
-already uses that helper. The helper receives the server scheme and host,
-including any non-default port. A missing helper or session never causes
-Takeoff to retry with the global token.
-
-Use a `git-credential-<name>` executable on `PATH` without a path, arguments
-or shell commands. The helper must return a bearer token in the `password`
-field of its Git `get` response. Read-only commands, including `releases` and
-`--dry-run`, and one-time approvals first require the helper's
-`whoami --json <origin>` command to succeed.
+Files under `assets/` go to the CDN by default. Use their canonical CDN URLs
+in your pages. For a site using the original paths, supply `--no-cdn` on the
+dry run and push. Site-local files have a 16 MiB limit. Keep secrets, logs
+and private configuration outside the build directory.
 
 ## Publish PIN-protected pages
 
@@ -119,20 +82,16 @@ overlaps. The 16 MiB local file limit applies. Exclude private entries from
 public discovery files during the site build and keep private files out of
 asset preparation. Use matching client, daemon and Dash builds.
 
-## Prepare a Git deployment
+## Prepare a preview
 
-Run `takeoff prepare-deploy --verify-git` before building or calling
-`takeoff cdn-url`. Preparation checks the configured site and branch, requires
-an enabled default `main`, and creates only a missing `preview`. Other branches
-must already exist. A retry reads the target again. Neither `cdn-url` nor
-`site-status` provisions a target.
+Run `takeoff prepare-deploy --branch preview` before building to provision
+a missing standard preview. The service requires an enabled default `main`.
+Other branches must already exist. Use `takeoff cdn-url --branch preview`
+for a read-only lookup.
 
-After building and rewriting assets, run `takeoff push --json --verify-git`.
-Both Git checks require a clean checkout at the current origin tip. For pFly,
-Takeoff also checks `PFLY_REVISION`, `PFLY_BRANCH`, `PFLY_ENVIRONMENT` and the
-confirmed live `PFLY_TARGET_URL` when provided. The upload and final activation
-each recheck the pFly destination and checkout. Preparation grants no additional
-publication permissions.
+`takeoff site-status --json` can run without a branch. It reports the standard
+preview and live website. Supply `--branch draft` to prefer that enabled custom
+preview. Add `--local-preview -` to include a local preview report from stdin.
 
 ## Optional overrides
 
@@ -140,14 +99,14 @@ CLI options override the selected target in `project.toml`. Each target uses
 built-in defaults for omitted settings and inherits nothing from other targets.
 
 ```bash
-takeoff --directory ./dist --site existing-site --no-cdn --dry-run
-takeoff --directory ./dist --site existing-site --no-cdn
+takeoff --branch preview --directory ./dist --site existing-site --no-cdn --dry-run
+takeoff --branch preview --directory ./dist --site existing-site --no-cdn
 ```
 
 To replace the CDN-prefix list:
 
 ```bash
-takeoff --cdn-prefix assets/rev/ --cdn-prefix media/
+takeoff --branch preview --cdn-prefix assets/rev/ --cdn-prefix media/
 ```
 
 Don't combine `--no-cdn` with `--cdn-prefix`, or `--directory` with a positional
@@ -166,7 +125,7 @@ dev = "https://r2ware.smart.r2box.dev:8444/expfly"
 ```
 
 The URL combines the service origin with a single Dash site slug. Here both
-targets deploy `./_site` to the site `expfly` on the current Git branch.
+targets deploy `./_site` to the site `expfly` on the branch you specify.
 Omit the slug to use the working directory name. Use HTTPS except for local
 loopback testing. Keep credentials, query strings and fragments out of URLs.
 
@@ -183,11 +142,11 @@ Once the website and publication branch are enabled in Dash, preview or deploy
 from the project root. Even a dry run contacts the selected service.
 
 ```bash
-takeoff push --dry-run              # Preview the default target.
-takeoff push                        # Deploy to default, just like takeoff.
-takeoff push dev                    # Deploy to dev.
-takeoff push dev --directory dist   # Deploy dist instead of _site.
-takeoff releases --target dev       # Inspect dev releases.
+takeoff push --branch preview --dry-run
+takeoff push --branch preview
+takeoff push dev --branch preview
+takeoff push dev --branch preview --directory dist
+takeoff releases --target dev --branch preview
 ```
 
 If `dev` names both a target and a directory, `takeoff push dev` stops.
@@ -224,47 +183,52 @@ branch = "preview"
 api_key_env = "DEV_API_TOKEN"
 ```
 
-**CDNware compatibility.** If CDNware reads this same project file, keep
-every target in table form and include the `cdn_base_url` required by CDNware
-for preparation. Its shared-project reader rejects `credential_helper` and
-string entries such as those created by `target add`. Running
-`cdnware --config - _site` bypasses project discovery.
+The target's `cdn_prefixes` replaces the CDN path list and `[]` disables
+CDN uploads. If CDNware shares the file, use tables with the CDN settings
+it requires, or supply the build configuration to `cdnware --config - _site`
+on stdin.
 
-Use `--branch` or the table's `branch` outside Git or in detached HEAD.
-`cdn_prefixes` replaces the CDN path list and `[]` disables CDN uploads.
-The obsolete `[tool.takeoff]` namespace is rejected.
+## Credentials and site checks
 
-When using the example dev table, set `DEV_API_TOKEN` to that server's API
-key. Takeoff selects credentials in this order.
+Set `DEV_API_TOKEN` for the example dev target. To use a CI-specific secret
+and verify the destination before contacting the service, pass the name of
+the variable and the expected site slug.
 
-1. `--api-key-env NAME` requires a token in the named environment variable.
-2. The selected target can set either `api_key_env` or
-   [`credential_helper`](#use-a-git-session). Setting both is an error.
-3. With neither option configured, Takeoff uses `TAKEOFF_API_TOKEN`.
+```bash
+takeoff push dev --api-key-env CI_SITE_TOKEN --expect-site expfly
+```
 
-The global token applies to any target without an explicit credential source,
-including `--url` overrides and dry runs. Keep secrets out of `project.toml`
-and built output.
+`--expect-site` checks the target's site or the working directory name if
+the target omits it. A conflicting `--site` fails, even if it would override
+a configuration mistake.
 
-A successful push prints `published`. Later pushes upload only missing content.
-Files you remove disappear from the new release. Everything in the output
-directory becomes public, so keep credentials, logs, and private configuration
-elsewhere.
+Takeoff reads one environment variable, selected in this order.
 
-## One-time live approval
+1. `--api-key-env NAME`
+2. The selected target's `api_key_env`
+3. `TAKEOFF_API_TOKEN`
 
-For a one-time `pfly publish`, set `credential_helper` on the selected target
-and use the existing Git session for the same HTTPS Dash origin and
-`/git/<site>.git` repository. Unset `TAKEOFF_API_TOKEN` and omit both
-`--api-key-env` and `api_key_env` for this flow.
-Keep `R2WARE_PUBLISH_INTENT` local to the approved deployment process. pFly
-supplies the live branch, target URL and revision for that process.
+A missing selected key never triggers a fallback. A malformed token fails
+validation. When a key is unset, `site-status` can still return local status
+with a warning. An explicit `--url` also uses the selected key. Only send
+it to a service you trust.
 
-If the result is uncertain, inspect the original operation with
-`takeoff status --publication <operation-id>` before starting another upload.
-Within the original approval environment, `takeoff status --upload <upload-id>`
-and `takeoff recover --upload <upload-id>` use the same Git session and
-transfer. If approval expired or was denied, check the current release before
-confirming a fresh `pfly publish` plan.
+## Inspect and recover a publication
 
-See [USAGE.md](USAGE.md) for CDN routing, rollback, and recovery.
+Use the original upload UUID and branch when a response is lost. Inspect the
+transfer before retrying. Standalone recovery requires a valid API token for
+the site and acts on the existing upload.
+
+```bash
+takeoff status --branch preview --upload "$upload_id"
+takeoff recover --branch preview --upload "$upload_id"
+```
+
+The second command asks the daemon to recover the publication. For direct
+Dash recovery, supply the original publication operation ID and manifest
+digest together with that same upload UUID.
+
+```bash
+takeoff recover --branch preview --upload "$upload_id" \
+  --publication "$operation_id" --manifest "$manifest_id"
+```

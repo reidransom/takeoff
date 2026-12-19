@@ -116,8 +116,11 @@ pub fn preflight(client: &Path, evidence: &Path) -> Result<()> {
     let expected = generate(&pristine, "A", &work.path().join("inventory.json"))?;
     let tripwire = Tripwire::new()?;
     let requests = tripwire.requests.clone();
-    // Resolve an explicit configuration environment, not a hardcoded Git/default branch.
-    fs::write(work.path().join("project.toml"), "[takeoff.dev]\nbranch = \"preflight\"\n")?;
+    // Exercise target resolution in a directory with no checkout or executable PATH.
+    fs::write(
+        work.path().join("project.toml"),
+        "[takeoff.dev]\nsite = \"takeoff-fixture\"\nbranch = \"preflight\"\napi_key_env = \"FIXTURE_KEY\"\n",
+    )?;
     let mut observations = vec![];
     for case in [
         "omitted-prefix",
@@ -157,7 +160,7 @@ pub fn preflight(client: &Path, evidence: &Path) -> Result<()> {
                 argument.to_string_lossy().into_owned(),
                 "--url".into(),
                 format!("{}{suffix}", tripwire.origin),
-                "--site".into(),
+                "--expect-site".into(),
                 "takeoff-fixture".into(),
                 "--target".into(),
                 "dev".into(),
@@ -172,7 +175,8 @@ pub fn preflight(client: &Path, evidence: &Path) -> Result<()> {
                     .args(&args)
                     .current_dir(work.path())
                     .env_clear()
-                    .env("TAKEOFF_API_TOKEN", "inert-preflight-token"),
+                    .env("PATH", work.path())
+                    .env("FIXTURE_KEY", "inert-preflight-token"),
             )?;
             require(
                 !output.status.success(),
@@ -188,6 +192,17 @@ pub fn preflight(client: &Path, evidence: &Path) -> Result<()> {
                 !stdout.contains("inert-preflight-token")
                     && !stderr.contains("inert-preflight-token"),
                 "preflight leaked token",
+            )?;
+            // A target, branch or credential error would also make zero requests.
+            let expected_reason = match case {
+                "omitted-prefix" => "outside every --cdn-prefix",
+                "root-symlink" | "root-file" => "source must be a directory",
+                "backslash" => "path contains a backslash",
+                _ => "symlinks and special files",
+            };
+            require(
+                stderr.contains(expected_reason),
+                format!("invalid source check was not reached: {case}/{protocol}"),
             )?;
             observations.push(json!({"case":case,"protocol":protocol,"command":args,"returncode":output.status.code().unwrap_or(-1),"requests":0,"stderr":stderr.trim()}));
         }
