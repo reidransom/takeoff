@@ -1,7 +1,5 @@
 use crate::{
-    credentials::{self, CredentialSource, TokenMode},
-    git_guard,
-    prepare::Expected,
+    credentials::{self, CredentialSource},
     PushError,
 };
 use deploy_core::{boundary::strict_json, validate_site};
@@ -17,39 +15,21 @@ const MAX_RESPONSE: u64 = 32 * 1024 * 1024;
 pub(crate) struct Endpoint<'a> {
     root: String,
     token: String,
-    intent: Option<reqwest::header::HeaderValue>,
     pub site: &'a str,
     pub options: String,
 }
 impl<'a> Endpoint<'a> {
     fn new(origin: &str, site: &'a str, token: &str, daemon: bool) -> Result<Self, PushError> {
         validate_site(site).map_err(|e| PushError::new("endpoint", e))?;
-        let mut url = reqwest::Url::parse(origin)
-            .map_err(|_| PushError::new("endpoint", "invalid endpoint URL"))?;
-        let loopback = url.host_str().is_some_and(|host| {
-            host == "localhost"
-                || host
-                    .trim_matches(&['[', ']'][..])
-                    .parse::<std::net::IpAddr>()
-                    .is_ok_and(|ip| ip.is_loopback())
-        });
-        if !matches!(url.scheme(), "http" | "https")
-            || url.host_str().is_none()
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url.query().is_some()
-            || url.fragment().is_some()
-            || (!matches!(url.path(), "" | "/")
-                && (daemon || url.path().trim_end_matches('/') != "/api/v1"))
-            || (url.scheme() != "https" && !loopback)
-        {
-            return Err(PushError::new("endpoint", "use an HTTPS service origin (loopback HTTP permitted), without credentials, query or fragment; /v0 is unsupported"));
-        }
-        if token.is_empty() || token.len() > 8192 || !token.bytes().all(|b| b.is_ascii_graphic()) {
+        let origin = credentials::normalize_origin(origin, daemon).ok_or_else(|| {
+            PushError::new(
+                "endpoint",
+                "use an HTTPS service origin (loopback HTTP permitted), without credentials, query or fragment",
+            )
+        })?;
+        if !credentials::is_valid_token(token) {
             return Err(PushError::new("credentials", "A valid Takeoff API token is required"));
         }
-        url.set_path("/");
-        let origin = url.as_str().trim_end_matches('/');
         let root = if daemon {
             format!("{origin}/v1/websites/{site}")
         } else {
@@ -58,64 +38,15 @@ impl<'a> Endpoint<'a> {
         Ok(Self {
             root,
             token: token.to_owned(),
-            intent: None,
             site,
-            options: format!("--url {} --site {}", shell_quote(origin), shell_quote(site)),
+            options: format!("--url {} --site {}", shell_quote(&origin), shell_quote(site)),
         })
     }
-    #[cfg(test)]
-    fn daemon(origin: &str, site: &'a str, token: &str) -> Result<Self, PushError> {
+    pub fn daemon(origin: &str, site: &'a str, token: &str) -> Result<Self, PushError> {
         Self::new(origin, site, token, true)
     }
     pub fn dash(origin: &str, site: &'a str, token: &str) -> Result<Self, PushError> {
         Self::new(origin, site, token, false)
-    }
-    /// Only deployment commands opt in. Site status, history, releases and
-    /// rollback continue to use the ordinary credential path.
-    pub fn publication(
-        origin: &str,
-        site: &'a str,
-        branch: &str,
-        source: &CredentialSource,
-        mode: TokenMode,
-        daemon: bool,
-    ) -> Result<Self, PushError> {
-        let invalid = || {
-            PushError::new("approval", "One-time publication requires the original live pfly publish environment")
-        };
-        let intent = match std::env::var("R2WARE_PUBLISH_INTENT") {
-            Err(std::env::VarError::NotPresent) => {
-                let token = credentials::token_for_origin(source, origin, mode)
-                    .map_err(|e| PushError::new("credentials", e))?;
-                return Self::new(origin, site, &token, daemon);
-            }
-            Ok(id) if deploy_core::publication::canonical_uuid(&id) => id,
-            _ => return Err(invalid()),
-        };
-        if !Expected::from_env(origin, branch)?.is_some_and(|e| e.is_live()) {
-            return Err(invalid());
-        }
-        git_guard::verify_destination(origin, site)?;
-        let token = credentials::approved_token(source, origin)
-            .map_err(|e| PushError::new("credentials", e))?;
-        let mut endpoint = Self::new(origin, site, &token, daemon)?;
-        let mut value = reqwest::header::HeaderValue::from_str(&intent).map_err(|_| invalid())?;
-        value.set_sensitive(true);
-        endpoint.intent = Some(value);
-        Ok(endpoint)
-    }
-    pub fn dash_for_upload(&self, origin: &str) -> Result<Self, PushError> {
-        let mut dash = Self::dash(origin, self.site, &self.token)?;
-        dash.intent = self.intent.clone();
-        Ok(dash)
-    }
-    pub fn publication_error(&self, error: PushError) -> PushError {
-        if self.intent.is_none() {
-            return error;
-        }
-        PushError::new("approval", format!(
-            "{error}. Check the original publication status before retrying. Recovery requires the original approval and Git session. If approval expired or was denied, confirm a fresh pfly publish plan after checking the live release."
-        ))
     }
     pub fn context(mut self, target: Option<&str>, source: &CredentialSource) -> Self {
         if let Some(target) = target {
@@ -130,20 +61,10 @@ impl<'a> Endpoint<'a> {
         if suffix.is_empty() { self.root.clone() } else { format!("{}/{suffix}", self.root) }
     }
     fn request(&self, client: &Client, method: reqwest::Method, suffix: &str) -> RequestBuilder {
-        let mut request = client.request(method, self.route(suffix))
+        client
+            .request(method, self.route(suffix))
             .bearer_auth(&self.token)
-            .header("X-Website-Protocol-Version", "1");
-        // Keep the approval off unrelated endpoints such as the optional
-        // releases snapshot that follows direct publication inspection.
-        if let Some(intent) = &self.intent {
-            if matches!(suffix, "" | "external/branches" | "plan" | "uploads")
-                || suffix.starts_with("uploads/")
-                || suffix.starts_with("publications/")
-            {
-                request = request.header(deploy_core::boundary::PUBLISH_INTENT, intent);
-            }
-        }
-        request
+            .header("X-Website-Protocol-Version", "1")
     }
     pub fn get(&self, client: &Client, suffix: &str) -> RequestBuilder {
         self.request(client, reqwest::Method::GET, suffix)
@@ -303,41 +224,25 @@ pub(crate) fn response_error(response: reqwest::blocking::Response) -> PushError
 mod tests {
     use super::*;
     #[test]
-    fn one_time_approval_is_sensitive_and_limited_to_deployment_requests() {
-        use deploy_core::boundary::PUBLISH_INTENT;
-        let id = "32317240-4c86-4a90-beb2-b2d5edf55617";
+    fn requests_set_only_the_bearer_and_protocol_and_redact_the_token() {
         let origin = "https://example.test";
         let client = client().unwrap();
-        let mut upload = Endpoint::daemon(origin, "site", "git-session").unwrap();
-        let mut value = reqwest::header::HeaderValue::from_static(id);
-        value.set_sensitive(true);
-        upload.intent = Some(value);
-        let dash = upload.dash_for_upload(origin).unwrap();
+        let upload = Endpoint::daemon(origin, "site", "secret-token").unwrap();
+        let dash = Endpoint::dash(origin, "site", "secret-token").unwrap();
         for request in [
             upload.get(&client, ""),
-            upload.post(&client, "plan"),
             upload.post(&client, "uploads"),
             upload.put(&client, "uploads/id/files/public/index.html"),
-            upload.put(&client, "uploads/id/assets/entry/single"),
             upload.post(&client, "uploads/id/finalize"),
-            upload.get(&client, "uploads/id"),
-            upload.post(&client, "uploads/id/recover"),
             dash.get(&client, "external/branches"),
-            dash.get(&client, "publications/id"),
             dash.post(&client, "publications/id/recover"),
         ] {
             let request = request.build().unwrap();
             let headers = request.headers();
-            assert_eq!(headers[PUBLISH_INTENT], id);
-            assert_eq!(headers["authorization"], "Bearer git-session");
+            assert_eq!(headers.len(), 2);
+            assert_eq!(headers["authorization"], "Bearer secret-token");
             assert_eq!(headers["x-website-protocol-version"], "1");
-            for sensitive in [id, "git-session"] {
-                assert!(!format!("{request:?}").contains(sensitive));
-            }
-        }
-        for route in ["releases", "rollbacks", "publication-history/id"] {
-            let request = dash.get(&client, route).build().unwrap();
-            assert!(!request.headers().contains_key(PUBLISH_INTENT));
+            assert!(!format!("{request:?}").contains("secret-token"));
         }
     }
 

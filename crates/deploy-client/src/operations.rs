@@ -1,6 +1,6 @@
 //! Observational Dash inspection and explicit same-identity publication recovery.
 use crate::{
-    credentials::{self, CredentialSource, TokenMode},
+    credentials::CredentialSource,
     endpoint::{self, Endpoint},
     outcomes, PushError,
 };
@@ -8,7 +8,7 @@ pub use crate::responses::{ExternalBranchSummary, ExternalBranches, Inspection};
 use deploy_core::{
     boundary::MAX_SAFE_INTEGER,
     publication::{canonical_uuid, Publication},
-    validate_branch, validate_digest, validate_site,
+    validate_branch, validate_digest,
 };
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
@@ -39,7 +39,7 @@ fn identifier(id: &str) -> Result<(), PushError> {
     Ok(())
 }
 fn selection(client: &Client, endpoint: &Endpoint<'_>, branch: &str) -> Result<Value, PushError> {
-    validate_site(branch).map_err(|e| PushError::new("Dash", e))?;
+    validate_branch(branch).map_err(|e| PushError::new("Dash", e))?;
     let response: crate::responses::Releases = endpoint::json(
         endpoint.get(client, "releases").query(&[("branch", branch)]),
     )?;
@@ -53,11 +53,9 @@ pub fn releases(
     source: &CredentialSource,
     target: Option<&str>,
 ) -> Result<Value, PushError> {
-    let token = credentials::token_for_origin(source, url, TokenMode::ReadOnly)
-        .map_err(|e| PushError::new("credentials", e))?;
     selection(
         &endpoint::client()?,
-        &Endpoint::dash(url, site, &token)?.context(target, source),
+        &Endpoint::dash(url, site, &source.token()?)?.context(target, source),
         branch,
     )
 }
@@ -96,7 +94,7 @@ fn publication_status(
     Ok(publication)
 }
 fn unknown(endpoint: &Endpoint<'_>, branch: &str, id: &str) -> PushError {
-    PushError::new("Dash", format!("unknown publication outcome; operation_id: {id}; inspect: {} status --publication {id} {} --branch {}; explicit recover requires the original deploy and manifest IDs", endpoint::executable(), endpoint.options, endpoint::shell_quote(branch)))
+    PushError::new("Dash", format!("unknown publication outcome; operation_id: {id}; inspect: {} status --publication {id} {} --branch {}; explicit recover requires the original upload and manifest IDs", endpoint::executable(), endpoint.options, endpoint::shell_quote(branch)))
 }
 pub fn status(
     url: &str,
@@ -108,14 +106,7 @@ pub fn status(
     target: Option<&str>,
 ) -> Result<OperationResult, PushError> {
     identifier(id)?;
-    let endpoint = if rollback {
-        let token = credentials::token_for_origin(source, url, TokenMode::ReadOnly)
-            .map_err(|e| PushError::new("credentials", e))?;
-        Endpoint::dash(url, site, &token)?
-    } else {
-        Endpoint::publication(url, site, branch, source, TokenMode::ReadOnly, false)?
-    }
-    .context(target, source);
+    let endpoint = Endpoint::dash(url, site, &source.token()?)?.context(target, source);
     let client = endpoint::client()?;
     let outcome = if rollback {
         let response: crate::responses::Rollback = endpoint::json(endpoint.get(&client, &format!("rollbacks/{id}")))?;
@@ -161,8 +152,7 @@ pub fn recover(
     identifier(id)?;
     identifier(upload_id)?;
     validate_digest(manifest_id).map_err(|e| PushError::new("Dash", e))?;
-    let endpoint = Endpoint::publication(url, site, branch, source, TokenMode::Interactive, false)?
-        .context(target, source);
+    let endpoint = Endpoint::dash(url, site, &source.token()?)?.context(target, source);
     let client = endpoint::client()?;
     // Inspect first so a wrong supplied build/digest can never trigger recovery.
     let original = publication_status(&client, &endpoint, branch, id)?;
@@ -208,16 +198,14 @@ pub fn rollback(
     target: Option<&str>,
 ) -> Result<OperationResult, PushError> {
     identifier(request.operation_id)?;
-    validate_site(request.branch).map_err(|e| PushError::new("Dash", e))?;
+    validate_branch(request.branch).map_err(|e| PushError::new("Dash", e))?;
     if request.version != 1 || request.release_id == 0
         || request.release_id > MAX_SAFE_INTEGER
         || request.expected_generation >= MAX_SAFE_INTEGER
     {
         return Err(PushError::new("Dash", "invalid release/generation"));
     }
-    let token = credentials::token_for_origin(source, url, TokenMode::Interactive)
-        .map_err(|e| PushError::new("credentials", e))?;
-    let endpoint = Endpoint::dash(url, site, &token)?.context(target, source);
+    let endpoint = Endpoint::dash(url, site, &source.token()?)?.context(target, source);
     let client = endpoint::client()?;
     let executable = endpoint::executable();
     let branch = endpoint::shell_quote(request.branch);
@@ -293,8 +281,7 @@ pub fn upload_status(
     target: Option<&str>,
 ) -> Result<Value, PushError> {
     identifier(id)?;
-    let endpoint = Endpoint::publication(url, site, branch, source, TokenMode::ReadOnly, true)?
-        .context(target, source);
+    let endpoint = Endpoint::daemon(url, site, &source.token()?)?.context(target, source);
     let client = endpoint::client()?;
     let view = bound_upload(&client, &endpoint, branch, id)?;
     Ok(
@@ -311,20 +298,16 @@ pub fn recover_upload(
     target: Option<&str>,
 ) -> Result<Publication, PushError> {
     identifier(id)?;
-    let endpoint = Endpoint::publication(url, site, branch, source, TokenMode::Interactive, true)?
-        .context(target, source);
+    let endpoint = Endpoint::daemon(url, site, &source.token()?)?.context(target, source);
     let client = endpoint::client()?;
     let view = bound_upload(&client, &endpoint, branch, id)?;
     outcomes::mutate(&client, &endpoint, &view, "/recover")
-        .map_err(|error| endpoint.publication_error(error))
 }
 
 /// Observe immutable publication history without recovery, rehashing or replacement IDs.
 pub fn history(url: &str, site: &str, branch: &str, id: &str, source: &CredentialSource, target: Option<&str>) -> Result<Value, PushError> {
     identifier(id)?;
-    let token = credentials::token_for_origin(source, url, TokenMode::ReadOnly)
-        .map_err(|e| PushError::new("credentials", e))?;
-    let endpoint = Endpoint::dash(url, site, &token)?.context(target, source);
+    let endpoint = Endpoint::dash(url, site, &source.token()?)?.context(target, source);
     let response: crate::responses::History = endpoint::json(endpoint.get(&endpoint::client()?, &format!("publication-history/{id}")))?;
     response.validate(site, branch, id)?;
     Ok(crate::responses::value(response))
@@ -361,9 +344,7 @@ pub fn branches(
     source: &CredentialSource,
     target: Option<&str>,
 ) -> Result<ExternalBranches, PushError> {
-    let token = credentials::token_for_origin(source, url, TokenMode::ReadOnly)
-        .map_err(|e| PushError::new("credentials", e))?;
-    branches_with_token(url, site, &token, source, target)
+    branches_with_token(url, site, &source.token()?, source, target)
 }
 
 /// Return the authorized `cdn_base_url` for an enabled branch in `branches`.
@@ -489,8 +470,8 @@ pub fn select_remote_status(
     (shared_preview, live_website)
 }
 
-/// Query Dash site status in read-only mode, degrading remote fields to `None` with a
-/// warning if unauthenticated or unreachable.
+/// Keep local status when credentials are absent or Dash is unreachable.
+/// An invalid credential setting is a configuration error.
 pub fn site_status(
     url: &str,
     site: &str,
@@ -498,39 +479,33 @@ pub fn site_status(
     source: &CredentialSource,
     target: Option<&str>,
     local_preview: Option<LocalPreviewStatus>,
-) -> SiteStatusReport {
-    let (shared_preview, live_website, warning) =
-        match credentials::optional_token_for_origin(source, url, TokenMode::ReadOnly) {
-            Ok(Some(token)) => match branches_with_token(url, site, &token, source, target) {
-                Ok(branches) => {
-                    let (shared, live) = select_remote_status(&branches, current_branch);
-                    (shared, live, None)
-                }
-                Err(error) => (
-                    None,
-                    None,
-                    Some(format!("remote status unavailable: {error}")),
-                ),
-            },
-            Ok(None) => (
-                None,
-                None,
-                Some("remote status unavailable: not authenticated".into()),
-            ),
+) -> Result<SiteStatusReport, PushError> {
+    let (shared_preview, live_website, warning) = match source.optional_token()? {
+        Some(token) => match branches_with_token(url, site, &token, source, target) {
+            Ok(branches) => {
+                let (shared, live) = select_remote_status(&branches, current_branch);
+                (shared, live, None)
+            }
             Err(error) => (
                 None,
                 None,
                 Some(format!("remote status unavailable: {error}")),
             ),
-        };
-    SiteStatusReport {
+        },
+        None => (
+            None,
+            None,
+            Some("remote status unavailable: not authenticated".into()),
+        ),
+    };
+    Ok(SiteStatusReport {
         status: SiteStatus {
             local_preview,
             shared_preview,
             live_website,
         },
         warning,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -671,19 +646,35 @@ mod tests {
             }
         );
 
-        // Current branch is `main` (default) -> falls back to `preview`
-        let (shared, _) = select_remote_status(&branches, Some("main"));
-        assert_eq!(shared.unwrap().branch, "preview");
-
-        // No current branch -> falls back to `preview`
-        let (shared, _) = select_remote_status(&branches, None);
-        assert_eq!(shared.unwrap().branch, "preview");
+        for current in [None, Some("main"), Some("disabled-preview"), Some("unknown")] {
+            let (shared, _) = select_remote_status(&branches, current);
+            assert_eq!(shared.unwrap().branch, "preview");
+        }
 
         // Without `preview` branch -> falls back to first enabled non-default branch (`staging`, skipping disabled)
         let mut without_preview = branches;
         without_preview.branches.retain(|b| b.name != "preview");
         let (shared, _) = select_remote_status(&without_preview, Some("main"));
         assert_eq!(shared.unwrap().branch, "staging");
+    }
+
+    #[test]
+    fn only_site_status_allows_an_unset_selected_key() {
+        let name = format!("TAKEOFF_TEST_{}", uuid::Uuid::new_v4().simple());
+        let source = CredentialSource::Environment(name.clone());
+        let local = LocalPreviewStatus {
+            running: false,
+            url: None,
+        };
+        let report = site_status("", "site", None, &source, None, Some(local.clone())).unwrap();
+        assert_eq!(report.status.local_preview, Some(local));
+        assert!(report.status.shared_preview.is_none());
+        assert!(report.status.live_website.is_none());
+        assert!(report.warning.unwrap().contains("not authenticated"));
+        assert!(source.token().unwrap_err().to_string().contains(&name));
+
+        let invalid = CredentialSource::Environment("invalid name".into());
+        assert!(site_status("", "site", None, &invalid, None, None).is_err());
     }
 
     #[test]

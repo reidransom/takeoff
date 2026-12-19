@@ -1,6 +1,5 @@
 pub mod credentials;
 mod endpoint;
-pub mod git_guard;
 pub mod operations;
 mod outcomes;
 pub mod prepare;
@@ -118,11 +117,8 @@ pub fn dry_run_directory(
     let scan_started = std::time::Instant::now();
     let request = source::scan(directory.as_ref(), options)?;
     let scan_elapsed = scan_started.elapsed();
-    let endpoint = endpoint::Endpoint::publication(
-        base_url, &options.site, &options.branch, &options.credentials,
-        credentials::TokenMode::ReadOnly, true,
-    )?
-    .context(options.target.as_deref(), &options.credentials);
+    let endpoint = endpoint::Endpoint::daemon(base_url, &options.site, &options.credentials.token()?)?
+        .context(options.target.as_deref(), &options.credentials);
     let inspect_started = std::time::Instant::now();
     let reply = endpoint::timed_json_reply::<DryRunSummary>(
         endpoint.post(&endpoint::client()?, "plan").json(&request),
@@ -148,16 +144,12 @@ pub fn push_directory(
     base_url: &str,
     options: &PushOptions,
 ) -> Result<PushSummary, PushError> {
-    let expected = prepare::Expected::from_env(base_url, &options.branch)?;
     let total_started = std::time::Instant::now();
     let scan_started = std::time::Instant::now();
     let request = source::scan(directory.as_ref(), options)?;
     let scan_elapsed = scan_started.elapsed();
-    let endpoint = endpoint::Endpoint::publication(
-        base_url, &options.site, &options.branch, &options.credentials,
-        credentials::TokenMode::Interactive, true,
-    )?
-    .context(options.target.as_deref(), &options.credentials);
+    let endpoint = endpoint::Endpoint::daemon(base_url, &options.site, &options.credentials.token()?)?
+        .context(options.target.as_deref(), &options.credentials);
     upload::push(
         directory.as_ref(),
         &endpoint,
@@ -165,7 +157,5 @@ pub fn push_directory(
         &request,
         scan_elapsed,
         total_started,
-        expected.as_ref(),
     )
-    .map_err(|error| endpoint.publication_error(error))
 }

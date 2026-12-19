@@ -262,7 +262,6 @@ pub(crate) fn push(
     request: &UploadRequest,
     scan_elapsed: Duration,
     total_started: Instant,
-    expected: Option<&crate::prepare::Expected<'_>>,
 ) -> Result<PushSummary, PushError> {
     let client = endpoint::client()?;
     // Resolve output metadata before creating any upload/publication mutation.
@@ -274,11 +273,6 @@ pub(crate) fn push(
     let website_elapsed = website_started.elapsed();
     let website = website_reply.value;
     let live_url = website.url(endpoint.site, &options.branch)?;
-    let verify_write = || match expected {
-        Some(e) => e.verify_write(&client, endpoint, &website.default_branch, &live_url),
-        None => Ok(()),
-    };
-    verify_write()?;
     let create_started = Instant::now();
     let create_reply = endpoint::timed_json_reply::<View>(
         endpoint.post(&client, "uploads").json(request),
@@ -293,7 +287,6 @@ pub(crate) fn push(
     let (uploaded, reused, upload_timings) =
         push_upload(directory, endpoint, options, request, &client, &initial)
             .map_err(|error| outcomes::unresolved(&endpoint.options, &initial, &error.to_string()))?;
-    verify_write().map_err(|error| outcomes::unresolved(&endpoint.options, &initial, &error.to_string()))?;
     let finalize_started = Instant::now();
     let finalize = outcomes::mutate_timed(&client, endpoint, &initial, "/finalize", options.timings)?;
     let finalize_elapsed = finalize_started.elapsed();
