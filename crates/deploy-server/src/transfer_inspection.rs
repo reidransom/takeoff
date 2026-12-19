@@ -2,10 +2,9 @@
 use crate::{
     authenticated_uploads::Boundary,
     boundary_error::{Error, Result},
-    dash_authorization::Dash,
     server_timing,
     transfer_planning::{probe_reusable, sources},
-    upload_sessions::Binding,
+    upload_sessions::{plan_inventory, Binding},
 };
 use axum::{
     body::Bytes,
@@ -15,9 +14,9 @@ use axum::{
     Json,
 };
 use deploy_core::{
-    boundary::{strict_json, Action, BoundaryManifest},
+    boundary::{strict_json, BoundaryManifest},
     publication::{PublicationManifest, SelectedManifest},
-    transfer::{prepare_inventory, Inventory},
+    transfer::Inventory,
 };
 use serde_json::{json, Value};
 use std::{
@@ -64,26 +63,19 @@ pub async fn inspect(
     bytes: std::result::Result<Bytes, axum::extract::rejection::BytesRejection>,
 ) -> Result<Response> {
     let auth_started = Instant::now();
-    let (mut request, a, _, id) = state
-        .upload_request(&headers, &website, bytes, Action::Inspect)
-        .await?;
-    let inventory = prepare_inventory(&website, &id, &mut request, &a.storage_policy)
-        .map_err(|_| Error::invalid())?;
-    let manifest = state
+    let (mut request, a, _) = state.upload_request(&headers, &website, bytes).await?;
+    // Comparison needs only the derived entries. No upload identity is allocated.
+    let inventory = plan_inventory(&state.sessions.limits, "", &mut request, &a)?;
+    let manifest = state.dash.client.get(
+        state
+            .dash
+            .origin
+            .join(&format!("api/v1/sites/{website}/manifest"))
+            .map_err(|_| Error::unavailable())?,
+    );
+    let response = state
         .dash
-        .client
-        .get(
-            state
-                .dash
-                .origin
-                .join(&format!("api/v1/sites/{website}/manifest"))
-                .map_err(|_| Error::unavailable())?,
-        );
-    let response = Dash::client_request(manifest, &headers)?
-        .header(
-            "x-dash-service-authorization",
-            &state.dash.service_authorization,
-        )
+        .client_request(manifest, &headers)?
         .query(&[("branch", &request.branch)])
         .send()
         .await
@@ -96,21 +88,16 @@ pub async fn inspect(
             .unwrap_or_else(Error::unavailable));
     }
     let selection: SelectedManifest = strict_json(&bytes).map_err(|_| Error::unavailable())?;
-    selection.validate(&website, &a.branch, a.website_id).map_err(|_| Error::unavailable())?;
-    selection.validate_asset_policy(&a.storage_policy).map_err(|_| Error::unavailable())?;
-    if selection.generation != a.expected_generation
-    {
+    selection
+        .validate(&website, &a.branch, a.website_id)
+        .map_err(|_| Error::unavailable())?;
+    selection
+        .validate_asset_policy(&a.storage_policy)
+        .map_err(|_| Error::unavailable())?;
+    if selection.generation != a.expected_generation {
         return Err(Error::unavailable());
     }
-    let binding = Binding {
-        intent_digest: None,
-        user_id: a.user_id,
-        website_id: a.website_id,
-        website,
-        branch: a.branch,
-        expected_generation: a.expected_generation,
-        storage_policy: a.storage_policy,
-    };
+    let binding = Binding::from(a);
     let storage_started = Instant::now();
     let prior = previous(&state, &binding, selection.manifest.as_ref()).await;
     let mut current = entries(&inventory.manifest);
@@ -163,8 +150,13 @@ async fn previous(
             for (key, role) in [("files", "public"), ("private_files", "private")] {
                 if let Some(files) = value[key].as_array() {
                     for file in files {
-                        known.insert(file["path"].as_str().expect("validated historical path").into(),
-                            json!([role, file["size"], file["sha256"]]));
+                        known.insert(
+                            file["path"]
+                                .as_str()
+                                .expect("validated historical path")
+                                .into(),
+                            json!([role, file["size"], file["sha256"]]),
+                        );
                     }
                 }
             }
@@ -181,7 +173,7 @@ async fn previous(
         .cloned()
         .collect::<Vec<_>>();
     for session in sessions {
-        if session.upload_id != manifest.deploy_id
+        if session.upload_id != manifest.upload_id
             || session.binding.user_id != binding.user_id
             || session.binding.website_id != binding.website_id
             || session.binding.branch != binding.branch

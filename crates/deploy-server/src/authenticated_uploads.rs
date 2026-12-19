@@ -15,7 +15,22 @@ use axum::{
     Json, Router,
 };
 use deploy_core::{boundary::*, validate_relative_path};
-use std::{sync::Arc, time::Instant};
+use std::{sync::Arc, time::{Duration, Instant, SystemTime}};
+
+/// Authority belongs to one request. Include time spent waiting on session locks.
+pub(crate) struct WriteAuthority {
+    started: tokio::time::Instant,
+    expires_at: Option<SystemTime>,
+}
+
+impl WriteAuthority {
+    fn needs_recheck(&self) -> bool {
+        self.started.elapsed() > Duration::from_secs(5)
+            || self.expires_at.is_some_and(|deadline| {
+                deadline.duration_since(SystemTime::now()).unwrap_or_default() <= Duration::from_secs(30)
+            })
+    }
+}
 
 pub struct Boundary {
     pub dash: Dash,
@@ -30,26 +45,44 @@ impl Boundary {
         headers: &HeaderMap,
         session: &Session,
         action: Action,
-    ) -> Result<()> {
+    ) -> Result<Option<SystemTime>> {
         let b = &session.binding;
-        if Dash::intent_digest(headers)? != b.intent_digest {
-            return Err(Error::new(
-                StatusCode::FORBIDDEN,
-                "deploy_forbidden",
-                "authorization",
-                "Publication approval does not match the upload",
-            ));
-        }
         let decision = self
             .dash
             .authorize(headers, &b.website, &b.branch, &session.upload_id, action)
             .await?;
-        b.check(&decision, action)
+        b.check(&decision, action)?;
+        crate::dash_authorization::expiry(decision.token_expires_at.as_deref())
     }
-    /// A long stream or lock wait can outlive a short-lived approval.
-    pub async fn recheck_upload(&self, headers: &HeaderMap, session: &Session) -> Result<()> {
-        if session.binding.intent_digest.is_some() {
+
+    pub async fn write_session(
+        &self,
+        headers: &HeaderMap,
+        website: &str,
+        id: &str,
+    ) -> Result<(Arc<Session>, WriteAuthority)> {
+        let started = tokio::time::Instant::now();
+        let session = self.session(headers, website, id).await?;
+        let expires_at = self.authorize_bound(headers, &session, Action::Upload).await?;
+        Ok((session, WriteAuthority { started, expires_at }))
+    }
+
+    pub async fn recheck_upload(
+        &self,
+        headers: &HeaderMap,
+        session: &Session,
+        authority: &WriteAuthority,
+    ) -> Result<()> {
+        if authority.needs_recheck() {
             self.authorize_bound(headers, session, Action::Upload).await?;
+            if authority.expires_at.is_some_and(|deadline| deadline <= SystemTime::now()) {
+                return Err(Error::new(
+                    StatusCode::UNAUTHORIZED,
+                    "invalid_token",
+                    "authorization",
+                    "A current Dash bearer token is required",
+                ));
+            }
         }
         Ok(())
     }
@@ -59,65 +92,69 @@ impl Boundary {
             Ok(session) => Ok(session),
             Err(error) => {
                 self.dash.authenticate(headers).await?;
-                Dash::protocol(headers)?;
                 Err(error)
             }
         }
     }
+    fn parse_upload(
+        &self,
+        headers: &HeaderMap,
+        website: &str,
+        bytes: std::result::Result<Bytes, axum::extract::rejection::BytesRejection>,
+    ) -> Result<(UploadRequest, u64)> {
+        if headers.get("content-type").is_none_or(|v| v != "application/json") {
+            return Err(Error::invalid());
+        }
+        let bytes = bytes.map_err(|error| {
+            if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                Error::limit()
+            } else {
+                Error::invalid()
+            }
+        })?;
+        // Check the declared revision before decoding its fields. Duplicate
+        // keys and malformed JSON cannot declare a valid revision.
+        let value: serde_json::Value = strict_json(&bytes).map_err(|_| Error::invalid())?;
+        if value.get("version").and_then(serde_json::Value::as_u64)
+            .is_some_and(|version| version != 1)
+        {
+            return Err(Error::protocol());
+        }
+        // Serde also accepts positional structs and object-shaped enum values.
+        if !value["files"].as_array().is_some_and(|files| {
+            files.iter().all(|file| file["role"].is_string())
+        }) || value["cdn_blobs"].as_array().is_some_and(|blobs| {
+            blobs.iter().any(|blob| !blob.is_object())
+        }) {
+            return Err(Error::invalid());
+        }
+        let mut request: UploadRequest =
+            serde_json::from_value(value).map_err(|_| Error::invalid())?;
+        if request.branch == "live" {
+            return Err(Error::obsolete_branch());
+        }
+        let bytes = validate_upload(website, &mut request).map_err(|_| Error::invalid())?;
+        let reserved = bytes.checked_mul(2)
+            .filter(|n| *n <= MAX_SAFE_INTEGER && *n <= self.sessions.limits.max_temporary_bytes)
+            .ok_or_else(Error::limit)?;
+        Ok((request, reserved))
+    }
+
     pub async fn upload_request(
         &self,
         headers: &HeaderMap,
         website: &str,
         bytes: std::result::Result<Bytes, axum::extract::rejection::BytesRejection>,
-        action: Action,
-    ) -> Result<(UploadRequest, Authorization, u64, String)> {
-        Dash::client_header(headers)?;
-        let parsed = bytes.as_ref().map_err(|error| {
-            if error.status() == StatusCode::PAYLOAD_TOO_LARGE { Error::limit() } else { Error::invalid() }
-        })
-            .and_then(|bytes| strict_json::<UploadRequest>(bytes).map_err(|_| Error::invalid()));
-        let content_type = headers.get("content-type").is_some_and(|v| v == "application/json");
-        if !content_type || !parsed.as_ref().is_ok_and(|request| {
-            request.version == 1 && deploy_core::validate_branch(&request.branch).is_ok()
-        }) {
-            self.dash.authenticate(headers).await?;
-            Dash::protocol(headers)?;
-            if !content_type {
-                return Err(Error::invalid());
+    ) -> Result<(UploadRequest, Authorization, u64)> {
+        let (request, reserved) = match self.parse_upload(headers, website, bytes) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                self.dash.authenticate(headers).await?;
+                return Err(error);
             }
-            // Version declarations precede typed field admission, including an
-            // otherwise obsolete destination shape. Duplicate/malformed JSON
-            // still fails the shared strict decoder rather than declaring a revision.
-            if bytes.as_ref().ok()
-                .and_then(|bytes| strict_json::<serde_json::Value>(bytes).ok())
-                .and_then(|value| value.get("version").and_then(serde_json::Value::as_u64))
-                .is_some_and(|version| version != 1)
-            {
-                return Err(Error::protocol());
-            }
-            let request = parsed?;
-            if request.version > MAX_SAFE_INTEGER {
-                return Err(Error::invalid());
-            }
-            if request.version != 1 {
-                return Err(Error::protocol());
-            }
-            return Err(if request.branch == "live" { Error::obsolete_branch() } else { Error::invalid() });
-        }
-        let mut request = parsed?;
-        let id = upload_sessions::uuid();
-        // Do not bind an approval to an invalid inventory.
-        let validate = |request: &mut UploadRequest| {
-            validate_upload(website, request).map_err(|_| Error::invalid())
         };
-        let checked = headers.contains_key(PUBLISH_INTENT)
-            .then(|| validate(&mut request)).transpose()?;
-        let authorization = self.dash.authorize(headers, website, &request.branch, &id, action).await?;
-        let size = match checked {
-            Some(size) => size,
-            None => validate(&mut request)?,
-        };
-        Ok((request, authorization, size, id))
+        let plan = self.dash.plan(headers, website, &request.branch).await?;
+        Ok((request, plan, reserved))
     }
 }
 pub fn router(state: Arc<Boundary>, max_manifest_bytes: usize) -> Router {
@@ -173,15 +210,16 @@ async fn request_gate(
     next: middleware::Next,
 ) -> Response {
     use axum::body::HttpBody;
+    if let Err(error) = Dash::client_header(request.headers()) {
+        return error.into_response();
+    }
     let path = request.uri().path();
     let bodyless = request.method() != axum::http::Method::PUT
         && !(request.method() == axum::http::Method::POST && path.split('/').count() == 5);
     let invalid_shape = request.uri().query().is_some()
         || bodyless && request.body().size_hint().upper() != Some(0);
     if Dash::protocol(request.headers()).is_err() || invalid_shape {
-        let result = state.dash.authenticate(request.headers()).await
-            .and_then(|_| Dash::protocol(request.headers()));
-        return match result {
+        return match state.dash.authenticate(request.headers()).await {
             Err(error) => error.into_response(),
             Ok(()) => Error::invalid().into_response(),
         };
@@ -227,14 +265,16 @@ async fn create(
     bytes: std::result::Result<Bytes, axum::extract::rejection::BytesRejection>,
 ) -> Result<Response> {
     let auth_started = Instant::now();
-    let (request, authorization, size, id) = state
-        .upload_request(&headers, &website, bytes, Action::Upload)
-        .await?;
+    let (mut request, plan, reserved) = state.upload_request(&headers, &website, bytes).await?;
+    let id = upload_sessions::uuid();
+    let inventory = upload_sessions::plan_inventory(&state.sessions.limits, &id, &mut request, &plan)?;
+    let reservation = state.sessions.reserve(reserved).await?;
+    let authorization = state.dash.claim(&headers, &plan, &id).await?;
     server_timing::record("auth", auth_started.elapsed());
     let storage_started = Instant::now();
     let session = state
         .sessions
-        .create(&website, request, authorization, Dash::intent_digest(&headers)?, id, size)
+        .create(reservation, request, inventory, authorization)
         .await?;
     let record = session.record.read().await;
     let body = view(&session, &record)?;
@@ -247,7 +287,6 @@ async fn status(
     headers: HeaderMap,
 ) -> Result<Response> {
     let auth_started = Instant::now();
-    Dash::client_header(&headers)?;
     let session = state.session(&headers, &website, &id).await?;
     state
         .authorize_bound(&headers, &session, Action::Inspect)
@@ -279,15 +318,13 @@ async fn abort(
     headers: HeaderMap,
 ) -> Result<Response> {
     let auth_started = Instant::now();
-    Dash::client_header(&headers)?;
-    let session = state.session(&headers, &website, &id).await?;
-    state
-        .authorize_bound(&headers, &session, Action::Upload)
-        .await?;
+    let (session, authority) = state.write_session(&headers, &website, &id).await?;
     server_timing::record("auth", auth_started.elapsed());
     // Revocation and cleanup outlive a disconnected caller, never its token.
     let storage_started = Instant::now();
     tokio::spawn(async move {
+        state.recheck_upload(&headers, &session, &authority).await?;
+        drop(headers);
         state
             .sessions
             .begin_close(&session, UploadState::Cancelled)
@@ -307,11 +344,7 @@ async fn write(
     body: Body,
 ) -> Result<Response> {
     let auth_started = Instant::now();
-    Dash::client_header(&headers)?;
-    let session = state.session(&headers, &website, &id).await?;
-    state
-        .authorize_bound(&headers, &session, Action::Upload)
-        .await?;
+    let (session, authority) = state.write_session(&headers, &website, &id).await?;
     server_timing::record("auth", auth_started.elapsed());
     validate_relative_path(&path).map_err(|_| Error::invalid())?;
     let role = match role.as_str() {
@@ -351,7 +384,7 @@ async fn write(
     )
     .await?;
     let record = session.record.write().await;
-    state.recheck_upload(&headers, &session).await?;
+    state.recheck_upload(&headers, &session, &authority).await?;
     session.open(&record)?;
     let payload = session.build()?;
     temporary

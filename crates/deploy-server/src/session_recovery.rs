@@ -2,7 +2,9 @@
 use crate::{
     limits::Limits,
     storage,
-    upload_sessions::{asset_indices, now, save, valid_uuid, Record, Session, Sessions, UploadState},
+    upload_sessions::{
+        asset_indices, now, record_limit, save, valid_uuid, Record, Session, Sessions, UploadState,
+    },
 };
 use deploy_core::{
     boundary::*,
@@ -47,18 +49,26 @@ fn load(root: &File, id: &str, limits: &Limits) -> io::Result<Option<(File, Reco
         }
         Err(e) => return Err(e),
     };
-    let maximum = limits
-        .max_manifest_bytes
-        .saturating_mul(4)
-        .saturating_add(65536);
+    let maximum = record_limit(limits);
     let mut bytes = Vec::new();
-    metadata.take(maximum as u64 + 1).read_to_end(&mut bytes)?;
+    metadata
+        .take(maximum.saturating_add(1) as u64)
+        .read_to_end(&mut bytes)?;
     if bytes.len() > maximum {
         return Err(io::Error::other("oversized session record"));
     }
-    let mut record: Record = strict_json(&bytes).map_err(|_| io::Error::other(
-        "incompatible session record: inspect offline and archive byte-for-byte outside the active transfer root",
-    ))?;
+    let incompatible = || {
+        io::Error::other(
+            "incompatible session record: inspect offline and archive byte-for-byte \
+             outside the active transfer root",
+        )
+    };
+    // A positional array could otherwise decode as a Binding without an explicit grant_id key.
+    let value: serde_json::Value = strict_json(&bytes).map_err(|_| incompatible())?;
+    if !value["binding"].is_object() {
+        return Err(incompatible());
+    }
+    let mut record: Record = serde_json::from_value(value).map_err(|_| incompatible())?;
     validate_record(id, &mut record).map_err(io::Error::other)?;
     Ok(Some((directory, record)))
 }
@@ -98,13 +108,21 @@ impl Sessions {
         let root = storage::subdirectory(root, "sessions")?;
         // Validate every persisted binding before any accounting, rewriting or
         // orphan cleanup. A later incompatible record must leave earlier ones intact.
-        let loaded = storage::directories(&root)?.into_iter()
+        let loaded = storage::directories(&root)?
+            .into_iter()
             .map(|id| load(&root, &id, &limits).map(|record| (id, record)))
             .collect::<io::Result<Vec<_>>>()?;
-        let mut operations = std::collections::BTreeSet::new();
+        let mut identities = std::collections::BTreeSet::new();
         for (_, loaded) in &loaded {
             if let Some((_, record)) = loaded {
-                if !operations.insert(&record.operation_id) {
+                if !identities.insert(&record.upload_id)
+                    || !identities.insert(&record.operation_id)
+                    || record
+                        .binding
+                        .grant_id
+                        .as_ref()
+                        .is_some_and(|id| !identities.insert(id))
+                {
                     return Err(io::Error::other("duplicate stored publication identity"));
                 }
             }
@@ -141,6 +159,7 @@ impl Sessions {
             root,
             sites: sites.try_clone()?,
             entries: Mutex::new(entries),
+            claiming: Default::default(),
             uploads: Semaphore::new(limits.max_concurrent_uploads),
             limits,
         })
@@ -155,9 +174,7 @@ fn validate_record(id: &str, record: &mut Record) -> std::result::Result<(), &'s
         || !valid_uuid(&record.operation_id)
         || record.operation_id == id
         || record.submission_started && record.state != UploadState::Completed
-        || b.intent_digest.as_ref().is_some_and(|digest| {
-            b.branch != "main" || deploy_core::validate_digest(digest).is_err()
-        })
+        || b.grant_id.as_ref().is_some_and(|id| !valid_uuid(id))
         || b.user_id == 0
         || b.website_id == 0
         || b.user_id > MAX_SAFE_INTEGER
@@ -166,8 +183,16 @@ fn validate_record(id: &str, record: &mut Record) -> std::result::Result<(), &'s
         || record.expires_at > 253402300799
         || record.metadata_bytes > MAX_SAFE_INTEGER
         || record.cleanup_complete && record.reserved_bytes != 0
-        || !record.request.files.windows(2).all(|w| w[0].path < w[1].path)
-        || !record.request.cdn_blobs.windows(2).all(|w| w[0].path < w[1].path)
+        || !record
+            .request
+            .files
+            .windows(2)
+            .all(|w| w[0].path < w[1].path)
+        || !record
+            .request
+            .cdn_blobs
+            .windows(2)
+            .all(|w| w[0].path < w[1].path)
         || b.branch != record.request.branch
         || record.reserved_bytes > MAX_SAFE_INTEGER
     {
