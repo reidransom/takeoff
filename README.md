@@ -82,16 +82,49 @@ overlaps. The 16 MiB local file limit applies. Exclude private entries from
 public discovery files during the site build and keep private files out of
 asset preparation. Use matching client, daemon and Dash builds.
 
-## Prepare a preview
+## Prepare, upload and finalize separately
 
-Run `takeoff prepare-deploy --branch preview` before building to provision
-a missing standard preview. The service requires an enabled default `main`.
-Other branches must already exist. Use `takeoff cdn-url --branch preview`
-for a read-only lookup.
+Use `push` for a complete standalone deployment. Use separate commands when
+the build needs the authorized CDN URL or when an approval must occur after
+transfer. Keep the same target, site and branch throughout.
 
-`takeoff site-status --json` can run without a branch. It reports the standard
-preview and live website. Supply `--branch draft` to prefer that enabled custom
-preview. Add `--local-preview -` to include a local preview report from stdin.
+```bash
+set -e
+cdn_url=$(takeoff prepare-deploy --branch preview)
+# Build _site with asset references based on "$cdn_url".
+upload_id=$(takeoff upload --branch preview)
+takeoff finalize --branch preview --upload "$upload_id" --json
+```
+
+- `prepare-deploy` makes one request. Dash checks the enabled default `main`
+  and the requested destination. It can create a missing standard `preview`.
+  Custom previews must already exist. With `--json`, the reply contains
+  `cdn_url`. Use `takeoff cdn-url --branch preview` for a read-only lookup.
+- `upload` transfers files and prints the original upload UUID, or a JSON
+  object with `upload_id` when given `--json`. It leaves the current release
+  selected. Save the UUID before starting another process.
+- `finalize` uses the original upload without accessing the build directory.
+  A scoped deployment requires confirmation from its authorizing caller
+  before this step. A changed destination or expired transfer requires a
+  fresh deployment. Successful JSON contains `url`, `branch`, `environment`,
+  `upload_id`, `operation_id` and `manifest_id`.
+
+## Read website status
+
+`takeoff site-status --json` reports the standard preview and live website
+without requiring a branch. Supply `--branch draft` to prefer that enabled
+custom preview. Add `--local-preview -` to include a local preview report
+from stdin.
+
+```bash
+takeoff site-status --json --branch draft --upload "$upload_id"
+```
+
+The optional `--upload` performs a separate read for the original publication.
+Its `outcome` contains the upload ID, original branch, nullable operation ID,
+state and result. The current preview can belong to a different branch.
+Missing evidence or an unknown result leaves the publication unverified.
+Status never initiates a deployment or recovery.
 
 ## Optional overrides
 

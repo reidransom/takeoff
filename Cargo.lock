@@ -315,6 +315,7 @@ dependencies = [
 name = "deploy-client"
 version = "0.2.1"
 dependencies = [
+ "chrono",
  "clap",
  "deploy-core",
  "libc",

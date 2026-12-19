@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 deploy-core = { path = "../deploy-core" }
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 clap = { version = "4", features = ["derive"] }
 walkdir = "2"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "http2", "json", "rustls-tls-native-roots"] }

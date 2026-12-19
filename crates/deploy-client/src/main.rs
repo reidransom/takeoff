@@ -16,7 +16,7 @@ on the target or override it with --api-key-env CI_DEPLOY_TOKEN."
 )]
 struct Cli {
     #[command(flatten)]
-    push: config::PushArgs,
+    push: PushArgs,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -30,7 +30,7 @@ impl Cli {
         I: IntoIterator<Item = T>,
         T: Into<std::ffi::OsString> + Clone,
     {
-        // Only explicit push can use a positional target with --directory.
+        // Only subcommands can use a positional target with --directory.
         let mut command = Self::command().mut_arg("positional", |arg| {
             arg.value_name("DIRECTORY")
                 .help("Source directory (default ./_site)")
@@ -54,7 +54,10 @@ impl Cli {
 
     fn into_command(mut self) -> Command {
         // Without a subcommand the positional argument is always a directory.
-        self.push.directory = self.push.directory.or(self.push.positional.take());
+        let transfer = &mut self.push.transfer;
+        if transfer.directory.is_none() {
+            transfer.directory = transfer.positional.take();
+        }
         self.command.unwrap_or(Command::Push(self.push))
     }
 }
@@ -66,7 +69,11 @@ enum Command {
 Use --directory dist to deploy dist. If dev is both a target and a directory,
 use --target dev for the target or ./dev for the directory."
     )]
-    Push(config::PushArgs),
+    Push(PushArgs),
+    /// Upload files and print the transfer UUID without publishing
+    Upload(config::TransferArgs),
+    /// Publish a completed upload without scanning local files
+    Finalize(FinalizeArgs),
     /// Manage deployment targets in ./project.toml
     #[command(
         subcommand,
@@ -76,9 +83,9 @@ manage settings in the current directory."
     )]
     Target(config::TargetCommand),
     /// Check the deployment destination and provision only a missing preview
-    PrepareDeploy(config::ConnectionArgs),
+    PrepareDeploy(UrlArgs),
     /// Print the selected branch's authorized CDN base URL
-    CdnUrl(CdnUrlArgs),
+    CdnUrl(UrlArgs),
     /// Report local preview, shared preview, and live website status
     #[command(
         after_help = "Use --branch draft to prefer an enabled draft preview over the standard preview.
@@ -89,13 +96,42 @@ Without a token, Takeoff still reports any local preview supplied via --local-pr
     Releases(config::ConnectionArgs),
     /// Inspect an upload, publication or rollback without performing recovery
     Status(StatusArgs),
-    /// Explicitly recover the same Dash publication without scanning or uploading
+    /// Recover the same publication using an API token, without uploading again
     Recover(RecoverArgs),
     /// Select an explicit retained release using a generation-bound operation UUID
     Rollback(RollbackArgs),
 }
 #[derive(Args)]
-struct CdnUrlArgs {
+struct PushArgs {
+    #[command(flatten)]
+    transfer: config::TransferArgs,
+    /// Compare through takeoffd without creating an upload or publication
+    #[arg(long)]
+    dry_run: bool,
+}
+
+fn upload_id(raw: &str) -> Result<String, &'static str> {
+    if deploy_core::publication::canonical_uuid(raw) {
+        Ok(raw.to_owned())
+    } else {
+        Err("expected a canonical lowercase upload UUID")
+    }
+}
+
+#[derive(Args)]
+struct FinalizeArgs {
+    #[command(flatten)]
+    connection: config::ConnectionArgs,
+    /// Original UUID returned by takeoff upload
+    #[arg(long, value_parser = upload_id)]
+    upload: String,
+    /// Emit the published destination and transfer identifiers as JSON
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct UrlArgs {
     #[command(flatten)]
     connection: config::ConnectionArgs,
     /// Emit a single JSON object instead of a bare URL
@@ -109,6 +145,9 @@ struct SiteStatusArgs {
     /// Emit a single compact JSON object on stdout
     #[arg(long)]
     json: bool,
+    /// Inspect an original upload independently of the current branch
+    #[arg(long, value_parser = upload_id)]
+    upload: Option<String>,
     /// Path to local preview status JSON (use '-' to read from stdin)
     #[arg(long, value_name = "PATH")]
     local_preview: Option<std::path::PathBuf>,
@@ -120,8 +159,8 @@ struct IdentifierArgs {
     publication: Option<uuid::Uuid>,
     #[arg(long)]
     operation: Option<uuid::Uuid>,
-    #[arg(long)]
-    upload: Option<uuid::Uuid>,
+    #[arg(long, value_parser = upload_id)]
+    upload: Option<String>,
 }
 #[derive(Args)]
 struct StatusArgs {
@@ -135,8 +174,8 @@ struct RecoverArgs {
     #[command(flatten)]
     connection: config::ConnectionArgs,
     /// Original transfer UUID (recover through takeoffd by default)
-    #[arg(long)]
-    upload: uuid::Uuid,
+    #[arg(long, value_parser = upload_id)]
+    upload: String,
     /// Original operation UUID for direct Dash recovery with --manifest
     #[arg(long, requires = "manifest")]
     publication: Option<uuid::Uuid>,
@@ -212,13 +251,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     match Cli::parse().into_command() {
         Command::Target(command) => command.run(&cwd)?,
         Command::Push(args) => {
-            let resolved = args.resolve(&cwd)?;
-            if resolved.dry_run {
-                let summary = dry_run_directory(
-                    &resolved.directory,
-                    &resolved.url,
-                    &resolved.options,
-                )?;
+            let resolved = args.transfer.resolve(&cwd)?;
+            if args.dry_run {
+                let summary =
+                    dry_run_directory(&resolved.directory, &resolved.url, &resolved.options)?;
                 if resolved.json {
                     println!("{}", serde_json::to_string(&summary)?);
                 } else {
@@ -244,18 +280,56 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
-        Command::PrepareDeploy(args) => {
-            let c = args.resolve(&cwd)?;
-            deploy_client::prepare::prepare_deploy(&c.url, &c.site, &c.branch, &c.credentials)?;
+        Command::Upload(args) => {
+            let resolved = args.resolve(&cwd)?;
+            let id = deploy_client::upload_directory(
+                &resolved.directory,
+                &resolved.url,
+                &resolved.options,
+            )?;
+            if resolved.json {
+                println!("{}", serde_json::json!({ "upload_id": id }));
+            } else {
+                println!("{id}");
+            }
         }
-        Command::CdnUrl(args) => {
+        Command::Finalize(args) => {
             let c = args.connection.resolve(&cwd)?;
-            let cdn_base_url = deploy_client::prepare::cdn_url(
+            let summary = deploy_client::finalize_upload(
                 &c.url,
                 &c.site,
                 &c.branch,
+                &args.upload,
                 &c.credentials,
+                c.target.as_deref(),
             )?;
+            if args.json {
+                println!("{}", serde_json::to_string(&summary)?);
+            } else {
+                println!(
+                    "Published {} at {} (upload {}, operation {}, manifest {})",
+                    summary.branch,
+                    summary.url,
+                    summary.upload_id,
+                    summary.operation_id,
+                    summary.manifest_id
+                );
+            }
+        }
+        Command::PrepareDeploy(args) => {
+            let c = args.connection.resolve(&cwd)?;
+            let cdn =
+                deploy_client::prepare::prepare_deploy(&c.url, &c.site, &c.branch, &c.credentials)?;
+            if args.json {
+                println!("{}", serde_json::json!({ "cdn_url": cdn }));
+            } else {
+                println!("{cdn}");
+            }
+        }
+        Command::CdnUrl(args) => {
+            let c = args.connection.resolve(&cwd)?;
+            let cdn_base_url =
+                deploy_client::prepare::cdn_url(&c.url, &c.site, &c.branch, &c.credentials)?;
             if args.json {
                 #[derive(serde::Serialize)]
                 struct CdnUrlJson<'a> {
@@ -286,6 +360,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 &c.credentials,
                 c.target.as_deref(),
                 local_preview,
+                args.upload.as_deref(),
             )?;
             if let Some(warning) = &report.warning {
                 eprintln!("warning: {warning}");
@@ -308,6 +383,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     "{}",
                     format_remote_env("live website", report.status.live_website.as_ref())
                 );
+                if let Some(original) = report.status.outcome {
+                    println!(
+                        "Original upload {} on {}: {} ({})",
+                        original.upload_id, original.branch, original.result, original.state
+                    );
+                    if let Some(id) = original.operation_id {
+                        println!("Publication operation {id}");
+                    }
+                }
             }
         }
         Command::Releases(args) => {
@@ -327,7 +411,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     &c.url,
                     &c.site,
                     &c.branch,
-                    &upload.to_string(),
+                    &upload,
                     &c.credentials,
                     c.target.as_deref(),
                 )?)?;
@@ -358,7 +442,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     &operations::RecoveryRequest {
                         branch: &c.branch,
                         operation_id: &publication.to_string(),
-                        upload_id: &args.upload.to_string(),
+                        upload_id: &args.upload,
                         manifest_id: args.manifest.as_deref().expect("required manifest"),
                     },
                     &c.credentials,
@@ -369,7 +453,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     &c.url,
                     &c.site,
                     &c.branch,
-                    &args.upload.to_string(),
+                    &args.upload,
                     &c.credentials,
                     c.target.as_deref(),
                 )?)?;
@@ -415,6 +499,51 @@ mod tests {
     }
 
     #[test]
+    fn split_deployment_commands_require_their_own_inputs() {
+        let id = "ba8b34c1-5609-4b36-b707-410346acfaa0";
+        let Command::Upload(args) = parse(&[
+            "upload",
+            "dev",
+            "--branch",
+            "preview",
+            "--directory",
+            "dist",
+            "--checksum",
+            "--concurrency",
+            "8",
+            "--json",
+        ])
+        .unwrap()
+        .into_command() else {
+            panic!("expected upload")
+        };
+        assert_eq!(
+            args.positional.as_deref(),
+            Some(std::path::Path::new("dev"))
+        );
+        assert_eq!(
+            args.directory.as_deref(),
+            Some(std::path::Path::new("dist"))
+        );
+        assert_eq!(args.concurrency, 8);
+        assert!(args.checksum && args.json);
+        assert!(parse(&["upload", "--dry-run"]).is_err());
+        assert!(parse(&["finalize"]).is_err());
+        assert!(parse(&["finalize", "--upload", id, "--directory", "dist"]).is_err());
+        for command in ["finalize", "site-status", "status", "recover"] {
+            assert!(parse(&[command, "--upload", id]).is_ok());
+            for malformed in [
+                "invalid",
+                &id.to_uppercase(),
+                &id.replace('-', ""),
+                "00000000-0000-0000-0000-000000000000",
+            ] {
+                assert!(parse(&[command, "--upload", malformed]).is_err());
+            }
+        }
+    }
+
+    #[test]
     fn bare_root_dispatches_push() {
         assert!(matches!(
             parse(&[]).unwrap().into_command(),
@@ -442,6 +571,8 @@ mod tests {
         .into_command() else {
             panic!("root deployment flags must dispatch push");
         };
+        assert!(args.dry_run);
+        let args = args.transfer;
         let connection = args.connection;
         assert_eq!(connection.site.as_deref(), Some("example"));
         assert_eq!(connection.expect_site.as_deref(), Some("example"));
@@ -454,7 +585,6 @@ mod tests {
         );
         assert_eq!(connection.url.as_deref(), Some("https://dash.dev.example"));
         assert_eq!(args.cdn_prefix, ["media/"]);
-        assert!(args.dry_run);
         assert!(args.checksum);
         assert!(args.timings);
         assert!(args.json);
@@ -469,6 +599,7 @@ mod tests {
             let Command::Push(args) = parse(&values).unwrap().into_command() else {
                 panic!("source directory must dispatch push");
             };
+            let args = args.transfer;
             assert_eq!(
                 args.directory.or(args.positional).as_deref(),
                 Some(std::path::Path::new("output"))
@@ -543,7 +674,7 @@ mod tests {
             let Command::Recover(args) = parse(&values).unwrap().into_command() else {
                 panic!("recover must dispatch Recover");
             };
-            assert_eq!(args.upload.to_string(), id);
+            assert_eq!(args.upload, id);
             assert_eq!(args.publication, direct.then(|| operation.parse().unwrap()));
             assert_eq!(
                 args.manifest.as_deref(),
@@ -608,7 +739,7 @@ dev = "https://dev.example/site"
             let Command::Push(args) = parse(&values).unwrap().into_command() else {
                 panic!("expected push");
             };
-            args.resolve(cwd)
+            args.transfer.resolve(cwd)
         };
         let check = |values: &[&str], target: Option<&str>, directory: &str| {
             let push = resolve(values).unwrap();
@@ -698,7 +829,7 @@ dev = "https://dev.example/site"
             let Command::Push(args) = parse(&prefix).unwrap().into_command() else {
                 panic!("root and push must both dispatch push");
             };
-            let resolved = args.resolve(cwd.path()).unwrap();
+            let resolved = args.transfer.resolve(cwd.path()).unwrap();
             assert_eq!(resolved.url, "https://configured.example");
             assert_eq!(resolved.options.site, "configured");
             assert_eq!(resolved.options.branch, "preview");
@@ -720,7 +851,7 @@ dev = "https://dev.example/site"
             let Command::Push(args) = parse(&values).unwrap().into_command() else {
                 panic!("root and push flags must both dispatch push");
             };
-            let resolved = args.resolve(cwd.path()).unwrap();
+            let resolved = args.transfer.resolve(cwd.path()).unwrap();
             assert_eq!(resolved.url, "https://explicit.example");
             assert_eq!(resolved.options.site, "explicit");
             assert_eq!(resolved.options.branch, "main");

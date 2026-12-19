@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 const DEFAULT_URL: &str = "https://r2ware.dev";
 
 #[derive(Args, Default)]
-pub(super) struct PushArgs {
+pub(super) struct TransferArgs {
     /// Configured target name or source directory (use ./NAME to force a path)
     #[arg(value_name = "TARGET_OR_DIRECTORY")]
     pub positional: Option<PathBuf>,
@@ -27,16 +27,13 @@ pub(super) struct PushArgs {
     pub no_cdn: bool,
     #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u32).range(1..))]
     pub concurrency: u32,
-    /// Compare through takeoffd without creating an upload or publication
-    #[arg(long)]
-    pub dry_run: bool,
     /// Compute CDN asset and multipart SHA-256 checksums
     #[arg(long)]
     pub checksum: bool,
     /// Print per-phase timing breakdown and Server-Timing headers to stderr
     #[arg(long)]
     pub timings: bool,
-    /// Emit a single compact JSON object on stdout upon successful push
+    /// Emit a single compact JSON object on success
     #[arg(long)]
     pub json: bool,
 }
@@ -346,10 +343,9 @@ pub(super) struct Resolved {
     pub directory: PathBuf,
     pub url: String,
     pub options: PushOptions,
-    pub dry_run: bool,
     pub json: bool,
 }
-impl PushArgs {
+impl TransferArgs {
     fn resolve_positional(&mut self, cwd: &Path, project: &Project) -> Result<(), String> {
         let Some(arg) = self.positional.take() else {
             return Ok(());
@@ -426,7 +422,6 @@ impl PushArgs {
                 target: connection.target,
                 timings: self.timings,
             },
-            dry_run: self.dry_run,
             json: self.json,
         })
     }
@@ -440,7 +435,7 @@ mod tests {
     #[derive(Parser)]
     struct Cli {
         #[command(flatten)]
-        args: PushArgs,
+        args: TransferArgs,
     }
 
     #[derive(Parser)]
@@ -449,7 +444,7 @@ mod tests {
         args: ConnectionArgs,
     }
 
-    fn args(values: &[&str]) -> PushArgs {
+    fn args(values: &[&str]) -> TransferArgs {
         Cli::try_parse_from(std::iter::once("push").chain(values.iter().copied()))
             .unwrap()
             .args
