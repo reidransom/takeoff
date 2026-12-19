@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 deploy-core = { path = "../deploy-core" }
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 clap = { version = "4", features = ["derive"] }
 axum = "0.8"
 http-body-util = "0.1"

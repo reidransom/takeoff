@@ -4,6 +4,7 @@ use crate::{
     validate_digest, validate_relative_path, validate_site, PathError, MAX_SITE_FILE_BYTES,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const PUBLISH_INTENT: &str = "x-r2ware-publish-intent";
@@ -11,6 +12,8 @@ pub const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Action {
+    Plan,
+    Create,
     Inspect,
     Upload,
     Publish,
@@ -46,16 +49,98 @@ pub struct UploadRequest {
 pub struct StoragePolicy {
     pub environment: String,
     pub cdn_base_url: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
     pub bucket_key_prefix: Option<String>,
 }
+
+/// Match Dash's website_protocol.fingerprint on the complete effective policy.
+/// Sorted ASCII keys and compact JSON preserve the literal UTF-8 string values.
+pub fn policy_fingerprint(policy: &StoragePolicy) -> String {
+    let mut value = serde_json::to_value(policy).expect("typed storage policy");
+    value.sort_all_objects();
+    format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&value).expect("typed storage policy"))
+    )
+}
+
+/// Omission is allowed for optional fields. An explicit null is not.
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuthorizationRequest {
     pub version: u64,
     pub action: Action,
     pub branch: String,
-    pub deploy_id: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub upload_id: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub expected_generation: Option<u64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub policy_fingerprint: Option<String>,
+}
+impl AuthorizationRequest {
+    pub fn plan(branch: &str) -> Self {
+        Self {
+            version: 1,
+            action: Action::Plan,
+            branch: branch.into(),
+            upload_id: None,
+            expected_generation: None,
+            policy_fingerprint: None,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), PathError> {
+        crate::validate_branch(&self.branch)?;
+        if self.version != 1
+            || self
+                .upload_id
+                .as_deref()
+                .is_some_and(|id| !crate::publication::canonical_uuid(id))
+        {
+            return Err(PathError("invalid transfer authorization request"));
+        }
+        match (
+            self.action,
+            &self.upload_id,
+            self.expected_generation,
+            &self.policy_fingerprint,
+        ) {
+            (Action::Plan, None, None, None) => Ok(()),
+            (Action::Create, Some(_), Some(n), Some(digest)) if n <= MAX_SAFE_INTEGER => {
+                validate_digest(digest)
+            }
+            (
+                Action::Inspect | Action::Upload | Action::Publish | Action::Recover,
+                Some(_),
+                None,
+                None,
+            ) => Ok(()),
+            _ => Err(PathError("invalid transfer authorization fields")),
+        }
+    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -66,22 +151,29 @@ pub struct Authorization {
     pub website: String,
     pub branch: String,
     pub action: Action,
-    pub deploy_id: String,
+    #[serde(deserialize_with = "required_nullable")]
+    pub upload_id: Option<String>,
+    #[serde(deserialize_with = "required_nullable")]
+    pub grant_id: Option<String>,
     pub expected_generation: u64,
     #[serde(deserialize_with = "required_nullable")]
     pub token_expires_at: Option<String>,
     pub storage_policy: StoragePolicy,
+    pub policy_fingerprint: String,
 }
-fn required_nullable<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+pub fn required_nullable<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<String>, D::Error> {
     Option::<String>::deserialize(d)
 }
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BoundaryManifest {
     pub version: u64,
     pub site: String,
     pub branch: String,
-    pub deploy_id: String,
+    pub upload_id: String,
     pub files: Vec<BoundaryFile>,
     pub private_files: Vec<BoundaryFile>,
     pub assets: Vec<String>,
@@ -185,12 +277,12 @@ pub fn validate_upload(site: &str, request: &mut UploadRequest) -> Result<u64, P
     request.cdn_blobs.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(bytes)
 }
-pub fn upload_manifest(site: &str, deploy_id: &str, request: &UploadRequest) -> BoundaryManifest {
+pub fn upload_manifest(site: &str, upload_id: &str, request: &UploadRequest) -> BoundaryManifest {
     BoundaryManifest {
         version: 1,
         site: site.into(),
         branch: request.branch.clone(),
-        deploy_id: deploy_id.into(),
+        upload_id: upload_id.into(),
         files: request
             .files
             .iter()
