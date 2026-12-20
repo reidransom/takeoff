@@ -180,7 +180,7 @@ impl Dash {
                     serde_json::from_slice(&bytes).map_err(|_| Error::unavailable())?;
                 decision
                     .validate_for(
-                        &request.site,
+                        &request.owner,
                         &request.artifact,
                         &request.version,
                         &request.publish_last,
@@ -197,9 +197,9 @@ impl Dash {
             )),
             StatusCode::NOT_FOUND => Err(Error::new(
                 StatusCode::NOT_FOUND,
-                "website_not_found",
+                "owner_not_found",
                 "authorization",
-                "Website not found",
+                "Artifact owner not found",
             )),
             StatusCode::CONFLICT => Err(Error::new(
                 StatusCode::CONFLICT,

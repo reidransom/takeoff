@@ -203,6 +203,41 @@ where
 }
 
 #[derive(Args, Default)]
+pub(super) struct ArtifactConnectionArgs {
+    /// Takeoff service origin or API URL (defaults to https://r2ware.dev)
+    #[arg(long)]
+    pub url: Option<String>,
+    /// Named target in ./project.toml (defaults to "default")
+    #[arg(long)]
+    pub target: Option<String>,
+    /// Read the API token from this variable, overriding api_key_env and TAKEOFF_API_TOKEN
+    #[arg(long, value_name = "NAME")]
+    pub api_key_env: Option<String>,
+}
+
+pub(super) struct ArtifactConnection {
+    pub url: String,
+    pub credentials: CredentialSource,
+}
+
+impl ArtifactConnectionArgs {
+    pub fn resolve(self, cwd: &Path) -> Result<ArtifactConnection, String> {
+        let config = load_project(cwd)?.select(self.target.as_deref())?;
+        Ok(ArtifactConnection {
+            url: self
+                .url
+                .or(config.url)
+                .unwrap_or_else(|| DEFAULT_URL.into()),
+            credentials: self
+                .api_key_env
+                .or(config.api_key_env)
+                .map(CredentialSource::Environment)
+                .unwrap_or_default(),
+        })
+    }
+}
+
+#[derive(Args, Default)]
 pub(super) struct ConnectionArgs {
     /// Takeoff service origin or API URL (defaults to https://r2ware.dev)
     #[arg(long)]

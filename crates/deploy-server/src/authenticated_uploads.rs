@@ -202,7 +202,7 @@ pub fn router(state: Arc<Boundary>, max_manifest_bytes: usize) -> Router {
         .layer(axum::extract::DefaultBodyLimit::max(max_manifest_bytes));
     let artifacts = Router::new()
         .route(
-            "/v1/artifacts/{name}/{version}",
+            "/v1/artifacts/{owner}/{name}/{version}",
             post(crate::artifact_publish::publish),
         )
         .layer(axum::extract::DefaultBodyLimit::max(

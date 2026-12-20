@@ -76,6 +76,12 @@ fn digest_changes_when_any_bound_field_changes() {
 
 #[test]
 fn rejects_unsafe_paths_versions_duplicates_and_unknown_fields() {
+    for bad_owner in ["", "_manifests", ".reid", "Reid", "reid_1", "a/b", "-reid", "reid-"] {
+        assert!(validate_artifact_owner(bad_owner).is_err(), "{bad_owner}");
+    }
+    assert!(validate_artifact_owner("reid").is_ok());
+    assert!(validate_artifact_owner("r2-ware").is_ok());
+
     for bad_version in ["1.0.0", "v1.0", "v1.0.0-rc1", "v1.0.0/../../x", "v1..0", ""] {
         assert!(validate_artifact_version(bad_version).is_err(), "{bad_version}");
     }
@@ -146,31 +152,37 @@ fn bundle_round_trip_and_tamper_detection() {
 #[test]
 fn decision_validates_destination_boundaries() {
     let decision = ArtifactAuthDecision {
-        site: "pfly".into(),
+        owner: "reid".into(),
         artifact: "pfly-theme".into(),
-        version: "v1.0.1".into(),
-        prefix: "pfly-theme/v1.0.1/".into(),
-        manifest_key: "_manifests/pfly-theme/v1.0.1.json".into(),
-        public_base_url: "https://themes.r2ware.dev/".into(),
+        version: "v1.1.0".into(),
+        prefix: "reid/pfly-theme/v1.1.0/".into(),
+        manifest_key: "_manifests/reid/pfly-theme/v1.1.0.json".into(),
+        public_base_url: "https://pkg.pfly.dev/".into(),
         publish_last: "theme.tar.gz".into(),
     };
     decision
-        .validate_for("pfly", "pfly-theme", "v1.0.1", "theme.tar.gz")
+        .validate_for("reid", "pfly-theme", "v1.1.0", "theme.tar.gz")
         .unwrap();
     assert_eq!(
         decision.release_url(),
-        "https://themes.r2ware.dev/pfly-theme/v1.0.1/"
+        "https://pkg.pfly.dev/reid/pfly-theme/v1.1.0/"
     );
 
+    let mut bad_owner = decision.clone();
+    bad_owner.owner = "other".into();
+    assert!(bad_owner
+        .validate_for("reid", "pfly-theme", "v1.1.0", "theme.tar.gz")
+        .is_err());
+
     let mut bad_manifest = decision.clone();
-    bad_manifest.manifest_key = "pfly-theme/v1.0.1/manifest.json".into();
+    bad_manifest.manifest_key = "reid/pfly-theme/v1.1.0/manifest.json".into();
     assert!(bad_manifest
-        .validate_for("pfly", "pfly-theme", "v1.0.1", "theme.tar.gz")
+        .validate_for("reid", "pfly-theme", "v1.1.0", "theme.tar.gz")
         .is_err());
 
     let mut bad_url = decision;
-    bad_url.public_base_url = "http://themes.r2ware.dev/".into();
+    bad_url.public_base_url = "http://pkg.pfly.dev/".into();
     assert!(bad_url
-        .validate_for("pfly", "pfly-theme", "v1.0.1", "theme.tar.gz")
+        .validate_for("reid", "pfly-theme", "v1.1.0", "theme.tar.gz")
         .is_err());
 }

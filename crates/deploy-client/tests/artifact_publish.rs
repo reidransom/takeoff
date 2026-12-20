@@ -47,7 +47,7 @@ fn start_cdn(
                 );
             }
             hits_clone.fetch_add(1, Ordering::SeqCst);
-            let rel = path.strip_prefix("/pfly-theme/v1.0.1/").unwrap_or("");
+            let rel = path.strip_prefix("/reid/pfly-theme/v1.1.0/").unwrap_or("");
             if fault == "redirect" && rel == "assets/themes/index.json" {
                 let _ = write!(
                     stream,
@@ -120,13 +120,16 @@ fn start_daemon(
                 headers.get("authorization").map(String::as_str),
                 Some(format!("Bearer {TOKEN}").as_str())
             );
-            assert_eq!(headers.get("x-takeoff-site").map(String::as_str), Some("pfly"));
+            assert!(
+                !headers.contains_key("x-takeoff-site"),
+                "owner-scoped artifact publish must not send x-takeoff-site"
+            );
             assert_eq!(
                 headers.get("content-type").map(String::as_str),
                 Some(ARTIFACT_BUNDLE_CONTENT_TYPE)
             );
             let (manifest, _bodies) = decode_bundle(&body).unwrap();
-            let release_url = format!("{cdn_origin}/pfly-theme/v1.0.1/");
+            let release_url = format!("{cdn_origin}/reid/pfly-theme/v1.1.0/");
             if already_published {
                 let payload = json!({
                     "version": 1,
@@ -145,8 +148,9 @@ fn start_daemon(
                 );
             } else {
                 let payload = serde_json::to_string(&ArtifactPublishResponse {
+                    owner: "reid".into(),
                     artifact: "pfly-theme".into(),
-                    version: "v1.0.1".into(),
+                    version: "v1.1.0".into(),
                     url: release_url,
                     publish_last: manifest.publish_last,
                     files: manifest.files,
@@ -167,9 +171,7 @@ fn prepare_project(daemon_origin: &str) -> (tempfile::TempDir, BTreeMap<String, 
     let dir = tempfile::tempdir().unwrap();
     fs::write(
         dir.path().join("project.toml"),
-        format!(
-            "[takeoff.default]\nurl = \"{daemon_origin}\"\nsite = \"pfly\"\ndirectory = \"./_site\"\n"
-        ),
+        format!("[takeoff.default]\nurl = \"{daemon_origin}\"\n"),
     )
     .unwrap();
     let release = dir.path().join("candidate");
@@ -240,8 +242,8 @@ fn publishes_verifies_public_urls_and_keeps_targets_website_only() {
         &[
             "artifact",
             "publish",
-            "pfly-theme",
-            "v1.0.1",
+            "reid/pfly-theme",
+            "v1.1.0",
             "candidate",
             "--publish-last",
             "theme.tar.gz",
@@ -250,31 +252,38 @@ fn publishes_verifies_public_urls_and_keeps_targets_website_only() {
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(
         String::from_utf8_lossy(&out.stdout).trim(),
-        format!("{cdn_origin}/pfly-theme/v1.0.1/")
+        format!("{cdn_origin}/reid/pfly-theme/v1.1.0/")
     );
     assert_eq!(
         seen.lock().unwrap().as_slice(),
-        &["POST /v1/artifacts/pfly-theme/v1.0.1 HTTP/1.1"]
+        &["POST /v1/artifacts/reid/pfly-theme/v1.1.0 HTTP/1.1"]
     );
     assert_eq!(cdn_hits.load(Ordering::SeqCst), 3);
 
-    // Invalid version makes zero network requests.
-    let bad = run_takeoff(
-        project.path(),
-        &[
-            "artifact",
-            "publish",
-            "pfly-theme",
-            "1.0.1",
-            "candidate",
-            "--publish-last",
-            "theme.tar.gz",
-        ],
-    );
-    assert!(!bad.status.success());
+    // Invalid package spec or version makes zero network requests.
+    for (pkg, ver) in [
+        ("pfly-theme", "v1.1.0"),
+        ("a/b/c", "v1.1.0"),
+        ("_manifests/pfly-theme", "v1.1.0"),
+        ("reid/pfly-theme", "1.1.0"),
+    ] {
+        let bad = run_takeoff(
+            project.path(),
+            &[
+                "artifact",
+                "publish",
+                pkg,
+                ver,
+                "candidate",
+                "--publish-last",
+                "theme.tar.gz",
+            ],
+        );
+        assert!(!bad.status.success(), "expected failure for {pkg} {ver}");
+    }
     assert_eq!(seen.lock().unwrap().len(), 1);
 
-    // `takeoff target list` lists only website targets.
+    // `takeoff target list` lists configured targets.
     let targets = run_takeoff(project.path(), &["target", "list"]);
     assert!(targets.status.success());
     assert!(String::from_utf8_lossy(&targets.stdout).contains("default"));
@@ -292,8 +301,8 @@ fn surfaces_already_published_url_and_fails_on_cdn_faults() {
             &[
                 "artifact",
                 "publish",
-                "pfly-theme",
-                "v1.0.1",
+                "reid/pfly-theme",
+                "v1.1.0",
                 "candidate",
                 "--publish-last",
                 "theme.tar.gz",
@@ -312,8 +321,8 @@ fn surfaces_already_published_url_and_fails_on_cdn_faults() {
         &[
             "artifact",
             "publish",
-            "pfly-theme",
-            "v1.0.1",
+            "reid/pfly-theme",
+            "v1.1.0",
             "candidate",
             "--publish-last",
             "theme.tar.gz",
@@ -322,6 +331,7 @@ fn surfaces_already_published_url_and_fails_on_cdn_faults() {
     assert!(!out.status.success());
     assert!(out.stdout.is_empty());
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains(&format!("{cdn_origin}/pfly-theme/v1.0.1/"))
+        String::from_utf8_lossy(&out.stderr)
+            .contains(&format!("{cdn_origin}/reid/pfly-theme/v1.1.0/"))
     );
 }

@@ -5,11 +5,11 @@ use crate::{
 };
 use deploy_core::{
     artifact::{
-        encode_bundle, validate_artifact_name, validate_artifact_path, validate_artifact_version,
-        ArtifactFile, ArtifactManifest, ArtifactPublishResponse, ARTIFACT_BUNDLE_CONTENT_TYPE,
-        MAX_ARTIFACT_FILE_BYTES,
+        encode_bundle, validate_artifact_name, validate_artifact_owner, validate_artifact_path,
+        validate_artifact_version, ArtifactFile, ArtifactManifest, ArtifactPublishResponse,
+        ARTIFACT_BUNDLE_CONTENT_TYPE, MAX_ARTIFACT_FILE_BYTES,
     },
-    encode_path, validate_site,
+    encode_path,
 };
 use reqwest::StatusCode;
 use sha2::{Digest, Sha256};
@@ -21,11 +21,29 @@ use std::{
 
 #[derive(Debug)]
 pub struct ArtifactPublishOptions {
-    pub site: String,
+    pub owner: String,
     pub artifact: String,
     pub version: String,
     pub publish_last: String,
     pub credentials: CredentialSource,
+}
+
+pub fn parse_artifact_spec(spec: &str) -> Result<(String, String), PushError> {
+    let Some((owner, artifact)) = spec.split_once('/') else {
+        return Err(PushError::new(
+            "package",
+            "expected <owner>/<name> (for example, reid/pfly-theme)",
+        ));
+    };
+    if artifact.contains('/') {
+        return Err(PushError::new(
+            "package",
+            "expected <owner>/<name> (for example, reid/pfly-theme)",
+        ));
+    }
+    validate_artifact_owner(owner).map_err(|e| PushError::new("owner", e))?;
+    validate_artifact_name(artifact).map_err(|e| PushError::new("artifact", e))?;
+    Ok((owner.to_owned(), artifact.to_owned()))
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -151,7 +169,7 @@ pub fn publish_artifact(
     base_url: &str,
     options: &ArtifactPublishOptions,
 ) -> Result<ArtifactPublishResponse, PushError> {
-    validate_site(&options.site).map_err(|e| PushError::new("site", e))?;
+    validate_artifact_owner(&options.owner).map_err(|e| PushError::new("owner", e))?;
     validate_artifact_name(&options.artifact).map_err(|e| PushError::new("artifact", e))?;
     validate_artifact_version(&options.version).map_err(|e| PushError::new("version", e))?;
     validate_artifact_path(&options.publish_last).map_err(|e| PushError::new("publish_last", e))?;
@@ -169,11 +187,13 @@ pub fn publish_artifact(
 
     let token = options.credentials.token()?;
     let client = endpoint::client()?;
-    let url = format!("{origin}/v1/artifacts/{}/{}", options.artifact, options.version);
+    let url = format!(
+        "{origin}/v1/artifacts/{}/{}/{}",
+        options.owner, options.artifact, options.version
+    );
     let response = client
         .post(&url)
         .bearer_auth(&token)
-        .header("x-takeoff-site", &options.site)
         .header("content-type", ARTIFACT_BUNDLE_CONTENT_TYPE)
         .body(bundle)
         .send()
@@ -193,7 +213,12 @@ pub fn publish_artifact(
     let reply: ArtifactPublishResponse = serde_json::from_slice(&raw)
         .map_err(|_| PushError::new("takeoffd", "invalid artifact publish response"))?;
     reply
-        .validate_for(&options.artifact, &options.version, &options.publish_last)
+        .validate_for(
+            &options.owner,
+            &options.artifact,
+            &options.version,
+            &options.publish_last,
+        )
         .map_err(|e| PushError::new("takeoffd", e))?;
     if reply.files != manifest.files {
         return Err(PushError::new(

@@ -111,8 +111,8 @@ enum ArtifactCommand {
 }
 #[derive(Args)]
 struct ArtifactPublishArgs {
-    /// Artifact namespace (for example, pfly-theme)
-    name: String,
+    /// Owner-scoped artifact package (for example, reid/pfly-theme)
+    package: String,
     /// Release version (vMAJOR.MINOR.PATCH)
     version: String,
     /// Prepared local directory to publish
@@ -121,7 +121,7 @@ struct ArtifactPublishArgs {
     #[arg(long)]
     publish_last: String,
     #[command(flatten)]
-    connection: config::ConnectionArgs,
+    connection: config::ArtifactConnectionArgs,
 }
 #[derive(Args)]
 struct PushArgs {
@@ -273,13 +273,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     match Cli::parse().into_command() {
         Command::Target(command) => command.run(&cwd)?,
         Command::Artifact(ArtifactCommand::Publish(args)) => {
-            let c = args.connection.resolve_optional_branch(&cwd)?;
+            let (owner, artifact) = deploy_client::artifact::parse_artifact_spec(&args.package)?;
+            let c = args.connection.resolve(&cwd)?;
             let summary = deploy_client::artifact::publish_artifact(
                 &args.directory,
                 &c.url,
                 &deploy_client::artifact::ArtifactPublishOptions {
-                    site: c.site,
-                    artifact: args.name,
+                    owner,
+                    artifact,
                     version: args.version,
                     publish_last: args.publish_last,
                     credentials: c.credentials,

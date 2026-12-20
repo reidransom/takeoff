@@ -11,13 +11,10 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use deploy_core::{
-    artifact::{
-        decode_bundle, validate_artifact_name, validate_artifact_version, ArtifactAuthRequest,
-        ArtifactFile, ArtifactManifest, ArtifactPublishResponse, ARTIFACT_BUNDLE_CONTENT_TYPE,
-        IMMUTABLE_CACHE_CONTROL, MAX_ARTIFACT_MANIFEST_BYTES,
-    },
-    validate_site,
+use deploy_core::artifact::{
+    decode_bundle, validate_artifact_name, validate_artifact_owner, validate_artifact_version,
+    ArtifactAuthRequest, ArtifactFile, ArtifactManifest, ArtifactPublishResponse,
+    ARTIFACT_BUNDLE_CONTENT_TYPE, IMMUTABLE_CACHE_CONTROL, MAX_ARTIFACT_MANIFEST_BYTES,
 };
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -51,19 +48,6 @@ fn unconfigured() -> Error {
     )
 }
 
-fn site_header(headers: &HeaderMap) -> Result<String> {
-    let mut values = headers.get_all("x-takeoff-site").iter();
-    let Some(first) = values.next() else {
-        return Err(Error::invalid());
-    };
-    if values.next().is_some() {
-        return Err(Error::invalid());
-    }
-    let site = first.to_str().map_err(|_| Error::invalid())?;
-    validate_site(site).map_err(|_| Error::invalid())?;
-    Ok(site.to_owned())
-}
-
 fn verify_stored(bytes: &[u8], expected: &ArtifactFile) -> Result<()> {
     if bytes.len() as u64 != expected.size || sha256_hex(bytes) != expected.sha256 {
         return Err(artifact_conflict(
@@ -76,7 +60,7 @@ fn verify_stored(bytes: &[u8], expected: &ArtifactFile) -> Result<()> {
 
 pub async fn publish(
     State(state): State<Arc<Boundary>>,
-    Path((name, version)): Path<(String, String)>,
+    Path((owner, name, version)): Path<(String, String, String)>,
     uri: Uri,
     headers: HeaderMap,
     body: std::result::Result<Bytes, axum::extract::rejection::BytesRejection>,
@@ -93,15 +77,15 @@ pub async fn publish(
     {
         return Err(Error::invalid());
     }
+    validate_artifact_owner(&owner).map_err(|_| Error::invalid())?;
     validate_artifact_name(&name).map_err(|_| Error::invalid())?;
     validate_artifact_version(&version).map_err(|_| Error::invalid())?;
-    let site = site_header(&headers)?;
 
     let raw = body.map_err(|_| Error::limit())?;
     let (manifest, bodies) = decode_bundle(&raw).map_err(|_| Error::invalid())?;
 
     let auth_request = ArtifactAuthRequest {
-        site,
+        owner: owner.clone(),
         artifact: name.clone(),
         version: version.clone(),
         publish_last: manifest.publish_last.clone(),
@@ -243,6 +227,7 @@ pub async fn publish(
     }
 
     let response = ArtifactPublishResponse {
+        owner,
         artifact: name,
         version,
         url: release_url,
@@ -422,12 +407,15 @@ mod tests {
                             return (StatusCode::CONFLICT, Json(serde_json::json!({})));
                         }
                         let decision = ArtifactAuthDecision {
-                            site: req.site,
+                            owner: req.owner.clone(),
                             artifact: req.artifact.clone(),
                             version: req.version.clone(),
-                            prefix: format!("{}/{}/", req.artifact, req.version),
-                            manifest_key: format!("_manifests/{}/{}.json", req.artifact, req.version),
-                            public_base_url: "https://themes.fixture.invalid/".into(),
+                            prefix: format!("{}/{}/{}/", req.owner, req.artifact, req.version),
+                            manifest_key: format!(
+                                "_manifests/{}/{}/{}.json",
+                                req.owner, req.artifact, req.version
+                            ),
+                            public_base_url: "https://pkg.fixture.invalid/".into(),
                             publish_last: req.publish_last,
                         };
                         (StatusCode::OK, Json(serde_json::to_value(decision).unwrap()))
@@ -492,7 +480,7 @@ mod tests {
     #[tokio::test]
     async fn resumes_after_interruption_writes_marker_last_and_rejects_repeat_and_conflicts() {
         let r2_state = Arc::new(Mutex::new(R2Fixture {
-            fail_on_key: Some("pfly-theme/v1.0.1/assets/themes/index.json".into()),
+            fail_on_key: Some("reid/pfly-theme/v1.1.0/assets/themes/index.json".into()),
             page_size: 1,
             ..Default::default()
         }));
@@ -518,9 +506,8 @@ mod tests {
 
         // First attempt fails halfway after uploading manifest + assets/other/index.json.
         let first = client
-            .post(format!("{origin}/v1/artifacts/pfly-theme/v1.0.1"))
+            .post(format!("{origin}/v1/artifacts/reid/pfly-theme/v1.1.0"))
             .bearer_auth("owner-token")
-            .header("x-takeoff-site", "pfly")
             .header("content-type", ARTIFACT_BUNDLE_CONTENT_TYPE)
             .body(bundle.clone())
             .send()
@@ -529,9 +516,9 @@ mod tests {
         assert_eq!(first.status(), StatusCode::SERVICE_UNAVAILABLE);
         {
             let guard = r2_state.lock().unwrap();
-            assert!(guard.objects.contains_key("_manifests/pfly-theme/v1.0.1.json"));
-            assert!(guard.objects.contains_key("pfly-theme/v1.0.1/assets/other/index.json"));
-            assert!(!guard.objects.contains_key("pfly-theme/v1.0.1/theme.tar.gz"));
+            assert!(guard.objects.contains_key("_manifests/reid/pfly-theme/v1.1.0.json"));
+            assert!(guard.objects.contains_key("reid/pfly-theme/v1.1.0/assets/other/index.json"));
+            assert!(!guard.objects.contains_key("reid/pfly-theme/v1.1.0/theme.tar.gz"));
         }
 
         // Restart daemon; a competing inventory must fail with 409 and zero writes.
@@ -547,9 +534,8 @@ mod tests {
         );
         let puts_before = r2_state.lock().unwrap().put_order.len();
         let conflict = client
-            .post(format!("{origin2}/v1/artifacts/pfly-theme/v1.0.1"))
+            .post(format!("{origin2}/v1/artifacts/reid/pfly-theme/v1.1.0"))
             .bearer_auth("owner-token")
-            .header("x-takeoff-site", "pfly")
             .header("content-type", ARTIFACT_BUNDLE_CONTENT_TYPE)
             .body(competing)
             .send()
@@ -560,9 +546,8 @@ mod tests {
 
         // Resume with the original bundle: only the missing asset and marker are written, marker last.
         let resumed = client
-            .post(format!("{origin2}/v1/artifacts/pfly-theme/v1.0.1"))
+            .post(format!("{origin2}/v1/artifacts/reid/pfly-theme/v1.1.0"))
             .bearer_auth("owner-token")
-            .header("x-takeoff-site", "pfly")
             .header("content-type", ARTIFACT_BUNDLE_CONTENT_TYPE)
             .body(bundle.clone())
             .send()
@@ -570,23 +555,23 @@ mod tests {
             .unwrap();
         assert_eq!(resumed.status(), StatusCode::OK);
         let reply: ArtifactPublishResponse = resumed.json().await.unwrap();
-        assert_eq!(reply.url, "https://themes.fixture.invalid/pfly-theme/v1.0.1/");
+        assert_eq!(reply.owner, "reid");
+        assert_eq!(reply.url, "https://pkg.fixture.invalid/reid/pfly-theme/v1.1.0/");
         assert_eq!(
             r2_state.lock().unwrap().put_order,
             vec![
-                "_manifests/pfly-theme/v1.0.1.json",
-                "pfly-theme/v1.0.1/assets/other/index.json",
-                "pfly-theme/v1.0.1/assets/themes/index.json",
-                "pfly-theme/v1.0.1/theme.tar.gz",
+                "_manifests/reid/pfly-theme/v1.1.0.json",
+                "reid/pfly-theme/v1.1.0/assets/other/index.json",
+                "reid/pfly-theme/v1.1.0/assets/themes/index.json",
+                "reid/pfly-theme/v1.1.0/theme.tar.gz",
             ]
         );
 
         // Repeat publication returns 409 with release URL and zero writes.
         let puts_after = r2_state.lock().unwrap().put_order.len();
         let repeat = client
-            .post(format!("{origin2}/v1/artifacts/pfly-theme/v1.0.1"))
+            .post(format!("{origin2}/v1/artifacts/reid/pfly-theme/v1.1.0"))
             .bearer_auth("owner-token")
-            .header("x-takeoff-site", "pfly")
             .header("content-type", ARTIFACT_BUNDLE_CONTENT_TYPE)
             .body(bundle)
             .send()
@@ -597,7 +582,7 @@ mod tests {
         assert_eq!(body["error"]["code"], "artifact_already_published");
         assert_eq!(
             body["error"]["details"]["url"],
-            "https://themes.fixture.invalid/pfly-theme/v1.0.1/"
+            "https://pkg.fixture.invalid/reid/pfly-theme/v1.1.0/"
         );
         assert_eq!(r2_state.lock().unwrap().put_order.len(), puts_after);
     }
@@ -628,9 +613,8 @@ mod tests {
         let (origin_no_r2, _d0, _h0) = spawn_daemon(&dash_origin, None).await;
         let client = reqwest::Client::new();
         let resp = client
-            .post(format!("{origin_no_r2}/v1/artifacts/pfly-theme/v1.0.2"))
+            .post(format!("{origin_no_r2}/v1/artifacts/reid/pfly-theme/v1.1.1"))
             .bearer_auth("owner-token")
-            .header("x-takeoff-site", "pfly")
             .header("content-type", ARTIFACT_BUNDLE_CONTENT_TYPE)
             .body(bundle.clone())
             .send()
@@ -641,32 +625,30 @@ mod tests {
         // Unknown key on a later listing page blocks publication with zero asset writes.
         {
             let mut guard = r2_state.lock().unwrap();
-            guard.objects.insert("pfly-theme/v1.0.2/assets/pfly.css".into(), b"body{}".to_vec());
-            guard.objects.insert("pfly-theme/v1.0.2/assets/stray.js".into(), b"stray".to_vec());
+            guard.objects.insert("reid/pfly-theme/v1.1.1/assets/pfly.css".into(), b"body{}".to_vec());
+            guard.objects.insert("reid/pfly-theme/v1.1.1/assets/stray.js".into(), b"stray".to_vec());
         }
         let (origin, _d1, _h1) = spawn_daemon(&dash_origin, Some(r2.clone())).await;
         let stray_resp = client
-            .post(format!("{origin}/v1/artifacts/pfly-theme/v1.0.2"))
+            .post(format!("{origin}/v1/artifacts/reid/pfly-theme/v1.1.1"))
             .bearer_auth("owner-token")
-            .header("x-takeoff-site", "pfly")
             .header("content-type", ARTIFACT_BUNDLE_CONTENT_TYPE)
             .body(bundle.clone())
             .send()
             .await
             .unwrap();
         assert_eq!(stray_resp.status(), StatusCode::CONFLICT);
-        assert!(!r2_state.lock().unwrap().objects.contains_key("pfly-theme/v1.0.2/theme.tar.gz"));
+        assert!(!r2_state.lock().unwrap().objects.contains_key("reid/pfly-theme/v1.1.1/theme.tar.gz"));
 
         // Corrupted existing asset blocks publication without overwriting.
         {
             let mut guard = r2_state.lock().unwrap();
             guard.objects.clear();
-            guard.objects.insert("pfly-theme/v1.0.3/assets/pfly.css".into(), b"CORRUPT".to_vec());
+            guard.objects.insert("reid/pfly-theme/v1.1.2/assets/pfly.css".into(), b"CORRUPT".to_vec());
         }
         let corrupt_resp = client
-            .post(format!("{origin}/v1/artifacts/pfly-theme/v1.0.3"))
+            .post(format!("{origin}/v1/artifacts/reid/pfly-theme/v1.1.2"))
             .bearer_auth("owner-token")
-            .header("x-takeoff-site", "pfly")
             .header("content-type", ARTIFACT_BUNDLE_CONTENT_TYPE)
             .body(bundle)
             .send()
@@ -674,9 +656,9 @@ mod tests {
             .unwrap();
         assert_eq!(corrupt_resp.status(), StatusCode::CONFLICT);
         assert_eq!(
-            r2_state.lock().unwrap().objects["pfly-theme/v1.0.3/assets/pfly.css"],
+            r2_state.lock().unwrap().objects["reid/pfly-theme/v1.1.2/assets/pfly.css"],
             b"CORRUPT"
         );
-        assert!(!r2_state.lock().unwrap().objects.contains_key("pfly-theme/v1.0.3/theme.tar.gz"));
+        assert!(!r2_state.lock().unwrap().objects.contains_key("reid/pfly-theme/v1.1.2/theme.tar.gz"));
     }
 }

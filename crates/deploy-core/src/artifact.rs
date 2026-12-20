@@ -1,5 +1,5 @@
 //! Immutable versioned artifact wire contract and binary bundle codec.
-use crate::{validate_digest, validate_relative_path, validate_site, PathError};
+use crate::{validate_digest, validate_relative_path, PathError};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -11,6 +11,22 @@ pub const MAX_ARTIFACT_MANIFEST_BYTES: usize = 1024 * 1024;
 pub const MAX_ARTIFACT_FILES: usize = 4096;
 pub const ARTIFACT_BUNDLE_CONTENT_TYPE: &str = "application/vnd.takeoff.artifact-bundle";
 pub const IMMUTABLE_CACHE_CONTROL: &str = "public,max-age=31536000,immutable";
+
+pub fn validate_artifact_owner(owner: &str) -> Result<&str, PathError> {
+    let bytes = owner.as_bytes();
+    if bytes.is_empty()
+        || bytes.len() > 64
+        || !(bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        || !(bytes[bytes.len() - 1].is_ascii_lowercase()
+            || bytes[bytes.len() - 1].is_ascii_digit())
+        || !bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+    {
+        return Err(PathError("invalid artifact owner"));
+    }
+    Ok(owner)
+}
 
 pub fn validate_artifact_name(name: &str) -> Result<&str, PathError> {
     let bytes = name.as_bytes();
@@ -261,7 +277,7 @@ impl ArtifactManifest {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ArtifactAuthRequest {
-    pub site: String,
+    pub owner: String,
     pub artifact: String,
     pub version: String,
     pub publish_last: String,
@@ -269,7 +285,7 @@ pub struct ArtifactAuthRequest {
 
 impl ArtifactAuthRequest {
     pub fn validate(&self) -> Result<(), PathError> {
-        validate_site(&self.site)?;
+        validate_artifact_owner(&self.owner)?;
         validate_artifact_name(&self.artifact)?;
         validate_artifact_version(&self.version)?;
         validate_artifact_path(&self.publish_last)?;
@@ -280,7 +296,7 @@ impl ArtifactAuthRequest {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ArtifactAuthDecision {
-    pub site: String,
+    pub owner: String,
     pub artifact: String,
     pub version: String,
     pub prefix: String,
@@ -292,12 +308,12 @@ pub struct ArtifactAuthDecision {
 impl ArtifactAuthDecision {
     pub fn validate_for(
         &self,
-        site: &str,
+        owner: &str,
         artifact: &str,
         version: &str,
         publish_last: &str,
     ) -> Result<(), PathError> {
-        validate_site(&self.site)?;
+        validate_artifact_owner(&self.owner)?;
         validate_artifact_name(&self.artifact)?;
         validate_artifact_version(&self.version)?;
         validate_artifact_prefix(&self.prefix)?;
@@ -310,7 +326,7 @@ impl ArtifactAuthDecision {
         if self.manifest_key.starts_with(&self.prefix) {
             return Err(PathError("manifest key must stay outside release prefix"));
         }
-        if self.site != site
+        if self.owner != owner
             || self.artifact != artifact
             || self.version != version
             || self.publish_last != publish_last
@@ -328,6 +344,7 @@ impl ArtifactAuthDecision {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ArtifactPublishResponse {
+    pub owner: String,
     pub artifact: String,
     pub version: String,
     pub url: String,
@@ -338,11 +355,14 @@ pub struct ArtifactPublishResponse {
 impl ArtifactPublishResponse {
     pub fn validate_for(
         &self,
+        owner: &str,
         artifact: &str,
         version: &str,
         publish_last: &str,
     ) -> Result<(), PathError> {
-        if self.artifact != artifact
+        validate_artifact_owner(&self.owner)?;
+        if self.owner != owner
+            || self.artifact != artifact
             || self.version != version
             || self.publish_last != publish_last
         {
