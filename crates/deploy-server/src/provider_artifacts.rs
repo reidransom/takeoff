@@ -324,10 +324,10 @@ fn parse_list_v2_xml(bytes: &[u8]) -> std::result::Result<ListPage, ()> {
                     if name == "IsTruncated" {
                         return Err(());
                     }
-                    if name == "NextContinuationToken" {
-                        if next_token.replace(String::new()).is_some() {
-                            return Err(());
-                        }
+                    if name == "NextContinuationToken"
+                        && next_token.replace(String::new()).is_some()
+                    {
+                        return Err(());
                     }
                 } else if stack.len() == 2
                     && stack[0] == "ListBucketResult"
